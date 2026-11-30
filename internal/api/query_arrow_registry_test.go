@@ -119,8 +119,8 @@ func TestExecuteQueryArrow_FailIsRecorded(t *testing.T) {
 		t.Fatalf("app.Test: %v", err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != 500 {
-		t.Fatalf("status = %d, want 500", resp.StatusCode)
+	if resp.StatusCode != 400 { // the statement's error (#1969)
+		t.Fatalf("status = %d, want 400", resp.StatusCode)
 	}
 	if n := reg.ActiveCount(); n != 0 {
 		t.Fatalf("active queries after failure = %d, want 0 (entry leaked as running)", n)
