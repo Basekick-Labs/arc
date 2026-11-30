@@ -17,15 +17,18 @@ names, paths, regions or counts:
 - `configured` is `iceberg.enabled`.
 - `export_started` is whether the export started on this node. A configured
   export does not start when the cold tier it must track is unavailable.
-- `glue` and `rest_catalog` are the catalogs it publishes to besides Arc's
-  own.
+- `glue` and `rest_catalog` are the catalogs configured besides Arc's own.
+  Glue publishes only while the export runs; the REST catalog is served
+  either way.
 - `layout` is `iceberg.layout`.
-- `cluster_node` marks a node of a cluster. Every node of a cluster reports
-  the same configuration, and one node publishes.
+- `cluster_node` marks a node that joined a cluster. Every node of a cluster
+  reports the same configuration, and one node publishes.
+  `cluster.enabled` without a clustering licence runs standalone, so it
+  reports `false`.
 
-Telemetry now starts once the Iceberg export is decided, a few seconds later
-in startup, so the first report says what the node runs. A node that exits on
-a bad configuration before then sends no report.
+Telemetry now starts later in startup, once the Iceberg export is decided,
+so the first report says what the node runs. A node that exits on a bad
+configuration before then sends no report.
 
 ## Fix: a column of Arrow type `null` is sent as nulls, not as the string `"(null)"` ([#1970](https://github.com/Basekick-Labs/arc/issues/1970))
 

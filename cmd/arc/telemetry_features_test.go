@@ -12,6 +12,7 @@ func TestTelemetryFeatures(t *testing.T) {
 		name    string
 		cfg     func(c *config.Config)
 		started bool
+		cluster bool
 		want    telemetry.IcebergInfo
 	}{
 		{
@@ -47,7 +48,19 @@ func TestTelemetryFeatures(t *testing.T) {
 			want: telemetry.IcebergInfo{Configured: true, Glue: true, RESTCatalog: true, Layout: "colocated"},
 		},
 		{
-			name: "cluster node",
+			// cluster.enabled without a licence runs standalone: not a cluster node.
+			name: "cluster configured, standalone",
+			cfg: func(c *config.Config) {
+				c.Cluster.Enabled = true
+				c.Iceberg.Enabled = true
+				c.Iceberg.Layout = config.IcebergLayoutWarehouse
+			},
+			started: true,
+			want:    telemetry.IcebergInfo{Configured: true, ExportStarted: true, Layout: "warehouse"},
+		},
+		{
+			name:    "cluster node",
+			cluster: true,
 			cfg: func(c *config.Config) {
 				c.Cluster.Enabled = true
 				c.Iceberg.Enabled = true
@@ -61,7 +74,7 @@ func TestTelemetryFeatures(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := &config.Config{}
 			tc.cfg(cfg)
-			if got := telemetryFeatures(cfg, tc.started).Iceberg; got != tc.want {
+			if got := telemetryFeatures(cfg, tc.started, tc.cluster).Iceberg; got != tc.want {
 				t.Fatalf("got %+v, want %+v", got, tc.want)
 			}
 		})

@@ -2281,11 +2281,8 @@ func main() {
 		if err != nil {
 			log.Warn().Err(err).Msg("Failed to initialize telemetry (continuing without it)")
 		} else {
-			// Started once the Iceberg export is decided (below, after the
-			// tiering setup), so the first report says what this node runs; a
-			// shutdown before that sends only pending clients, with the
-			// features configured so far.
-			telemetryCollector.SetFeatures(telemetryFeatures(cfg, false))
+			// Started below, once the Iceberg export is decided, with the
+			// features this node runs (telemetryFeatures).
 			shutdownCoordinator.RegisterHook("telemetry", func(ctx context.Context) error {
 				telemetryCollector.Stop()
 				return nil
@@ -6245,7 +6242,7 @@ func main() {
 	// first report says whether it started on this node, and a node that
 	// exits earlier on a bad configuration reports nothing.
 	if telemetryCollector != nil {
-		telemetryCollector.SetFeatures(telemetryFeatures(cfg, icebergExportStarted))
+		telemetryCollector.SetFeatures(telemetryFeatures(cfg, icebergExportStarted, clusterCoordinator != nil))
 		telemetryCollector.Start()
 		log.Info().
 			Str("instance_id", telemetryCollector.GetInstanceID()).

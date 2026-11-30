@@ -102,12 +102,14 @@ type FeaturesInfo struct {
 // IcebergInfo is the node's Apache Iceberg export.
 //
 // Configured is iceberg.enabled. ExportStarted is whether the export started
-// on this node: it does not when a configured cold tier is unavailable, and a
+// on this node: it does not when a configured cold tier is unavailable. A
 // cluster runs it behind a gate on which only one node publishes, so
 // ClusterNode marks a report that every node of a cluster sends alike. Glue
-// and RESTCatalog are the catalogs it publishes to besides Arc's own (the
-// table directory and its SQLite catalog, always on). Layout is
-// iceberg.layout, "warehouse" or "colocated".
+// and RESTCatalog are the catalogs configured besides Arc's own (the table
+// directory and its SQLite catalog, always on): Glue publishes only while the
+// export runs, so Glue with ExportStarted false is configured, not
+// publishing; the REST catalog is served either way. Layout is iceberg.layout,
+// "warehouse" or "colocated".
 type IcebergInfo struct {
 	Configured    bool   `json:"configured"`
 	ExportStarted bool   `json:"export_started"`
