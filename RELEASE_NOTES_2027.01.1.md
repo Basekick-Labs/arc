@@ -7277,11 +7277,27 @@ an unbounded operation.
 ### Fix: a query rejected by DuckDB no longer answers as a server failure ([#1969](https://github.com/Basekick-Labs/arc/issues/1969))
 
 The JSON, Arrow IPC, MessagePack and measurement query routes now answer `400`
-for statement errors, including a missing column, invalid syntax or an unknown
-function. DuckDB storage and network errors, and out-of-memory errors, answer
-`503`; other failures, including corrupt Parquet files, keep `500`. Flight SQL
-`DoGet` maps the query's `400` to `INVALID_ARGUMENT`, matching its prepare
-path. The estimate route is unchanged.
+for statement errors, such as a missing column, invalid syntax or an unknown
+function, with the same body as before.
+
+- DuckDB storage and network errors, and out-of-memory errors, now answer
+  `503`.
+- Other failures keep `500`. That includes a damaged Parquet file in storage,
+  whether the damage is in its footer or in a data page the query reads.
+- Flight SQL `DoGet` maps the query's `400` to `INVALID_ARGUMENT`, as its
+  prepare path already does, and `503` to `UNAVAILABLE`.
+- The estimate route and DELETE are unchanged.
+
+**What this changes for clients.** A published status code changes, so check
+anything that keys on the old `500`:
+
+- **Retries.** A query that fails on storage or memory now answers `503`,
+  which retry logic treats as worth retrying. The Python SDK retries `503` on
+  reads by default.
+- **Statement errors.** A misspelled column now answers `400`. Retrying it
+  can't help, and it no longer counts in a 5xx error rate.
+- **arc-mcp.** Releases that key on the old `500` lose the out-of-memory hint
+  and show only the first line of a statement error. Upgrade it with Arc.
 
 Contributed by [@efegokdemir](https://github.com/efegokdemir) in [#1974](https://github.com/Basekick-Labs/arc/pull/1974).
 

@@ -71,7 +71,8 @@ func TestQueryRoutesReturnClientErrorText(t *testing.T) {
 
 	// A damaged file: DuckDB's error names it, the client does not see the
 	// path. (DuckDB reads every file's schema at bind with union_by_name, so
-	// this fails at the start; the drain path has no reproducible fixture.)
+	// a damaged footer fails at the start; a damaged data page, which fails
+	// while the query reads it, is TestQueryRoutesAnswerADamagedDataPageAsServerError.)
 	late := damagedFileRig(t)
 	body, _ = json.Marshal(map[string]string{"sql": "SELECT * FROM cpu"})
 	req = httptest.NewRequest("POST", "/api/v1/query/msgpack", bytes.NewReader(body))
@@ -240,6 +241,81 @@ func damagedFileRig(t *testing.T) *fiber.App {
 	good, err := os.ReadFile(full)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(full), "cpu_b.parquet"), good[:len(good)/2], 0o600))
+	h := NewQueryHandler(duck, backend, logger, 0, 0)
+	app := fiber.New(appConfig(DefaultServerConfig(), logger))
+	h.RegisterRoutes(app)
+	return app
+}
+
+// A file whose footer is intact but whose data page is damaged opens at
+// bind and fails only while the query reads it, as Invalid Input, the type
+// that otherwise blames the statement (#1969). Every query route answers it
+// 500, not 400, and without the file's path.
+func TestQueryRoutesAnswerADamagedDataPageAsServerError(t *testing.T) {
+	for _, tc := range []struct {
+		name, codec string
+		start       int
+		fill        byte
+	}{
+		{"decompression", "snappy", 200, 0xFF},
+		{"string encoding", "uncompressed", 40, 0xC3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app := damagedPageRig(t, tc.codec, tc.start, tc.fill)
+			hdr := map[string]string{"x-arc-database": "test"}
+			sql := "SELECT host, count(*) FROM cpu GROUP BY host"
+			for _, path := range []string{"/api/v1/query", "/api/v1/query/arrow"} {
+				code, out := usDoJSON(t, app, "POST", path, map[string]string{"sql": sql}, hdr)
+				require.Equal(t, fiber.StatusInternalServerError, code, "%s: %v", path, out)
+				msg, _ := out["error"].(string)
+				requireClientErr(t, path, msg)
+				require.NotContains(t, msg, "cpu_p.parquet", "%s: the damaged file's path reached the client", path)
+			}
+
+			body, err := json.Marshal(map[string]string{"sql": sql})
+			require.NoError(t, err)
+			req := httptest.NewRequest("POST", "/api/v1/query/msgpack", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("x-arc-database", "test")
+			resp, err := app.Test(req, -1)
+			require.NoError(t, err)
+			raw, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			require.Equal(t, fiber.StatusInternalServerError, resp.StatusCode, "msgpack: %s", raw)
+			require.NotContains(t, string(raw), "cpu_p.parquet", "msgpack: the damaged file's path reached the client")
+
+			code, out := usDoJSON(t, app, "GET", "/api/v1/query/cpu?database=test", nil, nil)
+			require.Equal(t, fiber.StatusInternalServerError, code, "measurement: %v", out)
+		})
+	}
+}
+
+// damagedPageRig is a query rig over one Parquet file whose footer is intact
+// and whose data, from byte start, is overwritten with fill (measured with
+// DuckDB 1.5.6: Snappy from 200 with 0xFF fails decompression; uncompressed
+// from 40 with 0xC3 fails UTF-8 validation).
+func damagedPageRig(t *testing.T, codec string, start int, fill byte) *fiber.App {
+	t.Helper()
+	logger := zerolog.Nop()
+	root := t.TempDir()
+	backend, err := storage.NewLocalBackend(root, logger)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = backend.Close() })
+	duck, err := database.New(&database.Config{MemoryLimit: "256MB", ThreadCount: 1, MaxConnections: 2, LocalStorageRoot: root}, logger)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = duck.Close() })
+	full := filepath.Join(root, "test/cpu/2026/11/26/00/cpu_p.parquet")
+	require.NoError(t, os.MkdirAll(filepath.Dir(full), 0o700))
+	_, err = duck.DB().Exec(fmt.Sprintf(`COPY (SELECT 'host-' || (i %% 97) || '-' || i AS host,
+		TIMESTAMP '2026-11-26 00:00:00' + to_seconds(i) AS time FROM range(50000) t(i))
+		TO '%s' (FORMAT PARQUET, COMPRESSION %s)`, full, codec))
+	require.NoError(t, err)
+	b, err := os.ReadFile(full)
+	require.NoError(t, err)
+	for i := start; i < start+2048; i++ {
+		b[i] = fill
+	}
+	require.NoError(t, os.WriteFile(full, b, 0o600))
 	h := NewQueryHandler(duck, backend, logger, 0, 0)
 	app := fiber.New(appConfig(DefaultServerConfig(), logger))
 	h.RegisterRoutes(app)

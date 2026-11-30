@@ -162,10 +162,18 @@ func ClassifyDuckDBQueryError(err error) DuckDBQueryErrorClass {
 // logs DuckDB's text and answers without it). Matched from the start of
 // DuckDB's message, as duckdbMessage does: a user's error() text cannot
 // start there, and forging one would only turn a 400 into a 500.
+//
+// The first three are a damaged footer, which the bind reads. The last two
+// are a damaged data page, which only a query reading it meets (#1969: the
+// query routes classify execution errors too): a page that no longer
+// decompresses (Snappy, ZSTD), and string bytes that are no longer UTF-8.
+// Both measured with DuckDB 1.5.6 by overwriting part of a file's data.
 func corruptParquetMessage(msg string) bool {
 	return strings.HasPrefix(msg, "Invalid Input Error: No magic bytes found at end of file ") ||
 		strings.HasPrefix(msg, "Invalid Input Error: Footer length error in file ") ||
-		(strings.HasPrefix(msg, "Invalid Input Error: File ") && strings.Contains(msg, " too small to be a Parquet file"))
+		(strings.HasPrefix(msg, "Invalid Input Error: File ") && strings.Contains(msg, " too small to be a Parquet file")) ||
+		strings.HasPrefix(msg, `Invalid Input Error: Failed to read file "`) ||
+		strings.HasPrefix(msg, `Invalid Input Error: Invalid string encoding found in Parquet file "`)
 }
 
 // bindError wraps a PrepareContext error by what its DuckDB type blames.
