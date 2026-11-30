@@ -69,7 +69,9 @@ start() {
   : "${ARC_BIN:?ARC_BIN is required}"
   if [ -f "$OUT/token" ]; then ARC_TOKEN=$(cat "$OUT/token"); else ARC_TOKEN=$(openssl rand -hex 24); echo "$ARC_TOKEN" > "$OUT/token"; chmod 600 "$OUT/token"; fi
   export ARC_TOKEN
-  start_arc arcA 18800 12 ""
+  # Each table under its own prefix: an Arc rooted at the bucket would also
+  # export the other tables' files as databases of its own.
+  start_arc arcA 18800 12 "${ARC_PREFIX_A:-a12}"
   if [ "${NO_C:-0}" != 1 ]; then start_arc arcC 18801 180 "${ARC_PREFIX_C:-c180}"; export ARC_URL_C=http://127.0.0.1:18801; else export ARC_URL_C=""; fi
   export ARC_URL=http://127.0.0.1:18800
   {

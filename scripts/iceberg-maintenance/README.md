@@ -42,6 +42,8 @@ python scripts/iceberg-maintenance/chart.py  $HOME/run   # chart-*.png
 
 `run.sh` starts each Arc in its own directory under `OUT`, passing only the settings it lists, with telemetry off. `NO_C=1` skips table C.
 
+Each table has its own prefix in the bucket: `a12/` (A), `naive/` (B) and `c180/` (C). Keep them apart. An Arc whose storage root contains another table's files treats them as databases of its own and exports them too. The first run (2026-11-27) had A rooted at the bucket, so A also exported C's and B's files on its timed passes. That was extra work for A, and it is why A's `arc_iceberg_export_lag_seconds` showed bursts of 150 s observations every 5 minutes (#1979). A's own tables, and the numbers the post reports for them, were not affected.
+
 Smoke runs only: `TIME_OFFSET_S=-7200` stamps rows two hours in the past. Arc still won't compact an hour until its newest file is an hour old, by wall clock, so this alone does not bring the first compaction forward.
 
 ## Reading the numbers
