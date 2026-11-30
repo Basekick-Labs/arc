@@ -66,6 +66,9 @@ type Collector struct {
 
 	clients *clientRegistry
 
+	featuresMu sync.Mutex
+	features   FeaturesInfo
+
 	// Memory figures read once in New; see readMemory.
 	memTotalGB  *float64
 	memUsableGB *float64
@@ -84,6 +87,36 @@ type TelemetryPayload struct {
 	// Clients lists the arcli and SDK installations seen since the last
 	// successful report (see clients.go). Omitted when none.
 	Clients *ClientsInfo `json:"clients,omitempty"`
+
+	// Features is which optional features this node runs (SetFeatures).
+	// Always present from 27.01.1, so a report without it is an older Arc.
+	Features FeaturesInfo `json:"features"`
+}
+
+// FeaturesInfo reports which optional features a node runs. Configuration
+// switches only: no names, paths, regions or counts.
+type FeaturesInfo struct {
+	Iceberg IcebergInfo `json:"iceberg"`
+}
+
+// IcebergInfo is the node's Apache Iceberg export.
+//
+// Configured is iceberg.enabled. ExportStarted is whether the export started
+// on this node: it does not when a configured cold tier is unavailable. A
+// cluster runs it behind a gate on which only one node publishes, so
+// ClusterNode marks a report that every node of a cluster sends alike. Glue
+// and RESTCatalog are the catalogs configured besides Arc's own (the table
+// directory and its SQLite catalog, always on): Glue publishes only while the
+// export runs, so Glue with ExportStarted false is configured, not
+// publishing; the REST catalog is served either way. Layout is iceberg.layout,
+// "warehouse" or "colocated".
+type IcebergInfo struct {
+	Configured    bool   `json:"configured"`
+	ExportStarted bool   `json:"export_started"`
+	Glue          bool   `json:"glue"`
+	RESTCatalog   bool   `json:"rest_catalog"`
+	Layout        string `json:"layout,omitempty"`
+	ClusterNode   bool   `json:"cluster_node"`
 }
 
 // OSInfo contains operating system information
@@ -225,6 +258,20 @@ func (c *Collector) Stop() {
 	c.logger.Info().Msg("Telemetry collector stopped")
 }
 
+// SetFeatures sets the features every later report carries. Safe to call
+// while the collector runs; main sets them before Start.
+func (c *Collector) SetFeatures(f FeaturesInfo) {
+	c.featuresMu.Lock()
+	c.features = f
+	c.featuresMu.Unlock()
+}
+
+func (c *Collector) currentFeatures() FeaturesInfo {
+	c.featuresMu.Lock()
+	defer c.featuresMu.Unlock()
+	return c.features
+}
+
 // GetInstanceID returns the instance ID
 func (c *Collector) GetInstanceID() string {
 	return c.instanceID
@@ -332,6 +379,7 @@ func (c *Collector) collectPayload() *TelemetryPayload {
 			TotalGB:  c.memTotalGB,
 			UsableGB: c.memUsableGB,
 		},
+		Features: c.currentFeatures(),
 	}
 }
 
