@@ -73,3 +73,58 @@ func TestClassifyDuckDBQueryError_DamagedPageIsNotTheStatements(t *testing.T) {
 		})
 	}
 }
+
+// A column whose type differs across a measurement's files fails while
+// reading, as a Conversion error that names the file. It is the stored
+// files' conflict, not the statement's; a cast the statement asks for is
+// (#1969).
+func TestClassifyDuckDBQueryError_ConversionReadingAFileIsNotTheStatements(t *testing.T) {
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	dir := t.TempDir()
+	if _, err := db.Exec(`COPY (SELECT 1::BIGINT AS v) TO '` + filepath.Join(dir, "a.parquet") + `' (FORMAT parquet)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`COPY (SELECT '\xAA'::BLOB AS v) TO '` + filepath.Join(dir, "b.parquet") + `' (FORMAT parquet)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, sql string
+		want      DuckDBQueryErrorClass
+	}{
+		{"stored files conflict", `SELECT count(v) FROM read_parquet('` + dir + `/*.parquet', union_by_name=true)`, DuckDBQueryErrorUnknown},
+		{"statement cast", `SELECT CAST('abc' AS BIGINT)`, DuckDBQueryErrorStatement},
+		{"statement cast of a column", `SELECT v::BIGINT FROM (SELECT 'abc' AS v)`, DuckDBQueryErrorStatement},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := db.Exec(tc.sql)
+			var de *duckdb.Error
+			if !errors.As(err, &de) || de.Type != duckdb.ErrorTypeConversion {
+				t.Fatalf("the fixture expects a Conversion error, got %v", err)
+			}
+			if got := ClassifyDuckDBQueryError(err); got != tc.want {
+				t.Fatalf("classified %d, want %d (%s)", got, tc.want, de.Msg)
+			}
+		})
+	}
+}
+
+// An IO error DuckDB ends with "the file might be corrupted." is a damaged
+// page (measured: a bitpacked width out of range), which a retry reads
+// again: unknown, not storage. Other IO errors stay storage (503).
+func TestClassifyDuckDBQueryError_CorruptedIOIsNotRetryable(t *testing.T) {
+	for _, tc := range []struct {
+		msg  string
+		want DuckDBQueryErrorClass
+	}{
+		{"IO Error: The width (40) of the bitpacked data exceeds the maximum width (32), the file might be corrupted.", DuckDBQueryErrorUnknown},
+		{"IO Error: Could not read file: connection reset", DuckDBQueryErrorStorage},
+	} {
+		if got := ClassifyDuckDBQueryError(&duckdb.Error{Type: duckdb.ErrorTypeIO, Msg: tc.msg}); got != tc.want {
+			t.Errorf("%q: classified %d, want %d", tc.msg, got, tc.want)
+		}
+	}
+}

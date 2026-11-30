@@ -139,6 +139,9 @@ func TestQueryFailureStatusCodeUsesDuckDBErrorClass(t *testing.T) {
 		{"storage network", &duckdb.Error{Type: duckdb.ErrorTypeNetwork, Msg: "Network Error: connection failed"}, fiber.StatusServiceUnavailable},
 		{"out of memory", &duckdb.Error{Type: duckdb.ErrorTypeOutOfMemory, Msg: "Out of Memory Error: failed to allocate"}, fiber.StatusServiceUnavailable},
 		{"corrupt Parquet", &duckdb.Error{Type: duckdb.ErrorTypeInvalidInput, Msg: "Invalid Input Error: No magic bytes found at end of file bad.parquet"}, fiber.StatusInternalServerError},
+		{"stored type conflict", &duckdb.Error{Type: duckdb.ErrorTypeConversion, Msg: `Conversion Error: Error while reading file "b.parquet": failed to cast column "v" from type BLOB to BIGINT`}, fiber.StatusInternalServerError},
+		{"statement cast", &duckdb.Error{Type: duckdb.ErrorTypeConversion, Msg: "Conversion Error: Could not convert string 'abc' to INT64"}, fiber.StatusBadRequest},
+		{"corrupted page read as IO", &duckdb.Error{Type: duckdb.ErrorTypeIO, Msg: "IO Error: The width (40) of the bitpacked data exceeds the maximum width (32), the file might be corrupted."}, fiber.StatusInternalServerError},
 		{"internal", &duckdb.Error{Type: duckdb.ErrorTypeInternal, Msg: "INTERNAL Error: unexpected"}, fiber.StatusInternalServerError},
 		{"non DuckDB", fmt.Errorf("connection was closed"), fiber.StatusInternalServerError},
 	} {
@@ -288,6 +291,49 @@ func TestQueryRoutesAnswerADamagedDataPageAsServerError(t *testing.T) {
 			require.Equal(t, fiber.StatusInternalServerError, code, "measurement: %v", out)
 		})
 	}
+}
+
+// A column whose type conflicts across a measurement's stored files fails
+// while reading as a Conversion error that names a file: a 500, even on the
+// measurement route where the caller wrote no SQL (#1969).
+func TestQueryRoutesAnswerAStoredTypeConflictAsServerError(t *testing.T) {
+	app := conflictingTypesRig(t)
+	hdr := map[string]string{"x-arc-database": "test"}
+	for _, path := range []string{"/api/v1/query", "/api/v1/query/arrow"} {
+		code, out := usDoJSON(t, app, "POST", path, map[string]string{"sql": "SELECT count(v) FROM cpu"}, hdr)
+		require.Equal(t, fiber.StatusInternalServerError, code, "%s: %v", path, out)
+		msg, _ := out["error"].(string)
+		requireClientErr(t, path, msg)
+	}
+	code, out := usDoJSON(t, app, "GET", "/api/v1/query/cpu?database=test", nil, nil)
+	require.Equal(t, fiber.StatusInternalServerError, code, "measurement: %v", out)
+	// A cast the statement asks for is still the statement's.
+	code, out = usDoJSON(t, app, "POST", "/api/v1/query", map[string]string{"sql": "SELECT CAST('abc' AS BIGINT)"}, hdr)
+	require.Equal(t, fiber.StatusBadRequest, code, "statement cast: %v", out)
+}
+
+// conflictingTypesRig is a query rig over two files of one measurement whose
+// column v is BIGINT in one and BLOB in the other.
+func conflictingTypesRig(t *testing.T) *fiber.App {
+	t.Helper()
+	logger := zerolog.Nop()
+	root := t.TempDir()
+	backend, err := storage.NewLocalBackend(root, logger)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = backend.Close() })
+	duck, err := database.New(&database.Config{MemoryLimit: "256MB", ThreadCount: 1, MaxConnections: 2, LocalStorageRoot: root}, logger)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = duck.Close() })
+	dir := filepath.Join(root, "test/cpu/2026/11/26/00")
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	_, err = duck.DB().Exec(fmt.Sprintf(`COPY (SELECT TIMESTAMP '2026-11-26 00:00:00' AS time, 1::BIGINT AS v) TO '%s' (FORMAT PARQUET)`, filepath.Join(dir, "cpu_a.parquet")))
+	require.NoError(t, err)
+	_, err = duck.DB().Exec(fmt.Sprintf(`COPY (SELECT TIMESTAMP '2026-11-26 00:00:01' AS time, '\xAA'::BLOB AS v) TO '%s' (FORMAT PARQUET)`, filepath.Join(dir, "cpu_b.parquet")))
+	require.NoError(t, err)
+	h := NewQueryHandler(duck, backend, logger, 0, 0)
+	app := fiber.New(appConfig(DefaultServerConfig(), logger))
+	h.RegisterRoutes(app)
+	return app
 }
 
 // damagedPageRig is a query rig over one Parquet file whose footer is intact
