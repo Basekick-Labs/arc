@@ -102,8 +102,46 @@ func (e *jsonValueEncoder) appendValue(dst []byte, col arrow.Array, row int) []b
 		// would write ValueStr's "(null)" as a string (#1970).
 		return append(dst, "null"...)
 	default:
+		if logicalNull(col, row) {
+			return append(dst, "null"...)
+		}
 		return appendJSONString(dst, col.ValueStr(row))
 	}
+}
+
+// logicalNull reports whether value i of col is null, including where the
+// null is not on col's own validity bitmap (#1973). The fallbacks render
+// such a value with ValueStr, which writes "(null)":
+//
+//   - Null: no bitmap at all; every value is null (#1970).
+//   - Dictionary: a valid index may point at a null dictionary value.
+//   - RunEndEncoded: no bitmap; a run's value may be null.
+//   - SparseUnion, DenseUnion: no bitmap; the selected child's value may be
+//     null. DuckDB sends a UNION column this way.
+//
+// Each step goes down to a child array, so the recursion is bounded by the
+// type's nesting. The indexing is what ValueStr itself uses: GetValueIndex
+// and ValueOffset include the array's offset; GetPhysicalIndex returns an
+// index into the unsliced values child; a sparse union's children are
+// sliced with it. IsNull is checked first, so a null slot's index, which
+// may be garbage, is never followed.
+func logicalNull(col arrow.Array, i int) bool {
+	if col.IsNull(i) {
+		return true
+	}
+	switch c := col.(type) {
+	case *array.Null:
+		return true
+	case *array.Dictionary:
+		return logicalNull(c.Dictionary(), c.GetValueIndex(i))
+	case *array.RunEndEncoded:
+		return logicalNull(c.Values(), c.GetPhysicalIndex(i))
+	case *array.SparseUnion:
+		return logicalNull(c.Field(c.ChildID(i)), i)
+	case *array.DenseUnion:
+		return logicalNull(c.Field(c.ChildID(i)), int(c.ValueOffset(i)))
+	}
+	return false
 }
 
 func appendJSONFloat(dst []byte, v float64) []byte {
