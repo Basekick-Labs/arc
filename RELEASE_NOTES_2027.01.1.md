@@ -4996,6 +4996,26 @@ policy. It now stores its own copy too.
 Full technical detail will accompany the corresponding security advisory once
 it is published. Responsibly reported by **[@gablealder823](https://github.com/gablealder823)**.
 
+## Security: functions of the extensions Arc loads for object storage are refused in user SQL
+
+**Deployments on S3 or GCS storage (hot or cold tier), and S3-primary
+deployments with `query.enable_s3_cache = true`.** The DuckDB extensions Arc
+loads for these backends add SQL functions that read or change state the
+whole server shares, outside the caller's scope. Arc's checks on query text
+did not cover them, so any token that could run a query could call them. They
+are now refused with `400` on every query endpoint, in continuous queries and
+in `DELETE` predicates; Arc's own use of them is unaffected. Every function of
+the S3 cache extension is refused by name prefix, including any a newer build
+of the extension adds. The extension review test now loads each extension Arc
+loads itself and requires a decision on every function it adds.
+
+DuckDB's automatic extension loading and installing are also switched off
+once Arc's sandbox is active, as defence in depth: every extension Arc uses is
+loaded at startup, before then.
+
+Full technical detail will accompany the corresponding security advisory once
+it is published.
+
 ## Security: more DuckDB functions are refused in user SQL
 
 Some functions of the DuckDB release Arc links were not covered by the checks
@@ -7310,6 +7330,21 @@ anything that keys on the old `500`:
   [Basekick-Labs/arc-mcp#50](https://github.com/Basekick-Labs/arc-mcp/issues/50).
 
 Contributed by [@efegokdemir](https://github.com/efegokdemir) in [#1974](https://github.com/Basekick-Labs/arc/pull/1974).
+### Fix: a null UNION value no longer arrives as the string "(null)" ([#1973](https://github.com/Basekick-Labs/arc/issues/1973))
+
+A query returning a DuckDB `UNION` column sent a null value as the string
+`"(null)"` on `/api/v1/query`, `/api/v1/query/:measurement` and
+`/api/v1/query/msgpack`, instead of `null`. DuckDB sends a union with the null in the selected member
+rather than on the column itself, and Arc's encoders checked only the
+column. They now find the null wherever it sits, so it arrives as JSON `null`
+or MessagePack nil. Non-null values are unchanged: a string under an
+`unknown:` type.
+
+The same fix covers two cases DuckDB doesn't produce but another engine may:
+a dictionary value that is null behind a valid index, and run-end-encoded
+columns. DuckDB sends `ENUM` as a dictionary with its nulls on the index,
+which was already correct. Arrow IPC and Flight SQL send the Arrow column as
+it is and were never affected.
 
 ### Fix: an Arrow query served by arcx honours the governance row cap ([#727](https://github.com/Basekick-Labs/arc/issues/727))
 

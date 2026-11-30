@@ -1095,7 +1095,9 @@ func encodeFallbackColumn(ctx context.Context, enc *msgpack.Encoder, batches []a
 		c := batch.Column(colIdx)
 		n := c.Len()
 		for i := 0; i < n; i++ {
-			if c.IsNull(i) {
+			// logicalNull, not IsNull: a dictionary, run-end-encoded or union
+			// value can be null where c's own bitmap says it is not (#1973).
+			if logicalNull(c, i) {
 				if err := enc.EncodeNil(); err != nil {
 					return err
 				}
