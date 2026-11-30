@@ -7294,6 +7294,22 @@ an unbounded operation.
 
 ## Bug fixes
 
+### Fix: a null UNION value no longer arrives as the string "(null)" ([#1973](https://github.com/Basekick-Labs/arc/issues/1973))
+
+A query returning a DuckDB `UNION` column sent a null value as the string
+`"(null)"` on `/api/v1/query`, `/api/v1/query/:measurement` and
+`/api/v1/query/msgpack`, instead of `null`. DuckDB sends a union with the null in the selected member
+rather than on the column itself, and Arc's encoders checked only the
+column. They now find the null wherever it sits, so it arrives as JSON `null`
+or MessagePack nil. Non-null values are unchanged: a string under an
+`unknown:` type.
+
+The same fix covers two cases DuckDB doesn't produce but another engine may:
+a dictionary value that is null behind a valid index, and run-end-encoded
+columns. DuckDB sends `ENUM` as a dictionary with its nulls on the index,
+which was already correct. Arrow IPC and Flight SQL send the Arrow column as
+it is and were never affected.
+
 ### Fix: an Arrow query served by arcx honours the governance row cap ([#727](https://github.com/Basekick-Labs/arc/issues/727))
 
 A `POST /api/v1/query/arrow` query that arcx served ignored the token's
