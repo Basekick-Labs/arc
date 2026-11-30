@@ -7,8 +7,13 @@ SeaweedFS on a laptop and against S3 on EC2:
   S3_ENDPOINT   empty for AWS; http://127.0.0.1:8333 for SeaweedFS
   S3_REGION     default us-east-1
   ARC_URL       Arc A (12 s exports), default http://127.0.0.1:18800
+  ARC_PREFIX_A  storage.s3_prefix of Arc A (default a12)
   ARC_URL_C     Arc C (3 min exports), default http://127.0.0.1:18801; empty = no arm C
   ARC_PREFIX_C  storage.s3_prefix of Arc C (default c180)
+
+Every table lives under its own prefix (a12/, naive/, c180/). An Arc whose
+storage root contained another table's prefix would take those files for
+databases of its own and export them too.
   ARC_TOKEN     bearer token, the same on both Arcs
   ARC_DB        Arc database (default telemetry)
   MEASUREMENTS  comma-separated (default cpu,mem,disk)
@@ -24,11 +29,12 @@ BUCKET = os.environ.get("BUCKET", "")
 S3_ENDPOINT = os.environ.get("S3_ENDPOINT", "")
 S3_REGION = os.environ.get("S3_REGION", "us-east-1")
 ARC_URL = os.environ.get("ARC_URL", "http://127.0.0.1:18800")
+ARC_PREFIX_A = os.environ.get("ARC_PREFIX_A", "a12").strip("/")
 ARC_URL_C = os.environ.get("ARC_URL_C", "http://127.0.0.1:18801")
 ARC_PREFIX_C = os.environ.get("ARC_PREFIX_C", "c180").strip("/")
 ARC_TOKEN = os.environ.get("ARC_TOKEN", "")
 # The Arc arms: name -> (URL, key prefix of its storage root).
-ARC_ARMS = {"A": (ARC_URL, "")}
+ARC_ARMS = {"A": (ARC_URL, ARC_PREFIX_A + "/" if ARC_PREFIX_A else "")}
 if ARC_URL_C:
     ARC_ARMS["C"] = (ARC_URL_C, ARC_PREFIX_C + "/")
 ARC_DB = os.environ.get("ARC_DB", "telemetry")
