@@ -7294,6 +7294,42 @@ an unbounded operation.
 
 ## Bug fixes
 
+### Fix: a query rejected by DuckDB no longer answers as a server failure ([#1969](https://github.com/Basekick-Labs/arc/issues/1969))
+
+The JSON, Arrow IPC, MessagePack and measurement query routes now answer `400`
+for statement errors, such as a missing column, invalid syntax or an unknown
+function, with the same body as before.
+
+- DuckDB storage and network errors, and out-of-memory errors, now answer
+  `503`.
+- Other failures keep `500`. That covers anything wrong with a file in
+  storage, which neither the query nor a retry can fix:
+  - a damaged Parquet file, whether the damage is in its footer or in a data
+    page the query reads;
+  - a column whose type conflicts across a measurement's files.
+- Flight SQL `DoGet` maps the query's `400` to `INVALID_ARGUMENT`, as its
+  prepare path already does, and `503` to `UNAVAILABLE`.
+- The estimate route and DELETE are unchanged.
+
+**What this changes for clients.** A published status code changes, so check
+anything that keys on the old `500`:
+
+- **Retries.** A query that fails on storage or memory now answers `503`,
+  which retry logic treats as worth retrying. The Python SDK retries `503` on
+  reads by default.
+  - That includes running out of memory, so a retry lands on a node that is
+    still short of it.
+  - It includes a file Arc expected to read that is gone, other than the case
+    Arc already answered with `503` and "retry the query".
+  - These new `503`s carry no `Retry-After`.
+- **Statement errors.** A misspelled column now answers `400`. Retrying it
+  can't help, and it no longer counts in a 5xx error rate.
+- **arc-mcp.** Current releases key on the old `500`. They lose the
+  out-of-memory hint and show only the first line of a statement error,
+  without DuckDB's candidate columns. The fix is tracked in
+  [Basekick-Labs/arc-mcp#50](https://github.com/Basekick-Labs/arc-mcp/issues/50).
+
+Contributed by [@efegokdemir](https://github.com/efegokdemir) in [#1974](https://github.com/Basekick-Labs/arc/pull/1974).
 ### Fix: a null UNION value no longer arrives as the string "(null)" ([#1973](https://github.com/Basekick-Labs/arc/issues/1973))
 
 A query returning a DuckDB `UNION` column sent a null value as the string

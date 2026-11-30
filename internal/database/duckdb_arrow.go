@@ -119,32 +119,100 @@ var schemaStorageErrorTypes = map[duckdb.ErrorType]bool{
 	duckdb.ErrorTypeConnection: true,
 }
 
+// DuckDBQueryErrorClass is the source of a DuckDB query failure, as far as
+// DuckDB's error type can tell. A query error may be fixed by its caller;
+// storage and memory errors may succeed on retry; unknown errors remain
+// server failures.
+type DuckDBQueryErrorClass uint8
+
+const (
+	DuckDBQueryErrorUnknown DuckDBQueryErrorClass = iota
+	DuckDBQueryErrorStatement
+	DuckDBQueryErrorStorage
+	DuckDBQueryErrorMemory
+)
+
+// ClassifyDuckDBQueryError classifies a wrapped DuckDB error by its typed
+// error, using the same type sets as DescribeArrowSchema. A fault in a file
+// in storage (storedFileFault) and error types outside those sets remain
+// unknown: they are not evidence that the caller's statement is wrong or
+// that a retry will help.
+func ClassifyDuckDBQueryError(err error) DuckDBQueryErrorClass {
+	var de *duckdb.Error
+	if !errors.As(err, &de) {
+		return DuckDBQueryErrorUnknown
+	}
+	switch {
+	case storedFileFault(de):
+		return DuckDBQueryErrorUnknown
+	case de.Type == duckdb.ErrorTypeOutOfMemory:
+		return DuckDBQueryErrorMemory
+	case schemaBindErrorTypes[de.Type]:
+		return DuckDBQueryErrorStatement
+	case schemaStorageErrorTypes[de.Type]:
+		return DuckDBQueryErrorStorage
+	default:
+		return DuckDBQueryErrorUnknown
+	}
+}
+
+// storedFileFault reports whether a DuckDB error is a file in storage
+// failing, under a type that would otherwise blame the statement or call
+// for a retry. Neither is true of it: it is left unclassified (the route's
+// 500, which logs DuckDB's text and answers without it). The texts were
+// measured with the duckdb-go Arc ships (DuckDB 1.5.6).
+//
+//   - Invalid Input from the Parquet reader (corruptParquetMessage).
+//   - Conversion while reading a file: the files of a measurement hold one
+//     column under types that do not cast to the type union_by_name settled
+//     on (BIGINT in one file, BLOB in another). The text names the file
+//     ("Error while reading file"); a cast the statement asks for reads
+//     "Could not convert ..." instead, and stays the statement's (#1969).
+//   - IO from a page whose encoded width is out of range, which DuckDB ends
+//     with "the file might be corrupted.": a retry reads the same bytes.
+//
+// Matched from the start of DuckDB's message, as duckdbMessage does (the IO
+// case by its end). A user's error() text can forge any of them, which only
+// turns the 400 it would get into a 500.
+func storedFileFault(de *duckdb.Error) bool {
+	switch de.Type {
+	case duckdb.ErrorTypeInvalidInput:
+		return corruptParquetMessage(de.Msg)
+	case duckdb.ErrorTypeConversion:
+		return strings.HasPrefix(de.Msg, `Conversion Error: Error while reading file "`)
+	case duckdb.ErrorTypeIO:
+		return strings.HasSuffix(strings.TrimSpace(de.Msg), "the file might be corrupted.")
+	}
+	return false
+}
+
 // corruptParquetMessage reports whether an Invalid Input error is DuckDB's
-// Parquet reader refusing a file in storage. Those texts were measured with
-// the duckdb-go Arc ships: a damaged file is not the statement's fault, and
-// a retry does not help, so it is left unclassified (the route's 500, which
-// logs DuckDB's text and answers without it). Matched from the start of
-// DuckDB's message, as duckdbMessage does: a user's error() text cannot
-// start there, and forging one would only turn a 400 into a 500.
+// Parquet reader refusing a file in storage.
+//
+// The first three are a damaged footer, which the bind reads. The other two
+// are met while reading a file's data, which only a query does (#1969: the
+// query routes classify execution errors too). "Failed to read file" covers
+// a page that no longer decompresses (Snappy, ZSTD, LZ4) and files whose
+// schemas do not match across a glob; "Invalid string encoding" is string
+// bytes that are no longer UTF-8. Measured by overwriting part of a file's
+// data.
 func corruptParquetMessage(msg string) bool {
 	return strings.HasPrefix(msg, "Invalid Input Error: No magic bytes found at end of file ") ||
 		strings.HasPrefix(msg, "Invalid Input Error: Footer length error in file ") ||
-		(strings.HasPrefix(msg, "Invalid Input Error: File ") && strings.Contains(msg, " too small to be a Parquet file"))
+		(strings.HasPrefix(msg, "Invalid Input Error: File ") && strings.Contains(msg, " too small to be a Parquet file")) ||
+		strings.HasPrefix(msg, `Invalid Input Error: Failed to read file "`) ||
+		strings.HasPrefix(msg, `Invalid Input Error: Invalid string encoding found in Parquet file "`)
 }
 
 // bindError wraps a PrepareContext error by what its DuckDB type blames.
 func bindError(err error) error {
-	var de *duckdb.Error
-	if errors.As(err, &de) {
-		switch {
-		case de.Type == duckdb.ErrorTypeInvalidInput && corruptParquetMessage(de.Msg):
-		case de.Type == duckdb.ErrorTypeOutOfMemory:
-			return fmt.Errorf("%w: %w", ErrSchemaMemory, err)
-		case schemaBindErrorTypes[de.Type]:
-			return fmt.Errorf("%w: %w", ErrSchemaBind, err)
-		case schemaStorageErrorTypes[de.Type]:
-			return fmt.Errorf("%w: %w", ErrSchemaStorage, err)
-		}
+	switch ClassifyDuckDBQueryError(err) {
+	case DuckDBQueryErrorMemory:
+		return fmt.Errorf("%w: %w", ErrSchemaMemory, err)
+	case DuckDBQueryErrorStatement:
+		return fmt.Errorf("%w: %w", ErrSchemaBind, err)
+	case DuckDBQueryErrorStorage:
+		return fmt.Errorf("%w: %w", ErrSchemaStorage, err)
 	}
 	return fmt.Errorf("bind: %w", err)
 }

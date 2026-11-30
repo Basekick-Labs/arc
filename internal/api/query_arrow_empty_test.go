@@ -121,7 +121,9 @@ func TestExecuteQueryArrow_MissingAnchorStillFailsAndRecovers(t *testing.T) {
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	if status, body := request(); status != 500 {
+	// DuckDB's IO error for the missing file answers 503 (#1969): the next
+	// request, below, plans afresh and succeeds, so a retry is what helps.
+	if status, body := request(); status != 503 {
 		t.Fatalf("missing anchor: %d %s", status, body)
 	}
 	status, body := request()

@@ -117,8 +117,8 @@ func TestExecuteQueryArrow_CountsRequestAndSuccess(t *testing.T) {
 	}
 	_, _ = io.ReadAll(errResp.Body)
 	errResp.Body.Close()
-	if errResp.StatusCode != fiber.StatusInternalServerError {
-		t.Fatalf("error query status = %d, want 500", errResp.StatusCode)
+	if errResp.StatusCode != fiber.StatusBadRequest { // the statement's error (#1969)
+		t.Fatalf("error query status = %d, want 400", errResp.StatusCode)
 	}
 	if got := metrics.Get().Snapshot()["query_engine_executions"].(map[string]map[string]int64)[metrics.QueryEngineDuckDB]["error"]; got != engineErrorsBefore+1 {
 		t.Errorf("DuckDB engine errors = %d, want %d", got, engineErrorsBefore+1)
