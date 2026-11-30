@@ -3,7 +3,10 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -193,6 +196,44 @@ func logicalNullCases() []logicalNullCase {
 			null: []bool{true, false, true},
 		},
 		{
+			// A union member of Null type: no bitmap on the child either.
+			name: "sparse union with a null-type member",
+			build: func(alloc memory.Allocator) arrow.Array {
+				codes := int8Array(alloc, 0, 1, 0)
+				defer codes.Release()
+				a := int32Array(alloc, 4, 0, 6)
+				defer a.Release()
+				n := array.NewNull(3)
+				defer n.Release()
+				u, err := array.NewSparseUnionFromArrays(codes, []arrow.Array{a, n})
+				if err != nil {
+					panic(err)
+				}
+				return u
+			},
+			null: []bool{false, true, false},
+		},
+		{
+			// A union member that is a dictionary whose value is null.
+			name: "dense union of dictionary",
+			build: func(alloc memory.Allocator) arrow.Array {
+				codes := int8Array(alloc, 0, 1, 1)
+				defer codes.Release()
+				offsets := int32Array(alloc, 0, 0, 1)
+				defer offsets.Release()
+				a := int32Array(alloc, 8)
+				defer a.Release()
+				d := dictionaryOf(alloc, []any{0, 1}, []any{"y", nil})
+				defer d.Release()
+				u, err := array.NewDenseUnionFromArrays(codes, offsets, []arrow.Array{a, d})
+				if err != nil {
+					panic(err)
+				}
+				return u
+			},
+			null: []bool{false, false, true},
+		},
+		{
 			// Rows 2 and 3 point, by offset, at each child's null.
 			name: "dense union",
 			build: func(alloc memory.Allocator) arrow.Array {
@@ -308,4 +349,20 @@ func TestLogicalNullDuckDBUnionThroughTheRoutes_1973(t *testing.T) {
 	require.Len(t, data, 2, "%v", out)
 	require.Nil(t, data[0].([]any)[0], "a null UNION value must be JSON null: %v", out)
 	require.NotContains(t, data[1].([]any)[0], "(null)", "%v", out)
+
+	body, err := json.Marshal(map[string]string{"sql": sql})
+	require.NoError(t, err)
+	req := httptest.NewRequest("POST", "/api/v1/query/msgpack", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-arc-database", "test")
+	resp, err := app.Test(req, -1)
+	require.NoError(t, err)
+	raw, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	require.Equal(t, 200, resp.StatusCode, "msgpack")
+	col := colsOf(t, decodeMsgpack(t, raw))[0]
+	require.Len(t, col, 2)
+	require.Nil(t, col[0], "a null UNION value must be msgpack nil")
+	require.NotContains(t, col[1], "(null)")
 }
