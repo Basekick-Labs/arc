@@ -2281,16 +2281,15 @@ func main() {
 		if err != nil {
 			log.Warn().Err(err).Msg("Failed to initialize telemetry (continuing without it)")
 		} else {
-			telemetryCollector.Start()
+			// Started once the Iceberg export is decided (below, after the
+			// tiering setup), so the first report says what this node runs; a
+			// shutdown before that sends only pending clients, with the
+			// features configured so far.
+			telemetryCollector.SetFeatures(telemetryFeatures(cfg, false))
 			shutdownCoordinator.RegisterHook("telemetry", func(ctx context.Context) error {
 				telemetryCollector.Stop()
 				return nil
 			}, shutdown.PriorityTelemetry)
-
-			log.Info().
-				Str("instance_id", telemetryCollector.GetInstanceID()).
-				Dur("interval", time.Duration(cfg.Telemetry.IntervalSeconds)*time.Second).
-				Msg("Telemetry enabled")
 		}
 	} else {
 		log.Info().Msg("Telemetry is DISABLED (opt-out via ARC_TELEMETRY_ENABLED=false)")
@@ -6202,6 +6201,7 @@ func main() {
 	// tables (#939), so the export must see the cold tier from its first pass. Exporting without
 	// it would drop every migrated file from the tables, so an unavailable cold tier keeps the
 	// export from starting and the tables keep their last snapshot.
+	var icebergExportStarted bool // reported by telemetry
 	if icebergStart != nil {
 		startExport := true
 		if cfg.TieredStorage.Enabled && cfg.TieredStorage.Cold.Enabled {
@@ -6228,6 +6228,7 @@ func main() {
 		}
 		if startExport {
 			icebergStart()
+			icebergExportStarted = true
 		} else {
 			rehomeHandler.SetExportNotStarted("the Iceberg export is not started on this node: tiered_storage.cold is enabled and the export cannot track the cold tier (the server log has the reason)")
 		}
@@ -6239,6 +6240,18 @@ func main() {
 		rehomeHandler.SetTiering(tieringManager)
 	}
 	rehomeHandler.Wired()
+
+	// Telemetry starts here, once the Iceberg export above is decided: the
+	// first report says whether it started on this node, and a node that
+	// exits earlier on a bad configuration reports nothing.
+	if telemetryCollector != nil {
+		telemetryCollector.SetFeatures(telemetryFeatures(cfg, icebergExportStarted))
+		telemetryCollector.Start()
+		log.Info().
+			Str("instance_id", telemetryCollector.GetInstanceID()).
+			Dur("interval", time.Duration(cfg.Telemetry.IntervalSeconds)*time.Second).
+			Msg("Telemetry enabled")
+	}
 	// A node whose cold tier is configured and not running (no licence, or
 	// cold storage unreachable at start) would refuse every job's published
 	// step, holding each for 15 minutes before it reverts (#1869): it does not

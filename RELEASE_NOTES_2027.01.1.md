@@ -2,6 +2,31 @@
 
 > **Status:** Planned — January 2027 release.
 
+## New: telemetry reports whether a node runs the Iceberg export, and where it publishes
+
+The telemetry report (on by default; `telemetry.enabled = false` or
+`ARC_TELEMETRY_ENABLED=false` turns it off, as before) now carries a
+`features.iceberg` object. It holds configuration switches only, with no
+names, paths, regions or counts:
+
+```json
+"features": {"iceberg": {"configured": true, "export_started": true, "glue": false,
+  "rest_catalog": true, "layout": "colocated", "cluster_node": false}}
+```
+
+- `configured` is `iceberg.enabled`.
+- `export_started` is whether the export started on this node. A configured
+  export does not start when the cold tier it must track is unavailable.
+- `glue` and `rest_catalog` are the catalogs it publishes to besides Arc's
+  own.
+- `layout` is `iceberg.layout`.
+- `cluster_node` marks a node of a cluster. Every node of a cluster reports
+  the same configuration, and one node publishes.
+
+Telemetry now starts once the Iceberg export is decided, a few seconds later
+in startup, so the first report says what the node runs. A node that exits on
+a bad configuration before then sends no report.
+
 ## Fix: a column of Arrow type `null` is sent as nulls, not as the string `"(null)"` ([#1970](https://github.com/Basekick-Labs/arc/issues/1970))
 
 **Who is affected:** JSON and MessagePack query clients reading a result from an engine that emits Arrow's `null` type for a column (arcx serve could, for example from a Parquet column of the null logical type; DuckDB does not, it types a bare `NULL` as `int32`). Arrow IPC and Flight SQL were not affected.
