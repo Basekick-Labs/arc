@@ -1,0 +1,196 @@
+package backup
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/basekick-labs/arc/internal/storage"
+)
+
+// errLostResponse is the failure #1110 is about: the object was committed and
+// the call still returned an error (a lost response, or a deadline that fired
+// after the commit). It is the only way a Write can leave an object behind on
+// S3, Azure or GCS, which commit nothing on any other failure.
+var errLostResponse = errors.New("fake: committed, but the response was lost")
+
+// lostResponseBackend wraps a real backend and, for every key ending in
+// failSuffix, performs the write and then reports it as failed. It embeds
+// only storage.Backend, so it does NOT satisfy StagingInspector: it stands in
+// for a remote destination, which takes the Delete branch of the
+// compensation.
+type lostResponseBackend struct {
+	storage.Backend
+	failSuffix string
+
+	mu        sync.Mutex
+	deleted   []string
+	deadlines []time.Duration // time left on the Delete's ctx; -1 when it had none
+	ctxErrs   []error
+}
+
+func (b *lostResponseBackend) Write(ctx context.Context, path string, data []byte) error {
+	if err := b.Backend.Write(ctx, path, data); err != nil {
+		return err
+	}
+	if strings.HasSuffix(path, b.failSuffix) {
+		return errLostResponse
+	}
+	return nil
+}
+
+func (b *lostResponseBackend) Delete(ctx context.Context, path string) error {
+	b.mu.Lock()
+	b.deleted = append(b.deleted, path)
+	left := time.Duration(-1)
+	if dl, ok := ctx.Deadline(); ok {
+		left = time.Until(dl)
+	}
+	b.deadlines = append(b.deadlines, left)
+	b.ctxErrs = append(b.ctxErrs, ctx.Err())
+	b.mu.Unlock()
+	return b.Backend.Delete(ctx, path)
+}
+
+func (b *lostResponseBackend) deletedWithSuffix(suffix string) []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []string
+	for _, d := range b.deleted {
+		if strings.HasSuffix(d, suffix) {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+var _ storage.Backend = (*lostResponseBackend)(nil)
+
+// A config copy whose write committed but reported failure is removed, so the
+// manifest's has_config=false matches what the backup holds: no copy of
+// arc.toml, with every target's credentials in it, sits in a backup that says
+// it has none (#1110). The run still succeeds, because a failed config copy is
+// tolerated by design.
+func TestConfigCopyCompensatesACommittedButFailedWrite(t *testing.T) {
+	rig := newConfigRig(t, writeConfig(t, "[server]\nport = 8000\n"))
+	fake := &lostResponseBackend{Backend: rig.m.backupStorage, failSuffix: "/config/arc.toml"}
+	rig.m.backupStorage = fake
+
+	result, err := rig.m.CreateBackup(context.Background(), BackupOptions{IncludeConfig: true})
+	if err != nil {
+		t.Fatalf("CreateBackup: %v; a failed config copy must not fail the run", err)
+	}
+	id := result.Manifest.BackupID
+	if result.Manifest.HasConfig {
+		t.Fatal("manifest has_config=true for a config copy that reported failure")
+	}
+	if got := fake.deletedWithSuffix("/config/arc.toml"); len(got) != 1 || got[0] != id+"/config/arc.toml" {
+		t.Fatalf("Delete calls for the config key = %v, want exactly [%s/config/arc.toml]", got, id)
+	}
+	if ok, err := fake.Backend.Exists(context.Background(), id+"/config/arc.toml"); err != nil || ok {
+		t.Fatalf("config copy still in the backup after a failed write (exists=%v, err=%v); the manifest says the backup holds none", ok, err)
+	}
+	// Driven through the real call site, because the natural mistake there is
+	// handing the cleanup the write's context: backupConfig cancels it before
+	// it looks at the error, so the Delete would run on a dead context and
+	// do nothing against a remote store.
+	if err := fake.ctxErrs[0]; err != nil {
+		t.Fatalf("the compensating Delete ran on a context already done (%v); it must derive from the run's context, not the write's", err)
+	}
+	if left := fake.deadlines[0]; left < 0 || left > destinationProbeTimeout {
+		t.Fatalf("the compensating Delete had %v left; want a deadline of at most %v", left, destinationProbeTimeout)
+	}
+}
+
+// The compensating Delete runs on a context of its own, bounded by the
+// destination timeout and derived from the caller's: never unbounded (a
+// stalled store must not hold the run, and the operation lock, for the rest of
+// its budget on a path whose failure is otherwise tolerated in a minute), and
+// never an already-expired one.
+func TestCleanupPartialBackupWriteBoundsItsDelete(t *testing.T) {
+	rig := newConfigRig(t, writeConfig(t, "x = 1\n"))
+	fake := &lostResponseBackend{Backend: rig.m.backupStorage}
+	rig.m.backupStorage = fake
+
+	rig.m.cleanupPartialBackupWrite(context.Background(), rig.m.defaultDestination(), "backup-20260101-000000-abcdef12/config/arc.toml")
+
+	if len(fake.deadlines) != 1 {
+		t.Fatalf("Delete called %d times, want 1", len(fake.deadlines))
+	}
+	left := fake.deadlines[0]
+	if left < 0 {
+		t.Fatal("the compensating Delete ran on a context with no deadline")
+	}
+	if left > destinationProbeTimeout {
+		t.Fatalf("the compensating Delete had %v left, more than destinationProbeTimeout (%v)", left, destinationProbeTimeout)
+	}
+	if fake.ctxErrs[0] != nil {
+		t.Fatalf("the compensating Delete ran on a context already done: %v", fake.ctxErrs[0])
+	}
+
+	// A shorter deadline on the caller's context still wins.
+	short, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	rig.m.cleanupPartialBackupWrite(short, rig.m.defaultDestination(), "backup-20260101-000000-abcdef12/config/arc.toml")
+	if left := fake.deadlines[1]; left < 0 || left > 5*time.Second {
+		t.Fatalf("the compensating Delete had %v left; the caller's shorter deadline must win", left)
+	}
+}
+
+// A manifest whose write committed but reported failure is LEFT IN PLACE.
+// Every other file of the leg landed before it, so it describes a complete,
+// restorable leg; deleting it would turn that into an aborted run with all of
+// its data present and nothing a restore can read, to agree with an error
+// message. The listing then shows it, exactly as it shows a run whose
+// finaliseRunIndex failed. Passes before #1110 by design: it pins the decision
+// against a later "every write gets the same compensation" refactor.
+func TestManifestCommittedButFailedIsKept(t *testing.T) {
+	rig := newConfigRig(t, writeConfig(t, "x = 1\n"))
+	fake := &lostResponseBackend{Backend: rig.m.backupStorage, failSuffix: "/manifest.json"}
+	rig.m.backupStorage = fake
+
+	_, err := rig.m.CreateBackup(context.Background(), BackupOptions{})
+	if err == nil || !errors.Is(err, errLostResponse) {
+		t.Fatalf("CreateBackup error = %v, want the manifest write's error surfaced", err)
+	}
+	// "failed" must not read as "no backup": the error and /status both say
+	// the backup may be complete and listed.
+	for _, msg := range []string{err.Error(), rig.m.GetProgress().Error} {
+		if !strings.Contains(msg, "is complete and listed") {
+			t.Errorf("failure text does not say the backup may be complete: %q", msg)
+		}
+	}
+	if got := fake.deletedWithSuffix("/manifest.json"); len(got) != 0 {
+		t.Fatalf("Delete issued for %v; a landed manifest is a complete leg and must not be removed", got)
+	}
+	backups, err := rig.m.ListBackups(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(backups) != 1 {
+		t.Fatalf("listing shows %d backups, want the one whose manifest landed", len(backups))
+	}
+	if ok, err := fake.Backend.Exists(context.Background(), backups[0].BackupID+"/manifest.json"); err != nil || !ok {
+		t.Fatalf("manifest.json gone (exists=%v, err=%v)", ok, err)
+	}
+}
+
+// The run index is never compensated either: it is overwritten in place
+// ("started", then "complete"), so a Delete would destroy the intent record the
+// listing uses to enumerate an aborted run's leftovers. Passes before #1110 by
+// design.
+func TestRunIndexCommittedButFailedIsKept(t *testing.T) {
+	rig := newConfigRig(t, writeConfig(t, "x = 1\n"))
+	fake := &lostResponseBackend{Backend: rig.m.backupStorage, failSuffix: "/index.json"}
+	rig.m.backupStorage = fake
+
+	if _, err := rig.m.CreateBackup(context.Background(), BackupOptions{}); err == nil {
+		t.Fatal("CreateBackup succeeded although the run index write failed")
+	}
+	if got := fake.deletedWithSuffix("/index.json"); len(got) != 0 {
+		t.Fatalf("Delete issued for %v; the run index must never be compensated", got)
+	}
+}
