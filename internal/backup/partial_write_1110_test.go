@@ -29,6 +29,7 @@ var errLostResponse = errors.New("fake: committed, but the response was lost")
 type lostResponseBackend struct {
 	storage.Backend
 	failSuffix string
+	deleteErr  error // when set, Delete records the call and returns this instead
 
 	mu        sync.Mutex
 	deleted   []string
@@ -56,6 +57,9 @@ func (b *lostResponseBackend) Delete(ctx context.Context, path string) error {
 	b.deadlines = append(b.deadlines, left)
 	b.ctxErrs = append(b.ctxErrs, ctx.Err())
 	b.mu.Unlock()
+	if b.deleteErr != nil {
+		return b.deleteErr
+	}
 	return b.Backend.Delete(ctx, path)
 }
 
@@ -386,5 +390,38 @@ func TestRoutedManifestCommittedButFailedIsPartial(t *testing.T) {
 	}
 	if len(listing.IncompleteRuns) != 1 || len(listing.IncompleteRuns[0].Missing) != 1 || listing.IncompleteRuns[0].Missing[0] != "main" {
 		t.Fatalf("incomplete runs = %+v, want one run missing the default target", listing.IncompleteRuns)
+	}
+}
+
+// If the compensating Delete of a failed config copy fails too, the backup may
+// still hold arc.toml while its manifest says has_config=false: the state the
+// cleanup exists to prevent. That is logged at Warn, with the backup id, so an
+// operator hears of it; the run still succeeds.
+func TestConfigCopyCleanupFailureWarns(t *testing.T) {
+	rig := newConfigRig(t, writeConfig(t, "[server]\nport = 8000\n"))
+	fake := &lostResponseBackend{Backend: rig.m.backupStorage, failSuffix: "/config/arc.toml", deleteErr: errors.New("delete refused")}
+	rig.m.backupStorage = fake
+	out := captureWarnings(rig.m)
+
+	result, err := rig.m.CreateBackup(context.Background(), BackupOptions{IncludeConfig: true})
+	if err != nil {
+		t.Fatalf("CreateBackup: %v; a failed config cleanup must not fail the run", err)
+	}
+	id := result.Manifest.BackupID
+	var found int
+	for _, line := range out.lines() {
+		if line == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("log line is not JSON: %q", line)
+		}
+		if rec["level"] == "warn" && rec["backup_id"] == id && rec["path"] == id+"/config/arc.toml" && rec["error"] == "delete refused" {
+			found++
+		}
+	}
+	if found != 1 {
+		t.Fatalf("Warn lines for the failed config cleanup = %d, want exactly 1; log:\n%s", found, strings.Join(out.lines(), "\n"))
 	}
 }

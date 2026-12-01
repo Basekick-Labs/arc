@@ -2380,7 +2380,12 @@ func (m *Manager) cleanupPartialWrite(ctx context.Context, backend storage.Backe
 func (m *Manager) cleanupPartialBackupWrite(ctx context.Context, dest backupTarget, destPath string) {
 	si, ok := dest.backend.(storage.StagingInspector)
 	if !ok {
-		m.deleteBackupKey(ctx, dest, destPath)
+		if err := m.deleteBackupKey(ctx, dest, destPath); err != nil {
+			m.logger.Debug().
+				Str("path", destPath).
+				Err(err).
+				Msg("Could not remove the backup destination key after a failed write")
+		}
 		return
 	}
 	ctx, cancel := withDestinationTimeout(ctx)
@@ -2397,16 +2402,12 @@ func (m *Manager) cleanupPartialBackupWrite(ctx context.Context, dest backupTarg
 // the Delete branch of cleanupPartialBackupWrite, and the whole of the config
 // copy's compensation (see backupConfig). Safe for the same reason, the key
 // namespace: destPath is "<backupID>/..." for an ID this run minted. Bounded
-// and best-effort exactly as described above.
-func (m *Manager) deleteBackupKey(ctx context.Context, dest backupTarget, destPath string) {
+// and best-effort exactly as described above: it returns the Delete's error
+// for the caller to log at its own level, and never fails anything itself.
+func (m *Manager) deleteBackupKey(ctx context.Context, dest backupTarget, destPath string) error {
 	ctx, cancel := withDestinationTimeout(ctx)
 	defer cancel()
-	if err := dest.backend.Delete(ctx, destPath); err != nil {
-		m.logger.Debug().
-			Str("path", destPath).
-			Err(err).
-			Msg("Could not remove the backup destination key after a failed write")
-	}
+	return dest.backend.Delete(ctx, destPath)
 }
 
 // backupSQLite copies the shared SQLite database into the backup. Always the
@@ -2523,7 +2524,16 @@ func (m *Manager) backupConfig(ctx context.Context, dest backupTarget, backupID 
 		// one (the only copy of ingested rows, or a fixed key whose previous
 		// version a delete would take too; local_durable.go) do not apply to
 		// a key no earlier run wrote, so here it goes as well.
-		m.deleteBackupKey(ctx, dest, destPath)
+		// Warn, not Debug: if this Delete fails too, the backup may still hold
+		// the config file its manifest says it does not, which is the state
+		// this cleanup exists to prevent, and an operator should hear of it.
+		if derr := m.deleteBackupKey(ctx, dest, destPath); derr != nil {
+			m.logger.Warn().
+				Str("backup_id", backupID).
+				Str("path", destPath).
+				Err(derr).
+				Msg("Could not remove a config copy that failed to write; the backup may still hold arc.toml although its manifest records has_config=false")
+		}
 		return fmt.Errorf("failed to write the config backup to %s: %w", dest.describe(), err)
 	}
 
