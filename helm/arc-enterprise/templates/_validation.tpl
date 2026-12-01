@@ -23,6 +23,7 @@ that template, so validation fires exactly once).
      mode gets the pointed message, not a generic missing-creds one. */ -}}
 {{- include "arc-enterprise.validate.externalStorageCredentials" . -}}
 {{- include "arc-enterprise.validate.seaweedfsCredentials" . -}}
+{{- include "arc-enterprise.validate.podDisruptionBudget" . -}}
 {{- end }}
 
 {{/*
@@ -174,6 +175,71 @@ Only enforced when shared storage is explicitly external.
 {{- $existing := lookup "v1" "Secret" .Release.Namespace (include "arc-enterprise.objectStorageSecretName" .) -}}
 {{- if not $existing -}}
 {{- fail "storage.shared.credentials.accessKey/secretKey are required when storage.shared.external=true (or set storage.shared.credentials.existingSecret, or storage.shared.credentials.useIRSA=true)" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+PodDisruptionBudgets (#1994).
+- minAvailable and maxUnavailable on the same role is an error, not a silent
+  choice.
+- A writer budget must keep a Raft quorum: with n >= 3 writers, at most
+  (n-1)/2 may be evicted at once. Kubernetes rounds percentages up, for both
+  fields, so they are rounded up here too.
+- unhealthyPodEvictionPolicy needs Kubernetes 1.27 or later; older API
+  servers reject or drop the field.
+- A pod selected by two PDBs cannot be evicted at all (the eviction API
+  refuses it). An existing PDB in the namespace, not owned by this release,
+  that selects a role's pods fails the install with the way out. `lookup` is
+  empty under `helm template` and client-side dry runs, so this part runs
+  only against a cluster.
+*/}}
+{{- define "arc-enterprise.validate.podDisruptionBudget" -}}
+{{- $pdb := .Values.podDisruptionBudget | default dict -}}
+{{- with $pdb.unhealthyPodEvictionPolicy -}}
+{{- if semverCompare "<1.27.0-0" $.Capabilities.KubeVersion.Version -}}
+{{- fail (printf "podDisruptionBudget.unhealthyPodEvictionPolicy needs Kubernetes 1.27 or later; this cluster is %s. Remove the value." $.Capabilities.KubeVersion.Version) -}}
+{{- end -}}
+{{- end -}}
+{{- range $role := include "arc-enterprise.pdbRoles" . | fromJsonArray -}}
+{{- $s := include "arc-enterprise.pdbSpec" (dict "ctx" $ "role" $role) | fromJson -}}
+{{- if $s.enabled -}}
+{{- if $s.explicitBoth -}}
+{{- fail (printf "podDisruptionBudget.%s: set minAvailable or maxUnavailable, not both." $role) -}}
+{{- end -}}
+{{- if eq $role "writer" -}}
+{{- $n := int $.Values.writer.replicas -}}
+{{- if ge $n 3 -}}
+{{- $allowed := 0 -}}
+{{- if kindIs "string" $s.value -}}
+{{- $scaled := div (add (mul $n (int (trimSuffix "%" $s.value))) 99) 100 -}}
+{{- $allowed = ternary $scaled (sub $n $scaled) (eq $s.field "maxUnavailable") -}}
+{{- else -}}
+{{- $allowed = ternary (int $s.value) (sub $n (int $s.value)) (eq $s.field "maxUnavailable") -}}
+{{- end -}}
+{{- $tolerated := div (sub $n 1) 2 -}}
+{{- if gt (int $allowed) (int $tolerated) -}}
+{{- fail (printf "podDisruptionBudget.writer: %s=%v lets %d of %d writers be evicted at once, and a Raft quorum survives only %d. Writers are the Raft voters." $s.field $s.value (int $allowed) $n $tolerated) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $podLabels := include "arc-enterprise.roleLabels" (dict "ctx" $ "role" $role) | fromYaml -}}
+{{- $existing := lookup "policy/v1" "PodDisruptionBudget" $.Release.Namespace "" | default dict -}}
+{{- range $other := $existing.items | default list -}}
+{{- $ann := $other.metadata.annotations | default dict -}}
+{{- if ne (index $ann "meta.helm.sh/release-name" | default "") $.Release.Name -}}
+{{- $sel := $other.spec.selector | default dict -}}
+{{- if not $sel.matchExpressions -}}
+{{- $matches := true -}}
+{{- range $k, $v := $sel.matchLabels | default dict -}}
+{{- if ne (toString (index $podLabels $k | default "")) (toString $v) -}}{{- $matches = false -}}{{- end -}}
+{{- end -}}
+{{- if $matches -}}
+{{- fail (printf "PodDisruptionBudget %q in namespace %s already selects the %s pods. A pod selected by two budgets cannot be evicted, so node drains would stall. Delete %q (this chart now creates %q), or set podDisruptionBudget.%s.enabled=false to keep yours." $other.metadata.name $.Release.Namespace $role $other.metadata.name (include (printf "arc-enterprise.%sName" $role) $) $role) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

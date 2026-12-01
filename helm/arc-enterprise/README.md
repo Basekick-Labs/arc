@@ -364,6 +364,47 @@ curl http://localhost:8000/api/v1/cluster | jq
 helm upgrade arc-ent helm/arc-enterprise --reuse-values --set reader.replicas=4
 ```
 
+### Node drains and PodDisruptionBudgets
+
+The chart creates one PodDisruptionBudget per role (`<release>-arc-enterprise-writer`, `-reader`, `-compactor`), each allowing one pod of that role to be evicted at a time. `kubectl drain`, managed node-group upgrades and the cluster autoscaler respect them. Writers are the Raft voters: with three, two evicted at once would stop ingest and every cluster-wide change.
+
+```yaml
+podDisruptionBudget:
+  enabled: true                 # all three; or per role: writer.enabled: false
+  writer:
+    maxUnavailable: 1           # or minAvailable; an integer or a percentage, not both
+  unhealthyPodEvictionPolicy: "" # Kubernetes 1.27+; AlwaysAllow is not recommended for writers
+```
+
+A writer budget must keep a quorum: with `n` writers (3 or more), at most `(n-1)/2` evictions at once. The chart refuses anything looser, rounding percentages up as Kubernetes does. `maxUnavailable: 0` blocks every voluntary eviction of that role.
+
+**A budget is necessary, not sufficient.** Kubernetes counts Ready pods. A writer that restarts reports Ready before it is a Raft voter again ([#2000](https://github.com/Basekick-Labs/arc/issues/2000)), so the budget can allow the next eviction too early. Drain one node at a time. Between drains, check that every writer votes:
+
+```bash
+curl -s -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:8000/api/v1/cluster \
+  | jq '.raft.membership.voting_servers'    # equals writer.replicas
+```
+
+**Draining the primary writer's node costs an ingest gap** with local storage, or with shared storage and `storage.shared.multiWriter=false`:
+- a few seconds when the primary is a Raft follower;
+- about 15–20 s when it is also the Raft leader;
+- longer within a minute of a previous failover, or without the `writer_failover` licence feature.
+
+Hand the role over first, then drain:
+
+```bash
+curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
+  http://localhost:8000/api/v1/cluster/writers/<primary node id>/demote
+```
+
+The primary's id is `primary_writer_id` on `GET /api/v1/cluster`. [#2001](https://github.com/Basekick-Labs/arc/issues/2001) tracks doing this automatically at shutdown. Multi-writer shared storage (the default) has no primary and no gap.
+
+**A drain now waits** while a pod of the role is not Ready, for example a writer stuck Pending because its EBS volume is in a zone with no node. A managed node-group upgrade can then time out (`PodEvictionFailure` on EKS). Fix the unready pod; do not force the drain.
+
+**Your own PDB for Arc's pods.** Earlier documentation advised one. A pod selected by two budgets cannot be evicted at all, so the chart refuses to install or upgrade while another PodDisruptionBudget in the namespace selects a role's pods. Delete yours, or set `podDisruptionBudget.<role>.enabled=false` to keep it.
+
+The bundled SeaweedFS has no budget, because it runs one replica. Draining its node stops shared-storage reads and writes for every role until it is back.
+
 ### Upgrade Arc version
 
 ```bash

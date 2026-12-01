@@ -24,6 +24,20 @@ Page by keyset instead: request the first page without `until`, then set `until`
 
 Performance: unchanged. Unfiltered and `since`/`until` queries keep the same timestamp-index plan; filtered queries keep the sort they already had.
 
+## New: the `arc-enterprise` Helm chart creates PodDisruptionBudgets ([#1994](https://github.com/Basekick-Labs/arc/issues/1994))
+
+The chart now creates one PodDisruptionBudget per role (writer, reader, compactor), each allowing one pod to be evicted at a time. Before, a node drain, a managed node-group upgrade or the cluster autoscaler could evict two of three writers at once and stop the cluster: writers are the Raft voters.
+
+- Configure them under `podDisruptionBudget`: per role, `maxUnavailable` or `minAvailable` (an integer or a percentage), `enabled`, and `unhealthyPodEvictionPolicy` (Kubernetes 1.27+).
+- A writer budget that would let a Raft quorum be lost (more than `(n-1)/2` of `n ≥ 3` writers) is refused at render time.
+- `helm upgrade --reuse-values` from an earlier chart gets the defaults.
+
+**Action required on upgrade** if you created your own PodDisruptionBudget for Arc's pods, as earlier documentation advised (`minAvailable: 2` for writers). A pod selected by two budgets cannot be evicted at all, so the chart refuses the upgrade while one exists, naming it. Delete it, or set `podDisruptionBudget.<role>.enabled=false` to keep it.
+
+**Drains can now wait.** A drain waits while a pod of the role is not Ready, for example a writer Pending on a zonal volume. An EKS managed node-group upgrade can then fail with `PodEvictionFailure` once its timeout runs out.
+
+A budget is necessary, not sufficient: drain one node at a time and check the Raft voter count between drains. The chart README's "Node drains and PodDisruptionBudgets" section has the procedure, and what draining the primary writer's node costs. Follow-ups: #2000, #2001, #2002.
+
 ## New: the `arc-enterprise` Helm chart is published
 
 Releases used to ship only the OSS chart (`arc-<version>.tgz`). The Arc Enterprise chart, with writer, reader and compactor StatefulSets and both storage layouts, is now published as an OCI artifact at `oci://ghcr.io/basekick-labs/charts/arc-enterprise`, signed with cosign like the images, and attached to the release:
