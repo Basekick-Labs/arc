@@ -199,18 +199,24 @@ func (h *DatabasesHandler) SetCreateAdmission(a DatabaseCreateAdmission) {
 // caught up with the leader (#1988). A create answers once the node that
 // took it applied the entry; a client reading right after through another
 // node (a load balancer) would otherwise get 404 from one that has not yet.
-// Only a would-be 404 pays the sync, and a failed sync answers what this
-// node has.
+// Only a would-be 404 pays the sync, bounded by registrySyncBudget, and a
+// failed sync answers what this node has: without a reachable leader a 404
+// must not wait out the barrier timeout.
 func (h *DatabasesHandler) registeredAfterSync(ctx context.Context, name string) bool {
 	if h.registry == nil || h.coordinator == nil || !h.registry.DatabaseRegistryActive() {
 		return false
 	}
+	ctx, cancel := context.WithTimeout(ctx, registrySyncBudget)
+	defer cancel()
 	if err := h.coordinator.SyncManifest(ctx); err != nil {
 		h.logger.Debug().Err(err).Str("database", name).Msg("Could not sync with the leader before answering 404")
 		return false
 	}
 	return h.registry.DatabaseRegistered(name)
 }
+
+// registrySyncBudget bounds the catch-up a would-be 404 makes (#1988).
+const registrySyncBudget = 3 * time.Second
 
 // DatabaseRegistry is the cluster database registry (#1988,
 // *cluster.Coordinator): database existence kept in the cluster state, so a
