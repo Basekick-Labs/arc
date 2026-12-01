@@ -118,7 +118,7 @@ func manifestFailureWarnings(t *testing.T, out *syncBuffer) []map[string]any {
 	return found
 }
 
-// The manifest-failure text is a published contract (#1110 follow-up): the
+// The manifest-failure text keeps main's (#1110 follow-up): the
 // returned error is "failed to write the manifest to <target>: <cause>" and
 // /status carries the cause alone, exactly as before #1110. The new reading
 // of the failure goes to the log, never into either string.
