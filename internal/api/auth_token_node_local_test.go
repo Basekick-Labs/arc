@@ -217,3 +217,18 @@ func TestNodeParamWithoutLocalIDIs503(t *testing.T) {
 		t.Error("a refused revoke changed the token")
 	}
 }
+
+// #1987: a create whose name a token the cluster does not manage holds on
+// this node answers 409 with a code, not 201 with a secret for a token this
+// node could never store.
+func TestClusterCreateOfANodeLocalNameIsRefused(t *testing.T) {
+	app, am := setupTokenStatusTest(t)
+	if _, err := am.CreateToken(context.Background(), "adopt-tok", "", "read", nil); err != nil {
+		t.Fatal(err)
+	}
+	am.SetRaftProposer(&viewTokenProposer{tokens: map[int64]auth.ClusterTokenEntry{}})
+	status, body := doTokenJSON(t, app, "POST", "/tokens", `{"name":"adopt-tok","permissions":["read"]}`)
+	if status != http.StatusConflict || body["code"] != auth.TokenCodeNameHeldByNodeLocal || body["token"] != nil {
+		t.Fatalf("create: %d %v", status, body)
+	}
+}

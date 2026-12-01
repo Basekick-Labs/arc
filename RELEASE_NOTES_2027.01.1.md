@@ -2,6 +2,20 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Fix: a token create no longer answers 201 for a token this node cannot use ([#1987](https://github.com/Basekick-Labs/arc/issues/1987))
+
+**Who is affected:** cluster nodes that hold tokens the cluster does not manage (`"node_local": true` in `GET /api/v1/auth/tokens`): tokens from before 26.06.1, tokens created while the node ran without its cluster, and the tokens of a standalone node restarted as a cluster member, its bootstrap `admin` among them.
+
+`POST /api/v1/auth/tokens` with the name of such a token answered 201 with a secret. The cluster only checks names against its own tokens, so the token was created, but this node could not store it, because its own token held the name. The new token's ID answered 404, the name answered 409 from then on, and the secret did not work on this node. A create that committed at an ID such a token holds here failed the same way.
+
+- A create, or a rename of a cluster token, whose name such a token holds on the node taking the request now answers **409** with code `name_held_by_node_local`, naming the local token's ID and the node. Nothing is created.
+- A create that commits at an ID such a token holds on this node (once this node has applied it, which the request waits up to 3 s for) is withdrawn from the cluster and answered **503** (`not_materialised_here`, `Retry-After: 5`). A retry gets another ID. If the withdrawal fails or cannot be confirmed, the answer is still 503 and no secret is returned; the message names the token ID to delete.
+- Deleting or renaming the local token with `?node=<node_id>` now writes the waiting cluster token on that node at once, with its team memberships, instead of at the next restart. That applies whether the local token held the cluster token's name or its ID. It runs this node's full cluster auth reconcile, as a restart does. A revoke does not free the name.
+- The bootstrap `admin` token of a cluster, and a recovery token from `ARC_AUTH_FORCE_BOOTSTRAP`, are still created when a local token holds the name or ID on a node. That node logs at `Error` how to remove the local one.
+- A local token on a different node than the one taking the request is not visible to it. That node logs the collision (`arc_cluster_auth_reconcile_collisions`), as before, and the token works there once the local row is deleted.
+
+`operations/pre-26.06.1-token-upgrade.md` is updated: re-issue a token under a new name, and delete the old one rather than revoking it.
+
 ## Fix: on a cluster, a database with no data yet is found on every node, and survives a failover ([#1988](https://github.com/Basekick-Labs/arc/issues/1988))
 
 **Who is affected:** clusters that keep data per node (local storage with Raft, and a single bucket shared with `shared_storage_mode` off).

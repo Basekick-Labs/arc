@@ -83,6 +83,12 @@ func startAuthReconcile(ctx context.Context, fsm authReconcileFSM, coord authRec
 		}
 		bootTerm.Store(coord.RaftTerm())
 		fsm.ReconcileAuthNow()
+		// From now on a name freed on this node may reconcile at once
+		// (#1987): the FSM has caught up, so a reconcile cannot put back
+		// what SQLite already moved past.
+		if am != nil {
+			am.SetClusterReconcileNow(fsm.ReconcileAuthNow)
+		}
 	}()
 	return done
 }
