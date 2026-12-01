@@ -41,12 +41,16 @@ func TestNodeLocalTokensPublisher(t *testing.T) {
 		calls.Add(1)
 		return append([]raft.NodeLocalToken(nil), set...), ready.Load(), nil
 	})
-	c.publishNodeLocalTokens(ctx)
+	if c.publishNodeLocalTokens(ctx) {
+		t.Fatal("a pass before the node was ready reported its set published (slow pace)")
+	}
 	if c.fsmOrNil().NodeLocalTokensOf("writer-1") != nil {
 		t.Fatal("published before the node was ready")
 	}
 	ready.Store(true)
-	c.publishNodeLocalTokens(ctx)
+	if !c.publishNodeLocalTokens(ctx) {
+		t.Fatal("the publishing pass did not report its set published")
+	}
 	if got := c.fsmOrNil().NodeLocalTokensOf("writer-1"); got["legacy"] != 3 {
 		t.Fatalf("published %v", got)
 	}
@@ -54,7 +58,9 @@ func TestNodeLocalTokensPublisher(t *testing.T) {
 		t.Fatal("holder not visible")
 	}
 	idx := c.fsmOrNil().AppliedDone()
-	c.publishNodeLocalTokens(ctx) // unchanged: nothing proposed
+	if !c.publishNodeLocalTokens(ctx) { // unchanged: nothing proposed
+		t.Fatal("an unchanged set did not report published")
+	}
 	if c.fsmOrNil().AppliedDone() != idx {
 		t.Fatal("republished an unchanged set")
 	}

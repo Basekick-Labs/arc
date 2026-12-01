@@ -24,9 +24,14 @@ var ErrNodeLocalTokensNotEnabled = errors.New("cluster-wide node-local token nam
 // cluster state yet (its boot auth reconcile has not run).
 type LocalTokenLister func(ctx context.Context) (tokens []raft.NodeLocalToken, ready bool, err error)
 
-// nodeLocalTokensPublishEvery spaces the publisher's passes; a nudge runs one
-// at once.
-var nodeLocalTokensPublishEvery = 30 * time.Second
+// nodeLocalTokensPublishEvery spaces the publisher's passes once this node's
+// set is in the cluster state; until then (the flag just turned on, the boot
+// reconcile not run yet) nodeLocalTokensPublishFast does, so the names are
+// reserved within seconds of the flag. A nudge runs a pass at once.
+var (
+	nodeLocalTokensPublishEvery = 30 * time.Second
+	nodeLocalTokensPublishFast  = 2 * time.Second
+)
 
 type nodeLocalTokensState struct {
 	mu           sync.Mutex
@@ -79,51 +84,57 @@ func (c *Coordinator) NodeLocalTokenHolder(name string) (string, int64, bool) {
 // this node's set differs from its entry in the cluster state, so a stale
 // replacement that committed late is corrected by the next pass.
 func (c *Coordinator) nodeLocalTokensLoop(ctx context.Context) {
-	t := time.NewTicker(nodeLocalTokensPublishEvery)
-	defer t.Stop()
 	nudge := c.nodeLocalTokensNudge()
 	for {
-		c.publishNodeLocalTokens(ctx)
+		wait := nodeLocalTokensPublishFast
+		if c.publishNodeLocalTokens(ctx) {
+			wait = nodeLocalTokensPublishEvery
+		}
+		t := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			t.Stop()
 			return
 		case <-t.C:
 		case <-nudge:
+			t.Stop()
 		}
 	}
 }
 
-// publishNodeLocalTokens is one pass.
-func (c *Coordinator) publishNodeLocalTokens(ctx context.Context) {
+// publishNodeLocalTokens is one pass. It reports whether this node's set is
+// in the cluster state now; false keeps the publisher on its fast pace.
+func (c *Coordinator) publishNodeLocalTokens(ctx context.Context) bool {
 	if c.raftNode == nil || c.localNode == nil {
-		return
+		return false
 	}
 	fsm := c.raftNode.FSM()
 	if fsm == nil || !fsm.NodeLocalTokensEnabled() {
-		return
+		return false
 	}
 	c.nodeLocalTokens.mu.Lock()
 	lister := c.nodeLocalTokens.lister
 	c.nodeLocalTokens.mu.Unlock()
 	if lister == nil {
-		return
+		return false
 	}
 	tokens, ready, err := lister(ctx)
 	if err != nil || !ready {
 		c.warnNodeLocalTokens(err, "this node's node-local token names are not published yet, so other nodes may still issue a token under one of them")
-		return
+		return false
 	}
 	tokens = c.dropUnpublishableTokens(tokens)
 	tokens = trimNodeLocalTokens(c.localNode.ID, tokens, c.warnNodeLocalTrim)
 	if sameNodeLocalSet(fsm.NodeLocalTokensOf(c.localNode.ID), tokens) {
-		return
+		return true
 	}
 	p := raft.SetNodeLocalTokensPayload{NodeID: c.localNode.ID, Tokens: tokens}
 	if err := c.proposePolicy(ctx, raft.CommandSetNodeLocalTokens, p); err != nil {
 		c.warnNodeLocalTokens(err, "publishing this node's node-local token names failed; retrying")
-		return
+		return false
 	}
 	c.logger.Info().Int("tokens", len(tokens)).Msg("Published this node's node-local token names to the cluster")
+	return true
 }
 
 func (c *Coordinator) warnNodeLocalTokens(err error, msg string) {
