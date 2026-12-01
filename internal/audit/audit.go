@@ -54,7 +54,9 @@ type QueryFilter struct {
 	Since     time.Time
 	Until     time.Time
 	Limit     int
-	Offset    int
+	// Offset skips that many rows of the timestamp DESC, id DESC order. It is
+	// approximate when paging a live log: see Query.
+	Offset int
 }
 
 // Logger is the core audit logging service
@@ -339,7 +341,23 @@ func (l *Logger) cleanupOldEntries() {
 	}
 }
 
-// Query retrieves audit log entries matching the given filter
+// Query retrieves audit log entries matching the given filter, newest first:
+// timestamp DESC, then id DESC, so rows that share a timestamp come back in the
+// same order under every filter (#1983). Without the id tiebreak a filtered
+// query sorts on timestamp alone and returned ties in a different order than
+// the unfiltered one.
+//
+// Offset paging is approximate on a live log: every event stored while a
+// client pages lands at the top of this newest-first order and shifts later
+// offsets by one, so a row repeats at a page boundary. An event's timestamp is
+// its request's start time but the event is stored after the response, in
+// batches, so a slow request's event can also be stored after newer ones,
+// inside a range already paged. Keyset paging is the reliable backward walk:
+// pass Until = the timestamp of the last row seen, exactly as returned (Until
+// is inclusive; re-formatting it at a coarser precision skips rows), and drop
+// the ids already seen. A late event stamped newer than the cursor is not seen
+// by that walk; to catch it, re-read an overlap window (Since = newest seen
+// minus a margin) and drop the ids already seen.
 func (l *Logger) Query(ctx context.Context, filter *QueryFilter) ([]AuditEntry, error) {
 	query := "SELECT id, timestamp, event_type, actor, method, path, database_name, measurement, status_code, ip_address, user_agent, duration_ms, detail FROM audit_logs WHERE 1=1"
 	var args []interface{}
@@ -365,7 +383,7 @@ func (l *Logger) Query(ctx context.Context, filter *QueryFilter) ([]AuditEntry, 
 		args = append(args, filter.Until.UTC())
 	}
 
-	query += " ORDER BY timestamp DESC"
+	query += " ORDER BY timestamp DESC, id DESC"
 
 	limit := filter.Limit
 	if limit <= 0 {

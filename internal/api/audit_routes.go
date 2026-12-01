@@ -51,6 +51,13 @@ func (h *AuditHandler) requireAuditLicense(c *fiber.Ctx) error {
 	return c.Next()
 }
 
+// queryLogs serves GET /api/v1/audit/logs, newest first (timestamp DESC, then
+// id DESC). limit/offset paging is approximate on a live log: any event stored
+// while a client pages shifts later offsets, and a slow request's event (it
+// carries the request's start time) can be stored inside a page already read.
+// To walk the log reliably, page by keyset: until = the last row's timestamp
+// string exactly as returned, URL-encoded (inclusive), dropping ids already
+// seen (#1983). See audit.Logger.Query.
 func (h *AuditHandler) queryLogs(c *fiber.Ctx) error {
 	filter := &audit.QueryFilter{
 		EventType: c.Query("event_type"),
