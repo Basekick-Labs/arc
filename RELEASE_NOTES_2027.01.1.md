@@ -32,7 +32,7 @@ The chart now creates one PodDisruptionBudget per role (writer, reader, compacto
 - A writer budget that would let a Raft quorum be lost (more than `(n-1)/2` of `n ≥ 3` writers) is refused at render time.
 - `helm upgrade --reuse-values` from an earlier chart gets the defaults.
 
-**Action required on upgrade** if you created your own PodDisruptionBudget for Arc's pods, as earlier documentation advised (`minAvailable: 2` for writers). A pod selected by two budgets cannot be evicted at all, so the chart refuses the upgrade while one exists, naming it. Delete it, or set `podDisruptionBudget.<role>.enabled=false` to keep it.
+**Action required on upgrade** if you created your own PodDisruptionBudget for Arc's pods, as earlier documentation advised (`minAvailable: 2` for writers). A pod selected by two budgets cannot be evicted at all, so `helm install` and `helm upgrade` are refused while one exists, naming it. The check reads the cluster, so it does not run under `helm template` or Argo CD; check there with `kubectl get pdb`. Delete it, or set `podDisruptionBudget.<role>.enabled=false` to keep it.
 
 **Drains can now wait.** A drain waits while a pod of the role is not Ready, for example a writer Pending on a zonal volume. An EKS managed node-group upgrade can then fail with `PodEvictionFailure` once its timeout runs out.
 

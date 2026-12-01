@@ -208,7 +208,7 @@ PodDisruptionBudgets (#1994).
 {{- $s := include "arc-enterprise.pdbSpec" (dict "ctx" $ "role" $role) | fromJson -}}
 {{- if $s.enabled -}}
 {{- if $s.explicitBoth -}}
-{{- fail (printf "podDisruptionBudget.%s: set minAvailable or maxUnavailable, not both." $role) -}}
+{{- fail (printf "podDisruptionBudget.%s: set minAvailable or maxUnavailable, not both. To switch fields on an upgrade with --reuse-values, clear the other one, e.g. --set podDisruptionBudget.%s.maxUnavailable=null." $role $role) -}}
 {{- end -}}
 {{- if eq $role "writer" -}}
 {{- $n := int $.Values.writer.replicas -}}
@@ -227,22 +227,75 @@ PodDisruptionBudgets (#1994).
 {{- end -}}
 {{- end -}}
 {{- $podLabels := include "arc-enterprise.roleLabels" (dict "ctx" $ "role" $role) | fromYaml -}}
+{{- $sts := include (printf "arc-enterprise.%sName" $role) $ -}}
+{{- $ours := list (include "arc-enterprise.writerName" $) (include "arc-enterprise.readerName" $) (include "arc-enterprise.compactorName" $) -}}
 {{- $existing := lookup "policy/v1" "PodDisruptionBudget" $.Release.Namespace "" | default dict -}}
 {{- range $other := $existing.items | default list -}}
 {{- $ann := $other.metadata.annotations | default dict -}}
-{{- if ne (index $ann "meta.helm.sh/release-name" | default "") $.Release.Name -}}
-{{- $sel := $other.spec.selector | default dict -}}
-{{- if not $sel.matchExpressions -}}
-{{- $matches := true -}}
-{{- range $k, $v := $sel.matchLabels | default dict -}}
-{{- if ne (toString (index $podLabels $k | default "")) (toString $v) -}}{{- $matches = false -}}{{- end -}}
-{{- end -}}
-{{- if $matches -}}
-{{- fail (printf "PodDisruptionBudget %q in namespace %s already selects the %s pods. A pod selected by two budgets cannot be evicted, so node drains would stall. Delete %q (this chart now creates %q), or set podDisruptionBudget.%s.enabled=false to keep yours." $other.metadata.name $.Release.Namespace $role $other.metadata.name (include (printf "arc-enterprise.%sName" $role) $) $role) -}}
-{{- end -}}
-{{- end -}}
+{{- $mine := and (has $other.metadata.name $ours) (eq (index $ann "meta.helm.sh/release-name" | default "") $.Release.Name) -}}
+{{- if and (not $mine) (eq (include "arc-enterprise.pdbSelects" (dict "sel" $other.spec.selector "labels" $podLabels "sts" $sts)) "true") -}}
+{{- fail (printf "PodDisruptionBudget %q in namespace %s already selects the %s pods. A pod selected by two budgets cannot be evicted, so node drains would stall. Delete %q (this chart now creates %q), or set podDisruptionBudget.%s.enabled=false to keep yours." $other.metadata.name $.Release.Namespace $role $other.metadata.name $sts $role) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
 {{- end }}
+
+{{/*
+"true" when a PodDisruptionBudget selector selects at least one pod of a
+StatefulSet whose pods carry $labels, as policy/v1 evaluates it: a missing
+selector selects nothing, an empty one selects everything. Labels the
+StatefulSet controller adds to each pod (pod-name, pod-index,
+controller-revision-hash) are matched against what they can be.
+Call as: include "arc-enterprise.pdbSelects" (dict "sel" $selector "labels" $podLabels "sts" $statefulSetName)
+*/}}
+{{- define "arc-enterprise.pdbSelects" -}}
+{{- $sel := .sel -}}
+{{- $labels := .labels -}}
+{{- $podName := printf "^%s-[0-9]+$" (regexQuoteMeta .sts) -}}
+{{- $dynamic := list "statefulset.kubernetes.io/pod-name" "apps.kubernetes.io/pod-index" "controller-revision-hash" -}}
+{{- $ok := true -}}
+{{- if kindIs "invalid" $sel -}}
+{{- $ok = false -}}
+{{- else -}}
+{{- range $k, $v := $sel.matchLabels | default dict -}}
+{{- $v = toString $v -}}
+{{- if eq $k "statefulset.kubernetes.io/pod-name" -}}
+{{- if not (regexMatch $podName $v) -}}{{- $ok = false -}}{{- end -}}
+{{- else if eq $k "apps.kubernetes.io/pod-index" -}}
+{{- if not (regexMatch "^[0-9]+$" $v) -}}{{- $ok = false -}}{{- end -}}
+{{- else if eq $k "controller-revision-hash" -}}
+{{- else if not (and (hasKey $labels $k) (eq (toString (index $labels $k)) $v)) -}}
+{{- $ok = false -}}
+{{- end -}}
+{{- end -}}
+{{- range $e := $sel.matchExpressions | default list -}}
+{{- $k := $e.key -}}
+{{- $vals := list -}}
+{{- range $x := $e.values | default list -}}{{- $vals = append $vals (toString $x) -}}{{- end -}}
+{{- if has $k $dynamic -}}
+{{- if eq $e.operator "DoesNotExist" -}}{{- $ok = false -}}{{- end -}}
+{{- if eq $e.operator "In" -}}
+{{- $any := false -}}
+{{- range $x := $vals -}}
+{{- if or (eq $k "controller-revision-hash") (and (eq $k "statefulset.kubernetes.io/pod-name") (regexMatch $podName $x)) (and (eq $k "apps.kubernetes.io/pod-index") (regexMatch "^[0-9]+$" $x)) -}}{{- $any = true -}}{{- end -}}
+{{- end -}}
+{{- if not $any -}}{{- $ok = false -}}{{- end -}}
+{{- end -}}
+{{- else -}}
+{{- $present := hasKey $labels $k -}}
+{{- $val := toString (index $labels $k | default "") -}}
+{{- if eq $e.operator "In" -}}
+{{- if not (and $present (has $val $vals)) -}}{{- $ok = false -}}{{- end -}}
+{{- else if eq $e.operator "NotIn" -}}
+{{- if and $present (has $val $vals) -}}{{- $ok = false -}}{{- end -}}
+{{- else if eq $e.operator "Exists" -}}
+{{- if not $present -}}{{- $ok = false -}}{{- end -}}
+{{- else if eq $e.operator "DoesNotExist" -}}
+{{- if $present -}}{{- $ok = false -}}{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $ok -}}
+{{- end -}}

@@ -117,12 +117,64 @@ got=$(pdbs "$(render --set podDisruptionBudget.unhealthyPodEvictionPolicy=Always
 [ "$got" = AlwaysAllow ] || fail "unhealthyPodEvictionPolicy not rendered on every budget: $got"
 refused "needs Kubernetes 1.27 or later" --set podDisruptionBudget.unhealthyPodEvictionPolicy=AlwaysAllow --kube-version 1.26.5
 
-# The schema: unknown keys, negative numbers, malformed percentages and an
-# unknown eviction policy are refused before any template runs.
-refused "podDisruptionBudget" --set podDisruptionBudget.writer.maxUnavailble=1
-refused "podDisruptionBudget" --set podDisruptionBudget.writer.maxUnavailable=-1
-refused "podDisruptionBudget" --set-string podDisruptionBudget.writer.maxUnavailable=1
-refused "podDisruptionBudget" --set-string podDisruptionBudget.writer.maxUnavailable=50
-refused "podDisruptionBudget" --set podDisruptionBudget.unhealthyPodEvictionPolicy=Sometimes
+# The schema: unknown keys, negative numbers, malformed percentages (a
+# leading zero would be read as octal by the quorum check, and Kubernetes
+# rejects more than 100% only at apply time) and an unknown eviction policy
+# are refused before any template runs.
+schema="values don't meet the specifications of the schema"
+refused "$schema" --set podDisruptionBudget.writer.maxUnavailble=1
+refused "$schema" --set podDisruptionBudget.reader.maxUnavailable=-1
+for bad in 1 50 099% 00% 050% 150% 100.0% 5.5% %; do
+  refused "$schema" --set-string podDisruptionBudget.reader.maxUnavailable="$bad"
+done
+for good in 0% 9% 50% 100%; do
+  render --set-string podDisruptionBudget.reader.maxUnavailable="$good" >/dev/null || fail "percentage $good refused"
+done
+refused "$schema" --set podDisruptionBudget.unhealthyPodEvictionPolicy=Sometimes
+
+# A writer budget from a values file (numbers arrive as float64, not int64).
+refused "a Raft quorum survives only 1" -f - <<<'podDisruptionBudget: {writer: {maxUnavailable: 2}}'
+
+# The overlap check's selector evaluation (arc-enterprise.pdbSelects). It
+# runs on `lookup` results, which are empty under `helm template`, so it is
+# exercised here through a throwaway chart that carries the chart's
+# validation helpers and feeds them selectors.
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/c/templates"
+printf 'apiVersion: v2\nname: selects\nversion: 0.0.1\n' > "$tmp/c/Chart.yaml"
+cp "$chart/templates/_validation.tpl" "$tmp/c/templates/"
+cat > "$tmp/c/templates/cases.yaml" <<'T'
+{{- $labels := dict "helm.sh/chart" "arc-enterprise-0.6.0" "app.kubernetes.io/name" "arc-enterprise" "app.kubernetes.io/instance" "arc" "app.kubernetes.io/version" "26.09.4" "app.kubernetes.io/managed-by" "Helm" "app.kubernetes.io/component" "writer" }}
+{{- range $c := .Values.cases }}
+{{ $c.name }}: {{ include "arc-enterprise.pdbSelects" (dict "sel" $c.sel "labels" $labels "sts" "arc-arc-enterprise-writer") }}
+{{- end }}
+T
+cat > "$tmp/cases.yaml" <<'V'
+cases:
+  - {name: role-labels, sel: {matchLabels: {app.kubernetes.io/name: arc-enterprise, app.kubernetes.io/component: writer}}, want: "true"}
+  - {name: other-role, sel: {matchLabels: {app.kubernetes.io/component: reader}}, want: "false"}
+  - {name: other-release, sel: {matchLabels: {app.kubernetes.io/instance: other, app.kubernetes.io/component: writer}}, want: "false"}
+  - {name: no-selector, sel: null, want: "false"}
+  - {name: empty-selector, sel: {}, want: "true"}
+  - {name: empty-valued-absent-label, sel: {matchLabels: {foo: ""}}, want: "false"}
+  - {name: in, sel: {matchExpressions: [{key: app.kubernetes.io/component, operator: In, values: [writer, reader]}]}, want: "true"}
+  - {name: notin, sel: {matchExpressions: [{key: app.kubernetes.io/component, operator: NotIn, values: [writer]}]}, want: "false"}
+  - {name: notin-absent, sel: {matchExpressions: [{key: tier, operator: NotIn, values: [x]}]}, want: "true"}
+  - {name: notin-absent-empty-value, sel: {matchExpressions: [{key: tier, operator: NotIn, values: [""]}]}, want: "true"}
+  - {name: exists, sel: {matchExpressions: [{key: app.kubernetes.io/component, operator: Exists}]}, want: "true"}
+  - {name: exists-absent, sel: {matchExpressions: [{key: tier, operator: Exists}]}, want: "false"}
+  - {name: doesnotexist-absent, sel: {matchExpressions: [{key: tier, operator: DoesNotExist}]}, want: "true"}
+  - {name: labels-and-expression, sel: {matchLabels: {app.kubernetes.io/component: writer}, matchExpressions: [{key: tier, operator: In, values: [x]}]}, want: "false"}
+  - {name: labels-and-true-expression, sel: {matchLabels: {app.kubernetes.io/component: writer}, matchExpressions: [{key: tier, operator: DoesNotExist}]}, want: "true"}
+  - {name: pod-name, sel: {matchLabels: {statefulset.kubernetes.io/pod-name: arc-arc-enterprise-writer-0}}, want: "true"}
+  - {name: pod-name-other-sts, sel: {matchLabels: {statefulset.kubernetes.io/pod-name: arc-arc-enterprise-reader-0}}, want: "false"}
+  - {name: pod-name-in, sel: {matchExpressions: [{key: statefulset.kubernetes.io/pod-name, operator: In, values: [x, arc-arc-enterprise-writer-2]}]}, want: "true"}
+  - {name: pod-index, sel: {matchLabels: {apps.kubernetes.io/pod-index: "1"}}, want: "true"}
+  - {name: revision-hash, sel: {matchLabels: {controller-revision-hash: abc123}}, want: "true"}
+V
+got=$(helm template t "$tmp/c" -f "$tmp/cases.yaml" | grep -v '^---' | grep -v '^#' | sed '/^$/d')
+want=$(python3 -c 'import yaml,sys; [print(c["name"] + ": " + c["want"]) for c in yaml.safe_load(open(sys.argv[1]))["cases"]]' "$tmp/cases.yaml")
+[ "$got" = "$want" ] || fail "pdbSelects:
+$(diff <(echo "$want") <(echo "$got"))"
 
 echo "OK: PodDisruptionBudgets"

@@ -376,32 +376,44 @@ podDisruptionBudget:
   unhealthyPodEvictionPolicy: "" # Kubernetes 1.27+; AlwaysAllow is not recommended for writers
 ```
 
-A writer budget must keep a quorum: with `n` writers (3 or more), at most `(n-1)/2` evictions at once. The chart refuses anything looser, rounding percentages up as Kubernetes does. `maxUnavailable: 0` blocks every voluntary eviction of that role.
+A writer budget must keep a quorum: with `n` writers (3 or more), at most `(n-1)/2` evictions at once. The chart refuses anything looser, rounding percentages up as Kubernetes does. Two settings block every voluntary eviction of a role, so a drain of a node running one of its pods never finishes:
+- `maxUnavailable: 0`;
+- a `minAvailable` at or above the role's replica count, including `minAvailable: 1` with one replica.
 
-**A budget is necessary, not sufficient.** Kubernetes counts Ready pods. A writer that restarts reports Ready before it is a Raft voter again ([#2000](https://github.com/Basekick-Labs/arc/issues/2000)), so the budget can allow the next eviction too early. Drain one node at a time. Between drains, check that every writer votes:
+**A budget is necessary, not sufficient.** Kubernetes counts Ready pods. A writer that restarts reports Ready before it is a Raft voter again ([#2000](https://github.com/Basekick-Labs/arc/issues/2000)), so the budget can allow the next eviction too early. Drain one node at a time, and between drains check that every writer votes.
+
+Only the Raft leader's view of the membership is authoritative. A reader's or follower's view can lag, and only the leader accepts the hand-over below. Node ids are pod names, so find the leader and talk to it:
 
 ```bash
-curl -s -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:8000/api/v1/cluster \
+kubectl -n arc port-forward svc/arc-ent-arc-enterprise-reader 8000:8000 &
+LEADER=$(curl -s -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:8000/api/v1/cluster | jq -r .raft.leader_id)
+kubectl -n arc port-forward "pod/$LEADER" 8001:8000 &
+
+curl -s -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:8001/api/v1/cluster \
   | jq '.raft.membership.voting_servers'    # equals writer.replicas
 ```
 
-**Draining the primary writer's node costs an ingest gap** with local storage, or with shared storage and `storage.shared.multiWriter=false`:
+**Draining the primary writer's node costs an ingest gap** with local storage, or with shared storage and `storage.shared.multiWriter=false`. These figures are worked out from the default health-check timers (5 s × 3 checks, a 60 s failover cooldown), not measured:
 - a few seconds when the primary is a Raft follower;
 - about 15–20 s when it is also the Raft leader;
-- longer within a minute of a previous failover, or without the `writer_failover` licence feature.
+- up to a minute longer within a minute of a previous failover;
+- without the `writer_failover` licence feature, no automatic replacement at all: ingest stops until the pod returns or someone demotes it.
 
-Hand the role over first, then drain:
+Hand the role over first, then drain. The primary's id is `primary_writer_id` on `GET /api/v1/cluster`; send the demote to the leader:
 
 ```bash
+PRIMARY=$(curl -s -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:8001/api/v1/cluster | jq -r .primary_writer_id)
 curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
-  http://localhost:8000/api/v1/cluster/writers/<primary node id>/demote
-```
-
-The primary's id is `primary_writer_id` on `GET /api/v1/cluster`. [#2001](https://github.com/Basekick-Labs/arc/issues/2001) tracks doing this automatically at shutdown. Multi-writer shared storage (the default) has no primary and no gap.
+  "http://localhost:8001/api/v1/cluster/writers/$PRIMARY/demote"
+``` [#2001](https://github.com/Basekick-Labs/arc/issues/2001) tracks doing this automatically at shutdown. Multi-writer shared storage (the default) has no primary and no gap.
 
 **A drain now waits** while a pod of the role is not Ready, for example a writer stuck Pending because its EBS volume is in a zone with no node. A managed node-group upgrade can then time out (`PodEvictionFailure` on EKS). Fix the unready pod; do not force the drain.
 
-**Your own PDB for Arc's pods.** Earlier documentation advised one. A pod selected by two budgets cannot be evicted at all, so the chart refuses to install or upgrade while another PodDisruptionBudget in the namespace selects a role's pods. Delete yours, or set `podDisruptionBudget.<role>.enabled=false` to keep it.
+**Your own PDB for Arc's pods.** Earlier documentation advised one. A pod selected by two budgets cannot be evicted at all. So on `helm install`, `helm upgrade`, and `--dry-run=server`, the chart refuses to proceed while another PodDisruptionBudget in the namespace selects a role's pods, through `matchLabels` or `matchExpressions`. Delete yours, or set `podDisruptionBudget.<role>.enabled=false` to keep it.
+
+The check reads the cluster, so it does not run under `helm template`, a client-side `--dry-run`, or GitOps tools that render with `helm template` (Argo CD). There, check for a second budget yourself (`kubectl get pdb -n <namespace>`).
+
+It also means the identity running Helm needs `list` on `poddisruptionbudgets` in the namespace. With `podDisruptionBudget.enabled=false` it does not.
 
 The bundled SeaweedFS has no budget, because it runs one replica. Draining its node stops shared-storage reads and writes for every role until it is back.
 
