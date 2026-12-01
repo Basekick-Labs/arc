@@ -4,13 +4,13 @@
 
 ## Fix: a config copy that a backup reports as failed is not left in the backup ([#1110](https://github.com/Basekick-Labs/arc/issues/1110))
 
-**Who is affected:** backups that copy `arc.toml`. The copy always goes to the default target. When that target is S3, Azure or GCS, the config is copied only when the request sets `include_config=true`. On a local default target it is copied by default, and a file is left behind only when the directory sync fails after the write.
+**Who is affected:** backups that copy `arc.toml`. The copy always goes to the default target. It is on by default only for a whole-instance backup when no configured backup target is remote; with any S3, Azure or GCS target configured, or for a backup scoped to databases, it is copied only when the request sets `include_config=true`. On a local default target a copy is left behind only when the directory sync fails after the write. The one-minute cleanup bound below applies to any backup write that fails on an S3, Azure or GCS target.
 
-When the config copy fails, the backup carries on without it and records `has_config: false`. If the copy had in fact landed and only the answer was lost (a dropped response, or the one-minute deadline firing just after the store committed), `arc.toml` stayed in the backup anyway: a file holding every target's credentials in a backup whose manifest says it has none. Restore never read it, but nothing told the operator it was there. Arc now deletes that key after a failed config copy on every kind of target, as it already did on remote targets for the other files a backup copies (#1101). The delete is best-effort and never fails the backup. It narrows the case rather than closing it: a delete that reaches the store before a late commit lands cannot remove it, and on a bucket with object versioning or soft delete the deleted copy stays as an old version.
+When the config copy fails, the backup carries on without it and records `has_config: false`. If the copy had in fact landed and only the answer was lost (a dropped response, or the one-minute deadline firing just after the store committed), `arc.toml` stayed in the backup anyway: a file holding every target's credentials in a backup whose manifest says it has none. Restore never read it, but nothing told the operator it was there. Arc now deletes that key after a failed config copy on every kind of target, as #1101 does on remote targets for the other files a backup copies. The delete is best-effort and never fails the backup. It narrows the case rather than closing it: a delete that reaches the store before a late commit lands cannot remove it, and on a bucket with object versioning or soft delete the deleted copy stays as an old version.
 
 The cleanup after any failed backup write now gives up after one minute, so a stalled store can no longer hold a backup (and the lock that keeps other backups and restores out) for the rest of `backup.operation_timeout` while it cleans up. A failed config copy can now take up to two minutes (the write, then the cleanup) before the backup carries on.
 
-The backup manifest is deliberately not cleaned up the same way. On the default target it is the last thing a backup writes, so a manifest that landed while its write reported an error belongs to a complete, restorable backup: the run reports failed, but the backup is listed and can be restored. On any other target the backup stops there without committing on the default target, so it is partial whether the manifest landed or not, and restore refuses it. The failure message and the `/status` error are unchanged; a new warning in the log (`backup_state` `complete_if_committed` or `partial`) says which case applies: on the default target, check the backup list before taking another; on any other target, delete the backup and take another.
+The backup manifest is deliberately not cleaned up the same way. On the default target it is written after every other target has committed, so a manifest that landed while its write reported an error belongs to a complete, restorable backup: the run reports failed, but the backup is listed and can be restored. On any other target the backup stops there without committing on the default target, so it is partial whether the manifest landed or not, and restore refuses it. The failure message and the `/status` error are unchanged; a new warning in the log (`backup_state` `complete_if_committed` or `partial`) says which case applies: on the default target, check the backup list before taking another; on any other target, delete the backup and take another.
 
 ## Fix: on a cluster, a database with no data yet is found on every node, and survives a failover ([#1988](https://github.com/Basekick-Labs/arc/issues/1988))
 
@@ -12665,10 +12665,12 @@ never fails the backup over it. The copy of the metadata database, which had
 no cleanup at all, is covered too.
 
 This covers the files copied into a backup, not the backup manifest or the
-run index, which are deliberately never deleted after a failed write (#1110):
-a manifest that landed belongs to a complete backup, and the index is the
-record that lets a listing find an aborted run's leftovers. The config copy
-gained the same cleanup in #1110.
+run index, which are deliberately never deleted after a failed write (#1110).
+A manifest that landed on the default target belongs to a complete backup; on
+any other target the run is partial either way and restore refuses it. The
+run index is overwritten in place and is the record that lets a listing find
+an aborted run's leftovers. The config copy gained a cleanup of its own in
+#1110, on every kind of target.
 
 Restore cleanup deliberately did not change: it is handed live data keys, and
 since a failed overwrite leaves the previous object intact, deleting there

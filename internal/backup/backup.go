@@ -1262,8 +1262,9 @@ func (m *Manager) CreateBackup(ctx context.Context, opts BackupOptions) (*Backup
 		// its manifest landed, so a Warn line says what the operator should
 		// check: on the default leg the backup may be complete, which "failed"
 		// must not hide; on any other leg it is partial either way. The log,
-		// not the error: the returned error and /status keep the text they
-		// have always had, a published contract. The line carries no Err: the
+		// not the error: the returned error and /status keep main's text
+		// (/status has carried the bare storage error since 26.09; the
+		// returned error is only logged). The line carries no Err: the
 		// caller (BackupHandler.CreateBackup) logs the returned error at Error
 		// already. Decided from the leg alone, with no Exists probe, so this
 		// diagnostic cannot add a failure of its own.
@@ -2302,8 +2303,9 @@ func (m *Manager) cleanupPartialWrite(ctx context.Context, backend storage.Backe
 // earlier draft of this comment claimed the premise moved from the code to the
 // configuration once a destination could be remote. It did not. Every one of
 // the call sites — the data copy, the SQLite copy, the sidecar, the warehouse
-// copy, the Iceberg version hint and the config copy (#1110) — passes a key
-// of the form "<backupID>/…" for an ID this run minted, and no other writer in Arc produces that shape, so the key
+// copy and the Iceberg version hint, plus deleteBackupKey's own call at the
+// config copy (#1110) — passes a key of the form "<backupID>/…" for an ID
+// this run minted, and no other writer in Arc produces that shape, so the key
 // NAMESPACE is what makes the Delete safe — and that is a property of the
 // code, unchanged by where the destination points or how many there are.
 //
@@ -2357,12 +2359,12 @@ func (m *Manager) cleanupPartialWrite(ctx context.Context, backend storage.Backe
 // So the Delete below covers exactly one case: the commit SUCCEEDED and the
 // success never came back — a lost response, or a retry that reported the
 // error after the object had landed. That is the only way a committed object
-// sits at the key after a write returned an error on S3, Azure or GCS. It is cheap insurance
-// against that, and it is honest about what it does not reach: a Delete cannot
-// abort an abandoned S3 multipart upload (the SDK's own abort runs on the
-// failing context, so a CANCELLED one leaves parts behind — buckets taking
-// Arc backups want an AbortIncompleteMultipartUpload lifecycle rule), and it
-// cannot touch uncommitted Azure blocks.
+// sits at the key after a write returned an error on S3, Azure or GCS. It is
+// cheap insurance against that, and it is honest about what it does not
+// reach: a Delete cannot abort an abandoned S3 multipart upload (the SDK's
+// own abort runs on the failing context, so a CANCELLED one leaves parts
+// behind — buckets taking Arc backups want an AbortIncompleteMultipartUpload
+// lifecycle rule), and it cannot touch uncommitted Azure blocks.
 //
 // Best-effort, like the staging branch: logged at Debug and never fatal. The
 // write already failed and that error is the one the caller must surface.
