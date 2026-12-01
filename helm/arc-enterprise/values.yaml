@@ -243,11 +243,11 @@ writer:
   #   OrderedReady (default): writer-N starts once writer-(N-1) is Ready.
   #   Parallel: all writers start together, which shortens a fresh install
   #     or a scale-up. Raft is still bootstrapped only by writer-0; the
-  #     others join it, retrying until it is up. Scale-downs remove writers
-  #     together too, so the chart refuses a drop of more than (n-1)/2 at once.
-  # Rolling updates are one pod at a time either way. Kubernetes cannot change
-  # this on an existing StatefulSet: switching an installed release needs a
-  # `kubectl delete statefulset --cascade=orphan`; the chart says how.
+  #     others join it, retrying until it is up. Writers are never scaled
+  #     down under Parallel (the chart refuses it): switch back first.
+  # Kubernetes cannot change this on an existing StatefulSet: switching an
+  # installed release needs a `kubectl delete statefulset --cascade=orphan`;
+  # the chart refuses the upgrade and says how. See the README.
   podManagementPolicy: OrderedReady
   resources:
     requests: { cpu: 500m, memory: 1Gi }

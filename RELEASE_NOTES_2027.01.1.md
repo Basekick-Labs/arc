@@ -74,9 +74,11 @@ Installs that use a key render exactly as before. The chart's check for a missin
 
 ## New: `writer.podManagementPolicy` in the `arc-enterprise` Helm chart ([#1995](https://github.com/Basekick-Labs/arc/issues/1995))
 
-Writers start one at a time by default (`OrderedReady`), which is unchanged; the rendered manifest is identical to the previous chart. `writer.podManagementPolicy: Parallel` starts them together, for a faster fresh install or scale-up. Raft is still bootstrapped only by writer-0. Under `Parallel`, the chart refuses a scale-down that would remove more than `(n-1)/2` writers at once.
+Writers start one at a time by default (`OrderedReady`), unchanged: the rendered manifest is identical to the previous chart. `writer.podManagementPolicy: Parallel` starts them together, for a faster fresh install or scale-up. Raft is still bootstrapped only by writer-0.
 
-Kubernetes cannot change this field on an installed StatefulSet. Instead of letting the upgrade fail half-way, the chart refuses it and prints the three-step migration, which uses `kubectl delete statefulset --cascade=orphan` and keeps the pods. See the chart README.
+Under `Parallel` the chart refuses to scale writers down. The removed writers would stop at the same moment as the remaining writer that the changed seed list restarts, and that can lose the Raft quorum. Switch back to `OrderedReady` to scale down.
+
+Kubernetes cannot change this field on an installed StatefulSet. Instead of letting the upgrade fail half-way, the chart refuses it and prints the three-step migration, which uses `kubectl delete statefulset --cascade=orphan` and keeps the pods. While the StatefulSet is missing, the chart refuses any change to the writer count. See the chart README.
 
 ## New: the `arc-enterprise` Helm chart is published
 

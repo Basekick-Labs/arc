@@ -354,45 +354,68 @@ Call as: include "arc-enterprise.pdbSelects" (dict "sel" $selector "labels" $pod
 
 {{/*
 Writer podManagementPolicy (#1995), checked against the live StatefulSet.
-`lookup` is empty under `helm template` and client-side dry runs, so this
-runs only against a cluster.
+`lookup` is empty under `helm template`, client-side dry runs and Argo CD,
+so this runs only against a cluster.
 - Kubernetes refuses to change podManagementPolicy on an existing
   StatefulSet; say how to migrate instead of letting the upgrade fail
   half-way with "updates to statefulset spec ... are forbidden".
-- Under Parallel, a scale-down deletes the removed writers at once, and every
-  writer that stops leaves the Raft configuration. More than (n-1)/2 at once
-  from n can lose quorum, so it is refused: scale down a step at a time.
+- writer.replicas is also in every writer's seed list, so changing it
+  restarts a remaining writer. Under Parallel that restart and the removal
+  of the dropped writers happen at once, and the stopping voters can take
+  the Raft quorum with them (a 3 -> 1 drop lost it for good in testing). So
+  under Parallel writers are never scaled down; switch to OrderedReady,
+  which removes one at a time, first.
+- While the writer StatefulSet is missing (the orphan step of that switch),
+  writer.replicas must not change: nothing else would check the drop.
 */}}
 {{- define "arc-enterprise.validate.writerPodManagement" -}}
 {{- $name := include "arc-enterprise.writerName" . -}}
 {{- $live := lookup "apps/v1" "StatefulSet" .Release.Namespace $name | default dict -}}
-{{- $msg := include "arc-enterprise.writerPodManagementCheck" (dict "live" $live "want" (include "arc-enterprise.writerPodManagementPolicy" .) "next" (int .Values.writer.replicas) "name" $name "ns" .Release.Namespace) -}}
+{{- $orphans := list -}}
+{{- if not $live.spec -}}
+{{- /* Ordinals are contiguous from 0: stop at the first missing pod, so a
+     fresh install costs one GET. */ -}}
+{{- $more := true -}}
+{{- range $i := until 16 -}}
+{{- if $more -}}
+{{- $p := lookup "v1" "Pod" $.Release.Namespace (printf "%s-%d" $name $i) | default dict -}}
+{{- if $p.metadata -}}{{- $orphans = append $orphans $i -}}{{- else -}}{{- $more = false -}}{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $msg := include "arc-enterprise.writerPodManagementCheck" (dict "ctx" . "live" $live "orphans" $orphans "name" $name) -}}
 {{- if $msg -}}{{- fail $msg -}}{{- end -}}
 {{- end }}
 
 {{/*
-The check itself, without the lookup, so it can be tested: returns the
-refusal, or nothing.
-Call as: include "arc-enterprise.writerPodManagementCheck" (dict "live" $statefulSet "want" "Parallel" "next" 3 "name" $name "ns" $namespace)
+The check itself, without the lookups, so it can be tested: returns the
+refusal, or nothing. "orphans" lists the ordinals of writer pods that exist
+while the StatefulSet does not (checked up to ordinal 15).
+Call as: include "arc-enterprise.writerPodManagementCheck" (dict "ctx" . "live" $statefulSet "orphans" (list 0 1 2) "name" $name)
 */}}
 {{- define "arc-enterprise.writerPodManagementCheck" -}}
+{{- $ctx := .ctx -}}
+{{- $ns := $ctx.Release.Namespace -}}
+{{- $want := include "arc-enterprise.writerPodManagementPolicy" $ctx -}}
+{{- $next := int $ctx.Values.writer.replicas -}}
 {{- $live := .live | default dict -}}
+{{- $orphans := .orphans | default list -}}
 {{- if $live.spec -}}
-{{- $want := .want -}}
 {{- $has := $live.spec.podManagementPolicy | default "OrderedReady" -}}
+{{- $n := int ($live.spec.replicas | default 1) -}}
 {{- if ne $has $want -}}
 {{- if ($live.metadata | default dict).deletionTimestamp -}}
-{{- printf "StatefulSet %s is being deleted. Wait until it is gone (kubectl -n %s get statefulset %s), then run this upgrade again." .name .ns .name -}}
+{{- printf "StatefulSet %s is being deleted. Wait until it is gone (kubectl -n %s get statefulset %s), then run this upgrade again." .name $ns .name -}}
 {{- else -}}
-{{- printf "writer.podManagementPolicy is %s, but StatefulSet %s was created with %s, and Kubernetes cannot change it in place. To switch: (1) upgrade to this chart version with writer.podManagementPolicy=%s; (2) kubectl -n %s delete statefulset %s --cascade=orphan (the writer pods and volumes stay); (3) run this upgrade again, with the same chart version: the new StatefulSet adopts the running pods without restarting them. Do not drain nodes between (2) and (3)." $want .name $has $has .ns .name -}}
+{{- printf "writer.podManagementPolicy is %s, but StatefulSet %s was created with %s, and Kubernetes cannot change it in place. To switch: (1) upgrade to this chart version with writer.podManagementPolicy=%s; (2) kubectl -n %s delete statefulset %s --cascade=orphan (the writer pods and volumes stay); (3) run this upgrade again, with the same chart version and every other value unchanged, writer.replicas=%d included: the new StatefulSet adopts the running pods without restarting them. Do not drain nodes between (2) and (3), and keep that window short: a writer that stops in it is not replaced." $want .name $has $has $ns .name $n -}}
 {{- end -}}
-{{- else -}}
-{{- $n := int ($live.spec.replicas | default 1) -}}
-{{- $next := int .next -}}
-{{- $tolerated := div (sub $n 1) 2 -}}
-{{- if and (eq $want "Parallel") (ge $n 3) (gt (sub $n $next) $tolerated) -}}
-{{- printf "writer.replicas %d -> %d removes %d writers at once (writer.podManagementPolicy=Parallel deletes them together), and a Raft quorum of %d survives only %d leaving. Scale down in steps of at most %d." $n $next (sub $n $next) $n $tolerated $tolerated -}}
+{{- else if and (eq $want "Parallel") (lt $next $n) -}}
+{{- printf "writer.replicas %d -> %d with writer.podManagementPolicy=Parallel: the removed writers would stop together, and the changed seed list restarts a remaining writer at the same moment, which can lose the Raft quorum. Switch to OrderedReady first (it removes writers one at a time), then scale down." $n $next -}}
 {{- end -}}
+{{- else if $orphans -}}
+{{- $have := len $orphans -}}
+{{- if ne $next $have -}}
+{{- printf "StatefulSet %s does not exist, but %d writer pods do (the --cascade=orphan step of a podManagementPolicy switch). Re-create it with writer.replicas=%d, the number of writers running; change the count in a later upgrade." .name $have $have -}}
 {{- end -}}
 {{- end -}}
 {{- end }}
