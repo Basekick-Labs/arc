@@ -2,6 +2,23 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Fix: on a cluster, database create and delete reach the primary writer from any node ([#1985](https://github.com/Basekick-Labs/arc/issues/1985), [#1986](https://github.com/Basekick-Labs/arc/issues/1986))
+
+**Who is affected:** clusters where clients reach Arc through a load balancer or a Service that spreads requests across nodes (Terraform, arcli, scripts).
+
+- **Create on a standby writer (local storage, failover).** `POST /api/v1/databases` sent to a standby writer created the database on that standby's own disk. It answered 201, but the primary and the readers answered 404 for it, and nothing could delete it. A standby writer now forwards the create to the primary writer, as it forwards writes (#1270) and as a reader forwards a create. When it cannot (no primary reachable during a failover, or a primary on an older build), it answers 503 with `Retry-After: 5` and creates nothing. A primary that is giving up the role refuses a create the same way: once it has claimed its exit, or, with `cluster.stream_takeover` on, as soon as another writer is designated. The same applies on a single bucket shared by one primary and its standbys with `shared_storage_mode` off (#1603). There, a create on a standby used to reach the shared bucket and be visible everywhere; it now goes to the primary too, and during a failover window, or before a primary is first designated, it answers 503 instead of succeeding.
+- **Delete on any node but the primary writer.** `DELETE /api/v1/databases/:name` was refused with 503 everywhere except the primary writer (the Raft-leader writer with shared storage, the designated primary on local storage). Every other node now forwards it to the primary writer, with the caller's identity and the query string (`confirm`, `allow_unreachable`). The forward is sent once and never retried: a delete may have run before an error, and a retry answers 404. Answers:
+  - the primary's answer, copied through;
+  - 503 with `Retry-After: 5` and "nothing was deleted" when the primary could not be reached;
+  - 504 when the delete was sent but got no answer: it may have run;
+  - the previous 503 ("is not primary writer") when no primary is known or the primary runs an older build, as before without `Retry-After`; and with `Retry-After: 5` when the delete was already forwarded once (the forwarding node's view of the primary was a moment old).
+
+  The forwarding node still checks `delete.enabled`, the name, `confirm=true` and reserved names before it forwards. The primary checks them again, along with admin permission. A forwarded delete may take as long as the primary needs: it is bounded by `cluster.import_forward_timeout_ms` (default 1 h; `0` removes the bound), not the 60 s write-forward timeout. Forwarded creates and deletes are counted in `arc_cluster_writes_forwarded_total` with the forwarded writes, as forwarded creates from readers already were.
+
+A forwarded delete is authorised on the primary by the caller's token, asserted by the forwarding node under the cluster's shared secret (#1305), as forwarded writes, queries and creates already are; the primary checks that the token is still valid and has admin. A node holding `cluster.shared_secret` can therefore now ask the primary to delete a database on behalf of an admin token, where before it could forward only writes, queries and creates. Keep the secret to cluster members, as before.
+
+**Rolling upgrade:** a node forwards a create or delete only to a primary that advertises the new capability (`forward_database_create_v1`, `forward_database_delete_v1`). Until the primary is upgraded, a create on a standby writer answers 503 instead of landing on the standby, and a delete on any other node answers 503 as before.
+
 ## New: telemetry reports whether a node runs the Iceberg export, and where it publishes
 
 The telemetry report (on by default; `telemetry.enabled = false` or

@@ -93,8 +93,13 @@ func TestRouteReadQueryWithNoPeersIsUnavailable(t *testing.T) {
 // Every build that forwards a database create accepts one, and says so.
 func TestForwardDatabaseCreateCapabilityIsAdvertised(t *testing.T) {
 	c := originRig(t, "writer-1", RoleWriter)
-	if !hasCapability(c.localCapabilities(), CapabilityForwardDatabaseCreate) {
-		t.Fatalf("capabilities %v lack %s", c.localCapabilities(), CapabilityForwardDatabaseCreate)
+	for _, want := range []string{CapabilityForwardDatabaseCreate, CapabilityForwardDatabaseDelete} {
+		if !hasCapability(c.localCapabilities(), want) {
+			t.Fatalf("capabilities %v lack %s", c.localCapabilities(), want)
+		}
+	}
+	if (&Coordinator{}).peerDatabaseDelete("anyone") {
+		t.Fatal("a peer was assumed to accept a forwarded delete with no Raft state")
 	}
 	if (&Coordinator{}).peerDatabaseCreate("anyone") {
 		t.Fatal("a peer was assumed to accept a forwarded create with no Raft state")

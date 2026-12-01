@@ -105,6 +105,16 @@ type RouterConfig struct {
 	// arrives at this standby writer should be forwarded to (#1270).
 	StandbyWriteTarget func() (*Node, bool)
 
+	// StandbyCreateTarget, when set, names the primary writer a database
+	// create that arrives at this standby writer should be forwarded to
+	// (#1985, Coordinator.DatabaseCreateForwardTarget).
+	StandbyCreateTarget func() (*Node, bool)
+
+	// PrimaryWriterTarget, when set, names the node that is the primary
+	// writer (Coordinator.IsPrimaryWriter) when it is another node: where a
+	// database delete is forwarded (#1986).
+	PrimaryWriterTarget func() (*Node, bool)
+
 	// WriteTimeout bounds one forwarded write, upload and processing
 	// included. Default 60 s: forwarded writes are never retried once sent.
 	WriteTimeout time.Duration
@@ -132,8 +142,15 @@ type RouterConfig struct {
 	// PeerDatabaseCreate reports whether a peer accepts a forwarded
 	// POST /api/v1/databases (CapabilityForwardDatabaseCreate).
 	// RouteDatabaseCreate forwards only to such a writer; nil, or a writer
-	// without it, creates the database locally.
+	// without it, creates the database locally. StandbyDatabaseCreateTarget
+	// names only such a primary; nil, or a primary without it, names none.
 	PeerDatabaseCreate func(nodeID string) bool
+
+	// PeerDatabaseDelete reports whether a peer accepts a forwarded
+	// DELETE /api/v1/databases/:name (CapabilityForwardDatabaseDelete).
+	// RouteDatabaseDelete forwards only to such a primary; nil, or a primary
+	// without it, is ErrNoCapablePeer.
+	PeerDatabaseDelete func(nodeID string) bool
 
 	// WriteDialContext, when set, opens the connections of forwarded writes
 	// and imports instead of a net.Dialer; still bounded by
@@ -279,10 +296,11 @@ func (r *Router) RouteWrite(ctx context.Context, req *http.Request) (*http.Respo
 
 // RouteDatabaseCreate forwards POST /api/v1/databases from a node that does
 // not ingest (a reader or compactor) to the writer RouteWrite would pick, so
-// the database is created where its writes land. Only to a writer that
-// advertises CapabilityForwardDatabaseCreate: an older one would refuse the
-// forwarded identity on that route, so ErrNoCapablePeer tells the caller to
-// create it locally, as before. The target is not shopped for: a write goes
+// the database is created where its writes land. A standby writer forwards
+// its creates through StandbyDatabaseCreateTarget instead (#1985). Only to a
+// writer that advertises CapabilityForwardDatabaseCreate: an older one would
+// refuse the forwarded identity on that route, so ErrNoCapablePeer tells the
+// caller to create it locally, as before. The target is not shopped for: a write goes
 // to the primary for a reason. Sent once, never retried (ForwardWriteTo).
 //
 // With a primary designated but not reachable (a failover window),
@@ -302,6 +320,46 @@ func (r *Router) RouteDatabaseCreate(ctx context.Context, req *http.Request) (*h
 		return nil, ErrNoCapablePeer
 	}
 	return r.ForwardWriteTo(ctx, writer, req)
+}
+
+// StandbyDatabaseCreateTarget names the primary writer a database create
+// arriving at this standby writer is forwarded to (#1985), when the cluster
+// names one and it accepts a forwarded create (PeerDatabaseCreate). False
+// otherwise, and on a nil router: the caller then creates locally only if
+// this node may (Coordinator.MayCreateDatabase), never on a standby.
+func (r *Router) StandbyDatabaseCreateTarget() (*Node, bool) {
+	if r == nil || r.cfg.StandbyCreateTarget == nil || r.cfg.PeerDatabaseCreate == nil {
+		return nil, false
+	}
+	n, ok := r.cfg.StandbyCreateTarget()
+	if !ok || n == nil || !r.cfg.PeerDatabaseCreate(n.ID) {
+		return nil, false
+	}
+	return n, true
+}
+
+// RouteDatabaseDelete forwards DELETE /api/v1/databases/:name from a node
+// that is not the primary writer to the one that is (#1986). No primary this
+// node can address: ErrNoWriterAvailable. A primary that does not advertise
+// CapabilityForwardDatabaseDelete (it would refuse the forwarded identity on
+// this route): ErrNoCapablePeer. Sent once, never retried: the delete may
+// have run before an error, and a retry answers 404.
+//
+// Bounded by ImportTimeout, not WriteTimeout: the primary bounds a database
+// delete by its file count (requestTimeout per file), so a large one outlasts
+// a write's 60 s and would be answered 504 while it still runs (#1070).
+func (r *Router) RouteDatabaseDelete(ctx context.Context, req *http.Request) (*http.Response, error) {
+	if r.cfg.PrimaryWriterTarget == nil {
+		return nil, ErrNoWriterAvailable
+	}
+	node, ok := r.cfg.PrimaryWriterTarget()
+	if !ok || node == nil {
+		return nil, ErrNoWriterAvailable
+	}
+	if r.cfg.PeerDatabaseDelete == nil || !r.cfg.PeerDatabaseDelete(node.ID) {
+		return nil, ErrNoCapablePeer
+	}
+	return r.ForwardImportTo(ctx, node, req)
 }
 
 // RouteImport is RouteWrite for an import (/api/v1/import/*): the same

@@ -29,11 +29,20 @@ const CapabilityForwardIdentity = "forward_identity_v1"
 const CapabilityForwardReadQueries = "forward_read_queries_v1"
 
 // CapabilityForwardDatabaseCreate is advertised by builds that accept
-// POST /api/v1/databases forwarded from a node that does not ingest (a
-// reader or compactor). Router.RouteDatabaseCreate forwards it only to a
-// writer that advertises it; otherwise the database is created locally, as
-// older builds did.
+// POST /api/v1/databases forwarded from another node: a reader or compactor
+// (Router.RouteDatabaseCreate), or a standby writer (#1985,
+// Router.StandbyDatabaseCreateTarget). A reader or compactor forwards it only
+// to a writer that advertises it and otherwise creates the database itself,
+// as older builds did; a standby writer without such a primary refuses the
+// create (503) rather than make it on its own storage.
 const CapabilityForwardDatabaseCreate = "forward_database_create_v1"
+
+// CapabilityForwardDatabaseDelete is advertised by builds that accept
+// DELETE /api/v1/databases/:name forwarded from a node that is not the
+// primary writer (#1986). Router.RouteDatabaseDelete forwards it only to a
+// primary that advertises it; otherwise the delete is refused (503), as older
+// builds did.
+const CapabilityForwardDatabaseDelete = "forward_database_delete_v1"
 
 type forwardTokenKey struct{}
 
@@ -199,6 +208,62 @@ func (c *Coordinator) peerDatabaseCreate(nodeID string) bool {
 	}
 	n, ok := fsm.GetNode(nodeID)
 	return ok && hasCapability(n.Capabilities, CapabilityForwardDatabaseCreate)
+}
+
+// peerDatabaseDelete reports whether a peer advertises
+// CapabilityForwardDatabaseDelete. A peer this node has no record of is not
+// assumed capable: the fallback is the refusal older builds give.
+func (c *Coordinator) peerDatabaseDelete(nodeID string) bool {
+	if c.raftNode == nil {
+		return false
+	}
+	fsm := c.raftNode.FSM()
+	if fsm == nil {
+		return false
+	}
+	n, ok := fsm.GetNode(nodeID)
+	return ok && hasCapability(n.Capabilities, CapabilityForwardDatabaseDelete)
+}
+
+// setDatabaseForwardTargets wires database create and delete forwarding into
+// the router's configuration: a standby writer's create to the primary
+// (#1985), a reader's or compactor's create to the writer, and a delete from
+// any node but the primary writer to it (#1986), each only to a peer that
+// advertises the capability.
+func (c *Coordinator) setDatabaseForwardTargets(cfg *RouterConfig) {
+	cfg.StandbyCreateTarget = c.DatabaseCreateForwardTarget
+	cfg.PrimaryWriterTarget = c.PrimaryWriterTarget
+	cfg.PeerDatabaseCreate = c.peerDatabaseCreate
+	cfg.PeerDatabaseDelete = c.peerDatabaseDelete
+}
+
+// PrimaryWriterTarget names the node IsPrimaryWriter holds on, as this node
+// sees it, when that is another node a request can be forwarded to (#1986):
+// in shared storage the Raft leader, if it is a writer; otherwise the
+// designated primary writer (the failover manager exists whenever Raft runs
+// without shared storage, so there is no "every writer is primary" case).
+// False without Raft, with no leader or designation known, when it is this
+// node, or when that node is not a healthy writer with an API address. The
+// target checks IsPrimaryWriter itself on arrival, so a stale view is refused
+// there, never acted on.
+func (c *Coordinator) PrimaryWriterTarget() (*Node, bool) {
+	if c.raftNode == nil || c.localNode == nil {
+		return nil, false
+	}
+	var id string
+	if c.cfg.SharedStorageMode {
+		id = c.raftNode.LeaderID()
+	} else {
+		id = c.designatedPrimaryWriterID()
+	}
+	if id == "" || id == c.localNode.ID {
+		return nil, false
+	}
+	n, ok := c.registry.Get(id)
+	if !ok || n.Role != RoleWriter || !n.IsHealthy() || n.APIAddress == "" {
+		return nil, false
+	}
+	return n, true
 }
 
 // ForwardIdentityHeaderValues returns every value of a request header.
