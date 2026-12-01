@@ -225,6 +225,18 @@ func (c *Coordinator) peerDatabaseDelete(nodeID string) bool {
 	return ok && hasCapability(n.Capabilities, CapabilityForwardDatabaseDelete)
 }
 
+// setDatabaseForwardTargets wires database create and delete forwarding into
+// the router's configuration: a standby writer's create to the primary
+// (#1985), a reader's or compactor's create to the writer, and a delete from
+// any node but the primary writer to it (#1986), each only to a peer that
+// advertises the capability.
+func (c *Coordinator) setDatabaseForwardTargets(cfg *RouterConfig) {
+	cfg.StandbyCreateTarget = c.DatabaseCreateForwardTarget
+	cfg.PrimaryWriterTarget = c.PrimaryWriterTarget
+	cfg.PeerDatabaseCreate = c.peerDatabaseCreate
+	cfg.PeerDatabaseDelete = c.peerDatabaseDelete
+}
+
 // PrimaryWriterTarget names the node IsPrimaryWriter holds on, as this node
 // sees it, when that is another node a request can be forwarded to (#1986):
 // in shared storage the Raft leader, if it is a writer; otherwise the

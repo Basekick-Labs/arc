@@ -127,6 +127,15 @@ func TestPrimaryWriterTarget(t *testing.T) {
 	if n, ok := c.PrimaryWriterTarget(); !ok || n.ID != "w-1" {
 		t.Fatalf("designated primary: %v %v", n, ok)
 	}
+	// The router the coordinator builds is given these targets.
+	var rc RouterConfig
+	c.setDatabaseForwardTargets(&rc)
+	if rc.StandbyCreateTarget == nil || rc.PrimaryWriterTarget == nil || rc.PeerDatabaseCreate == nil || rc.PeerDatabaseDelete == nil {
+		t.Fatalf("database forwarding not wired into the router config: %+v", rc)
+	}
+	if n, ok := rc.PrimaryWriterTarget(); !ok || n.ID != "w-1" {
+		t.Fatalf("router config's primary target: %v %v", n, ok)
+	}
 	dead := writerNode("w-1", "127.0.0.1:9")
 	dead.UpdateState(StateUnhealthy)
 	_ = c.registry.Register(dead)

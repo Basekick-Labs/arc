@@ -631,7 +631,7 @@ func NewCoordinator(cfg *CoordinatorConfig) (*Coordinator, error) {
 	// Built with the router, before any request can be forwarded here: an
 	// assertion is checked against it from the first one (#1305).
 	c.forwardNonces = security.NewForwardNonceCache(security.ForwardIdentityTolerance)
-	c.router = NewRouter(&RouterConfig{
+	routerCfg := &RouterConfig{
 		Timeout:   routeTimeout,
 		Retries:   cfg.Config.RouteRetries,
 		Strategy:  LoadBalanceRoundRobin,
@@ -649,17 +649,15 @@ func NewCoordinator(cfg *CoordinatorConfig) (*Coordinator, error) {
 			return c.designatedPrimaryWriterID()
 		},
 		StandbyWriteTarget:  c.WriteForwardTarget,
-		StandbyCreateTarget: c.DatabaseCreateForwardTarget,
-		PrimaryWriterTarget: c.PrimaryWriterTarget,
 		WriteTimeout:        time.Duration(cfg.Config.WriteForwardTimeoutMs) * time.Millisecond,
 		ImportTimeout:       time.Duration(max(cfg.Config.ImportForwardTimeoutMs, 0)) * time.Millisecond,
 		SharedSecret:        cfg.Config.SharedSecret,
 		ClusterName:         cfg.Config.ClusterName,
 		PeerForwardIdentity: c.peerForwardIdentity,
 		PeerReadQueries:     c.peerReadQueries,
-		PeerDatabaseCreate:  c.peerDatabaseCreate,
-		PeerDatabaseDelete:  c.peerDatabaseDelete,
-	})
+	}
+	c.setDatabaseForwardTargets(routerCfg)
+	c.router = NewRouter(routerCfg)
 
 	// Initialize writer failover manager (Phase 3) — requires license and Raft.
 	//
