@@ -55,6 +55,23 @@ The chart now creates one PodDisruptionBudget per role (writer, reader, compacto
 
 A budget is necessary, not sufficient: drain one node at a time and check the Raft voter count between drains. The chart README's "Node drains and PodDisruptionBudgets" section has the procedure, and what draining the primary writer's node costs. Follow-ups: #2000, #2001, #2002.
 
+## New: the `arc-enterprise` Helm chart takes an offline licence file, for air-gapped clusters ([#1996](https://github.com/Basekick-Labs/arc/issues/1996))
+
+Arc has verified offline licence files (`license.file_path`) since 26.09.1, but the chart could only pass a key, so an air-gapped Kubernetes cluster had no way to license Arc. Set `license.file.existingSecret`, a Secret holding the file, or `--set-file license.file.content=<file>`. The chart then:
+- mounts the file read-only on writers, readers and the compactor;
+- sets `ARC_LICENSE_FILE_PATH`;
+- sets no `ARC_LICENSE_KEY`.
+
+It must be an unbound (site) licence file: a machine-bound file cannot verify on Kubernetes pods. With `content`, the chart refuses a bound file at render time, and renewing the file rolls the pods.
+
+The chart also refuses:
+- a key and a file together (Arc would ignore the key);
+- `ARC_LICENSE_*` in a role's `extraEnv`.
+
+**Action required on upgrade** if a role's `extraEnv` sets `ARC_LICENSE_KEY` or `ARC_LICENSE_FILE_PATH`, for example to point at a licence file baked into a custom image. The chart now refuses that. Move it to `license.key` / `license.existingSecret`, or to `license.file.*`.
+
+Installs that use a key render exactly as before. The chart's check for a missing licence now lives in one place. A second copy in `secret-shared-secret.yaml` refused every key-less install, whatever the first copy's `lookup` fallback found, so that fallback had never taken effect. It has been removed, and behaviour is unchanged.
+
 ## New: the `arc-enterprise` Helm chart is published
 
 Releases used to ship only the OSS chart (`arc-<version>.tgz`). The Arc Enterprise chart, with writer, reader and compactor StatefulSets and both storage layouts, is now published as an OCI artifact at `oci://ghcr.io/basekick-labs/charts/arc-enterprise`, signed with cosign like the images, and attached to the release:

@@ -38,15 +38,66 @@ anything else (type, minimum) is caught by values.schema.json first.
 {{- end }}
 
 {{/*
-License key is required unless an existing Secret (chart-managed from a
-prior install, or operator-supplied) already contains it.
+A licence is required: a key (license.key or license.existingSecret) or an
+offline licence file (license.file.*, #1996), not both, and not through a
+role's extraEnv.
 */}}
 {{- define "arc-enterprise.validate.license" -}}
-{{- if and (not .Values.license.existingSecret) (not .Values.license.key) -}}
-{{- $existing := lookup "v1" "Secret" .Release.Namespace (include "arc-enterprise.licenseSecretName" .) -}}
-{{- if not $existing -}}
-{{- fail "license.key is required (or set license.existingSecret)" -}}
+{{- $lic := .Values.license | default dict -}}
+{{- $f := $lic.file | default dict -}}
+{{- $file := eq (include "arc-enterprise.licenseFileSet" .) "true" -}}
+{{- $keySource := or $lic.existingSecret $lic.key -}}
+{{- range $role := list "writer" "reader" "compactor" -}}
+{{- range (index $.Values $role).extraEnv -}}
+{{- if hasPrefix "ARC_LICENSE_" (toString .name) -}}
+{{- fail (printf "set the licence with license.key, license.existingSecret or license.file.*, not %s.extraEnv (%s)" $role .name) -}}
 {{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if and $file $keySource -}}
+{{- fail "set a licence key (license.key / license.existingSecret) or a licence file (license.file.*), not both: Arc uses the file and ignores the key. On an upgrade with --reuse-values, clear the one you are leaving with --set license.key= --set license.existingSecret= (or --set license.file.existingSecret= --set license.file.content=)." -}}
+{{- end -}}
+{{- if and $f.existingSecret $f.content -}}
+{{- fail "set license.file.existingSecret or license.file.content, not both" -}}
+{{- end -}}
+{{- /* No lookup fallback for a Secret left by an earlier install: the
+     chart-managed one is rendered only while license.key is set, so an
+     upgrade that clears the key deletes it. (A second copy of this check in
+     secret-shared-secret.yaml refused every key-less install whatever the
+     lookup returned, so the fallback never took effect.) */ -}}
+{{- if and (not $file) (not $keySource) -}}
+{{- fail "a licence is required: set license.key, license.existingSecret, or an offline licence file with license.file.existingSecret or --set-file license.file.content=<file>" -}}
+{{- end -}}
+{{- if and (not $f.existingSecret) $f.content -}}
+{{- include "arc-enterprise.validate.licenseFileContent" $f.content -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+An offline licence file passed as license.file.content: JSON with
+license_file (base64 of the signed licence) and license_signature. The
+signature is Arc's to check; the chart refuses what cannot work on
+Kubernetes:
+a file bound to one machine (machine_fingerprint), whose fingerprint (MAC
+addresses, CPU count) differs on every pod, so it would leave Arc
+unlicensed. Expiry is Arc's to judge, not the chart's: a paid licence keeps
+working through a grace period after expires_at, and a render-time clock
+check would stop an installed release from upgrading at all once the date
+passed. On a multi-writer cluster that stops it;
+on local storage or a single-writer shared cluster it runs as standalone
+nodes, with only a warning.
+*/}}
+{{- define "arc-enterprise.validate.licenseFileContent" -}}
+{{- $doc := fromJson . -}}
+{{- if or (not (kindIs "string" $doc.license_file)) (not (kindIs "string" $doc.license_signature)) (not $doc.license_file) (not $doc.license_signature) -}}
+{{- fail "license.file.content is not an Arc offline licence file (JSON with license_file and license_signature)" -}}
+{{- end -}}
+{{- $signed := $doc.license_file | b64dec | fromJson -}}
+{{- if hasKey $signed "Error" -}}
+{{- fail "license.file.content: license_file does not decode to a licence" -}}
+{{- end -}}
+{{- if $signed.machine_fingerprint -}}
+{{- fail "license.file.content is bound to one machine (machine_fingerprint). On Kubernetes every pod has its own fingerprint, so it cannot verify: use an unbound (site) licence file." -}}
 {{- end -}}
 {{- end }}
 

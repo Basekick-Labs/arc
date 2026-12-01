@@ -52,8 +52,29 @@
         },
         "key": {
           "type": "string"
+        },
+        "file": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "description": "Offline licence file (#1996): a Secret (existingSecret) or the file itself (content, via --set-file). Instead of license.key/existingSecret, not with them.",
+          "properties": {
+            "existingSecret": {
+              "type": "string"
+            },
+            "secretKey": {
+              "type": "string",
+              "pattern": "^[-_a-zA-Z0-9][-._a-zA-Z0-9]*$"
+            },
+            "content": {
+              "type": "string"
+            }
+          }
         }
-      }
+      },
+      "additionalProperties": false
     },
     "auth": {
       "type": "object",

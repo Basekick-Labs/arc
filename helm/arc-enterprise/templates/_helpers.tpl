@@ -281,11 +281,7 @@ Call as: include "arc-enterprise.commonClusterEnv" .
     secretKeyRef:
       name: {{ include "arc-enterprise.sharedSecretName" . }}
       key: shared-secret
-- name: ARC_LICENSE_KEY
-  valueFrom:
-    secretKeyRef:
-      name: {{ include "arc-enterprise.licenseSecretName" . }}
-      key: license-key
+{{- include "arc-enterprise.licenseEnv" . }}
 {{- if or .Values.auth.bootstrapToken.existingSecret .Values.auth.bootstrapToken.value }}
 - name: ARC_AUTH_BOOTSTRAP_TOKEN
   valueFrom:
@@ -557,3 +553,83 @@ chart renders. Readers always exist (the schema requires one or more).
 {{- if .Values.compactor.enabled -}}{{- $roles = append $roles "compactor" -}}{{- end -}}
 {{- $roles | toJson -}}
 {{- end -}}
+Offline licence file (#1996): "true" when license.file.existingSecret or
+license.file.content is set. Arc then verifies the licence from the file
+alone (ARC_LICENSE_FILE_PATH wins over a key), so no ARC_LICENSE_KEY is set.
+*/}}
+{{- define "arc-enterprise.licenseFileSet" -}}
+{{- $f := (.Values.license | default dict).file | default dict -}}
+{{- or (ne ($f.existingSecret | default "") "") (ne ($f.content | default "") "") -}}
+{{- end }}
+
+{{- define "arc-enterprise.licenseFileSecretName" -}}
+{{- $f := (.Values.license | default dict).file | default dict -}}
+{{- if $f.existingSecret -}}
+{{ $f.existingSecret }}
+{{- else -}}
+{{ printf "%s-license-file" (include "arc-enterprise.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- end -}}
+{{- end }}
+
+{{- define "arc-enterprise.licenseFileKey" -}}
+{{- ((.Values.license | default dict).file | default dict).secretKey | default "license.json" -}}
+{{- end }}
+
+{{/*
+The licence env var: the file path when a licence file is configured,
+otherwise the key from its Secret (unchanged from earlier charts).
+*/}}
+{{- define "arc-enterprise.licenseEnv" -}}
+{{- if eq (include "arc-enterprise.licenseFileSet" .) "true" }}
+- name: ARC_LICENSE_FILE_PATH
+  value: {{ printf "/etc/arc/license/%s" (include "arc-enterprise.licenseFileKey" .) | quote }}
+{{- else }}
+- name: ARC_LICENSE_KEY
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "arc-enterprise.licenseSecretName" . }}
+      key: license-key
+{{- end }}
+{{- end }}
+
+{{/*
+Licence file volume and mount, included by writer, reader and compactor.
+Mode 0444: Arc runs as a non-root user, and with 0440 the file would be
+readable only through podSecurityContext.fsGroup; an override without one
+would leave every pod unlicensed and, on local storage, silently standalone
+(#2005). Only the named key is projected, so a wrong secretKey fails the
+mount rather than Arc's startup.
+*/}}
+{{- define "arc-enterprise.licenseFileVolumeMount" -}}
+{{- if eq (include "arc-enterprise.licenseFileSet" .) "true" }}
+- name: license-file
+  mountPath: /etc/arc/license
+  readOnly: true
+{{- end }}
+{{- end }}
+
+{{- define "arc-enterprise.licenseFileVolume" -}}
+{{- if eq (include "arc-enterprise.licenseFileSet" .) "true" }}
+- name: license-file
+  secret:
+    secretName: {{ include "arc-enterprise.licenseFileSecretName" . | quote }}
+    defaultMode: 0444
+    items:
+      - key: {{ include "arc-enterprise.licenseFileKey" . | quote }}
+        path: {{ include "arc-enterprise.licenseFileKey" . | quote }}
+{{- end }}
+{{- end }}
+
+{{/*
+Pod annotations for Arc's roles: podAnnotations, plus a checksum of a
+chart-managed licence file, so renewing it with --set-file rolls the pods
+(Arc reads the file once, at start).
+*/}}
+{{- define "arc-enterprise.podAnnotations" -}}
+{{- $a := deepCopy (.Values.podAnnotations | default dict) -}}
+{{- $f := (.Values.license | default dict).file | default dict -}}
+{{- if and (not $f.existingSecret) $f.content -}}
+{{- $_ := set $a "checksum/license-file" ($f.content | sha256sum) -}}
+{{- end -}}
+{{- toYaml $a -}}
+{{- end }}

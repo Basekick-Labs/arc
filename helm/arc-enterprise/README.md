@@ -170,6 +170,32 @@ The identity needs `roles/storage.objectAdmin` on the bucket, plus
 bucket without hierarchical namespace or requester pays, and turn soft delete
 off: compaction deletes continuously.
 
+### Offline licence file (air-gapped clusters)
+
+Arc can verify an offline licence file from disk, with no activation calls to the licence server. Use it **instead of** `license.key`: Arc uses the file and ignores any key, so the chart refuses both.
+
+```bash
+# Recommended: keep the file in a Secret you manage.
+kubectl -n arc create secret generic arc-license-file --from-file=license.json=./arc-license.json
+helm install arc-ent helm/arc-enterprise -n arc \
+  --set license.file.existingSecret=arc-license-file \
+  --set cluster.sharedSecret.value=$(openssl rand -hex 32)
+
+# Or let the chart create the Secret. The file is then also stored in the Helm release.
+helm install arc-ent helm/arc-enterprise -n arc --set-file license.file.content=./arc-license.json ...
+```
+
+- **It must be an unbound (site) licence file.** A file bound to one machine checks a fingerprint (MAC addresses, CPU count) that differs on every pod, so it cannot verify on Kubernetes. With `license.file.content`, the chart refuses a bound file at render time. With `existingSecret` it cannot see the file. Expiry is Arc's to judge: a paid licence keeps working through its grace period.
+- The file is mounted read-only at `/etc/arc/license/<secretKey>` (default `license.json`) on writers, readers and the compactor, with mode `0444`.
+- **Arc reads it once, at start.** Renewing `license.file.content` rolls the pods. After updating an `existingSecret`, run `kubectl -n arc rollout restart statefulset -l app.kubernetes.io/instance=arc-ent`.
+- **Check it took.** `GET /health` shows `"license": {"status": "active", "source": "file", ...}`; in a paid licence's grace period after expiry, the status is `grace_period` or `writes_stopped`. A licence that fails leaves `"status": "unlicensed"`.
+  - On a multi-writer shared cluster, Arc then stops.
+  - On local storage or a single-writer shared cluster, the pod still goes Ready and runs standalone, outside the cluster.
+- **Switching from a key to a file** with `--reuse-values`: clear the key in the same upgrade, with `--set license.key= --set license.existingSecret= --set license.file.existingSecret=arc-license-file`.
+  - That upgrade deletes the chart's key Secret while the old pods are still being replaced.
+  - A pod of the old revision that has to restart in that window fails with `CreateContainerConfigError: secret "<release>-arc-enterprise-license" not found`, and the rollout waits on it.
+  - Delete that pod (`kubectl delete pod <name>`); it comes back with the file.
+
 ### Authentication (admin token + cluster replication)
 
 ```yaml

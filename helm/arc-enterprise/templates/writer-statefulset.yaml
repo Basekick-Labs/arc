@@ -15,7 +15,7 @@ spec:
     metadata:
       labels:
         {{- include "arc-enterprise.roleLabels" (dict "ctx" . "role" "writer") | nindent 8 }}
-      {{- with .Values.podAnnotations }}
+      {{- with include "arc-enterprise.podAnnotations" . | fromYaml }}
       annotations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
@@ -72,6 +72,9 @@ spec:
             - name: data
               mountPath: /app/data
             {{- include "arc-enterprise.gcsVolumeMount" . | nindent 12 }}
+            {{- if eq (include "arc-enterprise.licenseFileSet" .) "true" }}
+            {{- include "arc-enterprise.licenseFileVolumeMount" . | nindent 12 }}
+            {{- end }}
             {{- if .Values.cluster.tls.enabled }}
             - name: tls
               mountPath: /etc/arc/tls
@@ -104,9 +107,12 @@ spec:
             periodSeconds: 5
           resources:
             {{- toYaml .Values.writer.resources | nindent 12 }}
-      {{- if or .Values.cluster.tls.enabled (eq (include "arc-enterprise.gcsKeyMounted" .) "true") }}
+      {{- if or .Values.cluster.tls.enabled (eq (include "arc-enterprise.gcsKeyMounted" .) "true") (eq (include "arc-enterprise.licenseFileSet" .) "true") }}
       volumes:
         {{- include "arc-enterprise.gcsVolume" . | nindent 8 }}
+        {{- if eq (include "arc-enterprise.licenseFileSet" .) "true" }}
+        {{- include "arc-enterprise.licenseFileVolume" . | nindent 8 }}
+        {{- end }}
         {{- if .Values.cluster.tls.enabled }}
         - name: tls
           secret:
