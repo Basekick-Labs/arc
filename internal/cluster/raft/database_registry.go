@@ -23,9 +23,12 @@ import (
 //
 // Existing databases are backfilled once per cluster, by the primary writer
 // from its own markers (CommandBackfillDatabases, in chunks; the last sets
-// databasesBackfilled). Until then an unregistered name leaves a tombstone at
-// its log index, and a backfill read before that index skips the name: a
-// database deleted while the backfill listed its marker is not brought back.
+// databasesBackfilled). Until then an unregistered name leaves a tombstone,
+// and the backfill skips every tombstoned name: a delete removes the entry
+// before its marker, so a backfill listing in between, an unregister that
+// commits late, or a delete that ran on another primary would otherwise bring
+// the database back. A name re-created after its tombstone is not lost: once
+// the flag is on, every create registers itself.
 // Once backfilled, the registry decides existence on a cluster with storage
 // per node (the API's rule, Coordinator.DatabaseRegistryDecides): a marker an
 // earlier primary left on its own disk no longer makes a database.
@@ -58,14 +61,12 @@ type UnregisterDatabasePayload struct {
 }
 
 // BackfillDatabasesPayload registers the databases the primary writer found
-// on its own storage. ReadIndex is the FSM index the primary had applied
-// before it listed them: a name unregistered after it is skipped. Final sets
-// databasesBackfilled; no backfill is accepted after it.
+// on its own storage, but none that was unregistered since the flag. Final
+// sets databasesBackfilled; no backfill is accepted after it.
 type BackfillDatabasesPayload struct {
-	Names     []string  `json:"names,omitempty"`
-	ReadIndex uint64    `json:"read_index"`
-	Final     bool      `json:"final"`
-	Now       time.Time `json:"now"`
+	Names []string  `json:"names,omitempty"`
+	Final bool      `json:"final"`
+	Now   time.Time `json:"now"`
 }
 
 // DatabaseRegistryEntry is one registered database, in a snapshot.
@@ -125,6 +126,7 @@ func (f *ClusterFSM) applyRegisterDatabases(payload []byte) interface{} {
 }
 
 func (f *ClusterFSM) applyUnregisterDatabase(payload []byte, index uint64) interface{} {
+	// index: when the tombstone was laid, kept for diagnosis only.
 	var p UnregisterDatabasePayload
 	if err := json.Unmarshal(payload, &p); err != nil {
 		return fmt.Errorf("failed to unmarshal unregister database payload: %w", err)
@@ -163,7 +165,7 @@ func (f *ClusterFSM) applyBackfillDatabases(payload []byte) interface{} {
 		return errors.New("database registry: already backfilled")
 	}
 	for _, n := range p.Names {
-		if at, ok := f.databaseTombstones[n]; ok && at > p.ReadIndex {
+		if _, ok := f.databaseTombstones[n]; ok {
 			continue
 		}
 		if _, ok := f.databases[n]; !ok {

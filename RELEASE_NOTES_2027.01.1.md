@@ -13,7 +13,7 @@ Database existence now lives in the cluster state, as a registry replicated by R
 - A create records the database there, after writing its marker. A delete removes it, before the marker goes.
 - Every node finds a registered database: `GET`, the listing and `SHOW DATABASES`. A `GET` that would answer 404 first catches up with the leader once, so a read right after a create made on another node finds it.
 - After a failover the new primary finds the database, and can delete it.
-- If the create cannot be confirmed in the cluster it answers 503 with `Retry-After: 5`, and the marker is kept. A retry answers 409 if the database was created.
+- If the create cannot be confirmed in the cluster it answers 503 with `Retry-After: 5`, and the marker is kept. A retry answers 409 if the database was created (and records it if it was not yet), 201 if it was not.
 
 **Enabling, upgrading:**
 
@@ -21,6 +21,7 @@ Database existence now lives in the cluster state, as a registry replicated by R
 - Once it is on, the primary writer records the databases whose markers it holds, once for the cluster.
 - After that, on storage per node, a marker alone no longer makes a database. One an earlier primary kept on its own disk after the database was deleted elsewhere is ignored, and a create of that name succeeds.
 - Empty databases created before the upgrade on a node that is not the primary at that moment are not recorded; write to them or create them again.
+- A database deleted while the registry is being enabled is not brought back by it. One deleted *before* the upgrade, while another node was primary, can reappear (empty) if the primary at upgrade time still holds its marker; delete it again.
 - With shared storage (`shared_storage_mode` on) the marker was already visible everywhere. The registry runs there too, and markers still count.
 
 ## Fix: on a cluster, database create and delete reach the primary writer from any node ([#1985](https://github.com/Basekick-Labs/arc/issues/1985), [#1986](https://github.com/Basekick-Labs/arc/issues/1986))

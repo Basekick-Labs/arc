@@ -215,6 +215,25 @@ func (h *DatabasesHandler) registeredAfterSync(ctx context.Context, name string)
 	return h.registry.DatabaseRegistered(name)
 }
 
+// registrySpellingError refuses, on a volume that folds letter case (#1509),
+// a create whose name differs only in case from a registered database
+// (#1988). databaseSpellingError asks the disk, and a database known only to
+// the registry (made on an earlier primary) has no directory here to find.
+func (h *DatabasesHandler) registrySpellingError(name string) error {
+	if h.registry == nil {
+		return nil
+	}
+	if f, ok := h.storage.(interface{ CaseFolds() bool }); !ok || !f.CaseFolds() {
+		return nil
+	}
+	for _, other := range h.registry.RegisteredDatabases() {
+		if other != name && strings.EqualFold(other, name) {
+			return fmt.Errorf("database %q differs only in letter case from the existing database %q, which this storage cannot tell apart", name, other)
+		}
+	}
+	return nil
+}
+
 // registrySyncBudget bounds the catch-up a would-be 404 makes (#1988).
 const registrySyncBudget = 3 * time.Second
 
@@ -584,6 +603,9 @@ func (h *DatabasesHandler) handleCreate(c *fiber.Ctx) error {
 	if err := databaseSpellingError(h.storage, req.Name); err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 	}
+	if err := h.registrySpellingError(req.Name); err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+	}
 
 	// Check if database already exists
 	exists, err := h.databaseExists(ctx, req.Name)
@@ -595,6 +617,16 @@ func (h *DatabasesHandler) handleCreate(c *fiber.Ctx) error {
 	}
 
 	if exists {
+		// Found by its marker but not in the cluster registry (#1988): before
+		// the registry's one backfill, a marker still counts, and a create
+		// whose registration failed or could not be confirmed leaves one. The
+		// repeat records it, so the database does not depend on the backfill
+		// listing it.
+		if h.registry != nil && h.registry.DatabaseRegistryActive() && !h.registry.DatabaseRegistered(req.Name) {
+			if err := h.registry.RegisterDatabase(ctx, req.Name); err != nil {
+				h.logger.Warn().Err(err).Str("database", req.Name).Msg("Existing database could not be recorded in the cluster registry")
+			}
+		}
 		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
 			"error": "Database '" + req.Name + "' already exists",
 		})

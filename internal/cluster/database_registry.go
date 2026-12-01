@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/basekick-labs/arc/internal/cluster/raft"
+	"github.com/rs/zerolog"
+	"golang.org/x/sync/singleflight"
 )
 
 // The cluster database registry (#1988), coordinator side; the state and its
@@ -27,6 +29,8 @@ type databaseRegistryState struct {
 	lister   LocalDatabaseLister
 	running  atomic.Bool
 	lastWarn atomic.Int64
+	// sync coalesces SyncDatabaseRegistry's barriers.
+	sync singleflight.Group
 }
 
 // SetLocalDatabaseLister installs the reader of this node's own database
@@ -87,11 +91,24 @@ func (c *Coordinator) SyncDatabaseRegistry(ctx context.Context) error {
 	if !ok {
 		return errors.New("SyncDatabaseRegistry needs a deadline")
 	}
-	return c.waitForManifestSync(ctx, c.raftNode, time.Until(deadline))
+	// Concurrent would-be 404s share one barrier: each is a Raft entry and
+	// takes the forward lock the flush path uses. A caller that joins a sync
+	// already in flight may miss an entry committed just after it began; it
+	// answers 404 as it would have without the catch-up.
+	ch := c.databaseRegistry.sync.DoChan("sync", func() (interface{}, error) {
+		return nil, c.waitForManifestSyncLevel(ctx, c.raftNode, time.Until(deadline), zerolog.DebugLevel)
+	})
+	select {
+	case r := <-ch:
+		return r.Err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
-// RegisterDatabase records name, and returns once this node has applied it
-// (proposePolicy): a read here right after sees it.
+// RegisterDatabase records name once the leader committed it, and waits
+// (bounded) for this node to apply it (proposePolicy); a read elsewhere
+// catches up through SyncDatabaseRegistry.
 func (c *Coordinator) RegisterDatabase(ctx context.Context, name string) error {
 	if !c.DatabaseRegistryActive() {
 		return ErrDatabaseRegistryNotEnabled
@@ -108,9 +125,9 @@ func (c *Coordinator) UnregisterDatabase(ctx context.Context, name string) error
 }
 
 // maybeBackfillDatabases is one pass of the backfill: on the primary writer,
-// once the flag is on and until the cluster is backfilled. It reads the FSM
-// index first, then lists this node's markers, and proposes them in chunks,
-// the last one final. A failure leaves the cluster unbackfilled; the next pass
+// once the flag is on and until the cluster is backfilled. It lists this
+// node's markers and proposes them in chunks, the last one final; the FSM
+// skips every name deleted since the flag. A failure leaves the cluster unbackfilled; the next pass
 // (perhaps on another primary) starts over, and names already registered are
 // no-ops.
 func (c *Coordinator) maybeBackfillDatabases(ctx context.Context) {
@@ -128,7 +145,7 @@ func (c *Coordinator) maybeBackfillDatabases(ctx context.Context) {
 		return
 	}
 	defer c.databaseRegistry.running.Store(false)
-	if err := c.backfillDatabases(ctx, fsm, lister); err != nil {
+	if err := c.backfillDatabases(ctx, lister); err != nil {
 		now := time.Now().UnixNano()
 		if last := c.databaseRegistry.lastWarn.Load(); now-last >= int64(time.Minute) && c.databaseRegistry.lastWarn.CompareAndSwap(last, now) {
 			c.logger.Warn().Err(err).Msg("Database registry backfill failed; retrying (logged at most once a minute)")
@@ -136,10 +153,7 @@ func (c *Coordinator) maybeBackfillDatabases(ctx context.Context) {
 	}
 }
 
-func (c *Coordinator) backfillDatabases(ctx context.Context, fsm *raft.ClusterFSM, lister LocalDatabaseLister) error {
-	// The index before the listing: a database unregistered after it (a
-	// delete running meanwhile) is skipped by the apply.
-	readIndex := fsm.AppliedDone()
+func (c *Coordinator) backfillDatabases(ctx context.Context, lister LocalDatabaseLister) error {
 	names, err := lister(ctx)
 	if err != nil {
 		return err
@@ -151,9 +165,14 @@ func (c *Coordinator) backfillDatabases(ctx context.Context, fsm *raft.ClusterFS
 		}
 	}
 	for start := 0; ; start += raft.MaxDatabaseRegistryNames {
+		// A node demoted meanwhile stops: its markers are no longer the
+		// primary's, and the new primary backfills from its own.
+		if !c.IsPrimaryWriter() {
+			return errors.New("no longer the primary writer")
+		}
 		end := min(start+raft.MaxDatabaseRegistryNames, len(valid))
 		final := end == len(valid)
-		p := raft.BackfillDatabasesPayload{Names: valid[start:end], ReadIndex: readIndex, Final: final, Now: time.Now().UTC()}
+		p := raft.BackfillDatabasesPayload{Names: valid[start:end], Final: final, Now: time.Now().UTC()}
 		if err := c.proposePolicy(ctx, raft.CommandBackfillDatabases, p); err != nil {
 			return err
 		}

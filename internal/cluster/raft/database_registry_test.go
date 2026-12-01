@@ -65,22 +65,27 @@ func TestDatabaseRegistryRegisterAndUnregister(t *testing.T) {
 	x.refused(CommandRegisterDatabases, reg(many...))
 }
 
-// The backfill is once per cluster, and skips a database unregistered after
-// the index its listing was read at: a delete running meanwhile wins.
+// The backfill is once per cluster and skips every name unregistered since
+// the flag: a delete removes the entry before its marker, so a backfill that
+// lists the marker in between, or after an unregister that committed late, or
+// from a primary that kept a marker deleted elsewhere, must not bring it back.
 func TestDatabaseRegistryBackfill(t *testing.T) {
 	x := drFSM(t)
-	readAt := x.idx
-	x.ok(CommandUnregisterDatabase, UnregisterDatabasePayload{Name: "deleted"}) // after the listing's index
-	x.ok(CommandBackfillDatabases, BackfillDatabasesPayload{Names: []string{"kept", "deleted"}, ReadIndex: readAt, Now: t0})
-	if !x.f.DatabaseRegistered("kept") || x.f.DatabaseRegistered("deleted") {
-		t.Fatalf("after a chunk: %v", x.f.RegisteredDatabases())
+	x.ok(CommandRegisterDatabases, reg("x"))
+	x.ok(CommandUnregisterDatabase, UnregisterDatabasePayload{Name: "x"})
+	x.ok(CommandUnregisterDatabase, UnregisterDatabasePayload{Name: "markeronly"}) // never registered
+	x.ok(CommandBackfillDatabases, BackfillDatabasesPayload{Names: []string{"kept", "x", "markeronly"}, Now: t0})
+	if !x.f.DatabaseRegistered("kept") || x.f.DatabaseRegistered("x") || x.f.DatabaseRegistered("markeronly") {
+		t.Fatalf("deleted database brought back: %v", x.f.RegisteredDatabases())
 	}
 	if x.f.DatabasesBackfilled() {
 		t.Fatal("backfilled before the final chunk")
 	}
-	// A listing read after the delete keeps the name: it is a new database.
-	x.ok(CommandBackfillDatabases, BackfillDatabasesPayload{Names: []string{"deleted2"}, ReadIndex: x.idx, Final: true, Now: t0})
-	if !x.f.DatabasesBackfilled() || !x.f.DatabaseRegistered("deleted2") {
+	// Re-created after its delete: the create registers it, the backfill
+	// skipping the name changes nothing.
+	x.ok(CommandRegisterDatabases, reg("x"))
+	x.ok(CommandBackfillDatabases, BackfillDatabasesPayload{Names: []string{"x", "other"}, Final: true, Now: t0})
+	if !x.f.DatabasesBackfilled() || !reflect.DeepEqual(x.f.RegisteredDatabases(), []string{"kept", "other", "x"}) {
 		t.Fatalf("final chunk: backfilled=%v %v", x.f.DatabasesBackfilled(), x.f.RegisteredDatabases())
 	}
 	x.f.mu.RLock()
@@ -89,7 +94,7 @@ func TestDatabaseRegistryBackfill(t *testing.T) {
 	if tombs != 0 {
 		t.Fatalf("%d tombstones kept after the backfill", tombs)
 	}
-	x.refused(CommandBackfillDatabases, BackfillDatabasesPayload{Names: []string{"late"}, ReadIndex: x.idx, Final: true, Now: t0})
+	x.refused(CommandBackfillDatabases, BackfillDatabasesPayload{Names: []string{"late"}, Final: true, Now: t0})
 	if x.f.DatabaseRegistered("late") {
 		t.Fatal("a second backfill applied")
 	}
@@ -108,7 +113,7 @@ func TestDatabaseRegistrySnapshot(t *testing.T) {
 	x.ok(CommandRegisterDatabases, reg("a", "b"))
 	x.ok(CommandUnregisterDatabase, UnregisterDatabasePayload{Name: "gone"})
 	mid := persistFSM(t, x.f)
-	x.ok(CommandBackfillDatabases, BackfillDatabasesPayload{Names: []string{"c"}, ReadIndex: x.idx, Final: true, Now: t0})
+	x.ok(CommandBackfillDatabases, BackfillDatabasesPayload{Names: []string{"c"}, Final: true, Now: t0})
 	done := persistFSM(t, x.f)
 
 	f2 := newTestFSM()

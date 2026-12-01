@@ -303,3 +303,120 @@ func showDatabasesWithRegistry(t *testing.T, backend storage.Backend, reg showDa
 	}
 	return out
 }
+
+// Found by its marker but not registered (before the backfill, or after a
+// registration that could not be confirmed): the repeated create answers 409
+// and records it.
+func TestConflictingCreateRegistersAMarkerOnlyDatabase(t *testing.T) {
+	h, app, dir := setupTestDatabasesHandler(t, false)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	reg := newRegistryFake()
+	h.SetDatabaseRegistry(reg)
+	if err := h.storage.Write(context.Background(), "markeronly/.arc-database", []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	if status, _ := doReq(t, app, "POST", "/api/v1/databases", `{"name":"markeronly"}`); status != fiber.StatusConflict {
+		t.Fatalf("status %d, want 409", status)
+	}
+	if !reg.DatabaseRegistered("markeronly") {
+		t.Fatal("the repeated create did not record the database")
+	}
+}
+
+// caseFoldingBackend reports a storage root that folds letter case.
+type caseFoldingBackend struct{ storage.Backend }
+
+func (caseFoldingBackend) CaseFolds() bool { return true }
+
+// On a volume that folds case, a create differing only in case from a
+// database known only to the registry is refused; elsewhere it is a new name.
+func TestCreateRefusesACaseVariantOfARegisteredDatabase(t *testing.T) {
+	h, app, dir := setupTestDatabasesHandler(t, false)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	h.SetDatabaseRegistry(newRegistryFake("Metrics"))
+	plain := h.storage
+	h.storage = caseFoldingBackend{plain}
+	if status, body := doReq(t, app, "POST", "/api/v1/databases", `{"name":"metrics"}`); status != fiber.StatusBadRequest || !strings.Contains(body, "letter case") {
+		t.Fatalf("folding volume: %d %s", status, body)
+	}
+	h.storage = plain
+	if f, ok := plain.(interface{ CaseFolds() bool }); ok && f.CaseFolds() {
+		return // this machine's temp volume folds case: the second half does not apply
+	}
+	if status, body := doReq(t, app, "POST", "/api/v1/databases", `{"name":"metrics"}`); status != fiber.StatusCreated {
+		t.Fatalf("case-sensitive volume: %d %s", status, body)
+	}
+}
+
+// LocalMarkedDatabases lists only the databases with a marker here, reserved
+// names and plain directories left out, and fails whole when a check fails:
+// the backfill runs once, so a partial list would lose a database for good.
+func TestLocalMarkedDatabases(t *testing.T) {
+	h, _, dir := setupTestDatabasesHandler(t, false)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	ctx := context.Background()
+	for _, p := range []string{"a/.arc-database", "b/.arc-database", "_schema/.arc-database", "data/cpu/f.parquet"} {
+		if err := h.storage.Write(ctx, p, []byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := h.LocalMarkedDatabases(ctx)
+	sort.Strings(got)
+	if err != nil || strings.Join(got, ",") != "a,b" {
+		t.Fatalf("got %v, %v; want [a b]", got, err)
+	}
+	h.storage = failingExistsBackend{h.storage}
+	if got, err := h.LocalMarkedDatabases(ctx); err == nil {
+		t.Fatalf("a failed marker check listed %v", got)
+	}
+}
+
+type failingExistsBackend struct{ storage.Backend }
+
+func (failingExistsBackend) Exists(context.Context, string) (bool, error) {
+	return false, errors.New("disk")
+}
+
+// failingDeleteBackend fails the delete of one file.
+type failingDeleteBackend struct {
+	storage.Backend
+	path string
+}
+
+func (b failingDeleteBackend) Delete(ctx context.Context, p string) error {
+	if p == b.path {
+		return errors.New("disk")
+	}
+	return b.Backend.Delete(ctx, p)
+}
+
+func (b failingDeleteBackend) DeleteBatch(ctx context.Context, paths []string) error {
+	for _, p := range paths {
+		if err := b.Delete(ctx, p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// A delete that could not remove every file keeps the database in the
+// registry, with its marker: the retry finds it.
+func TestPartialDeleteKeepsTheRegistryEntry(t *testing.T) {
+	h, app, dir := setupTestDatabasesHandler(t, true)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	ctx := context.Background()
+	for _, p := range []string{"db/.arc-database", "db/cpu/2026/12/01/10/f.parquet"} {
+		if err := h.storage.Write(ctx, p, []byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reg := newRegistryFake("db")
+	h.SetDatabaseRegistry(reg)
+	h.storage = failingDeleteBackend{h.storage, "db/cpu/2026/12/01/10/f.parquet"}
+	if status, body := doReq(t, app, "DELETE", "/api/v1/databases/db?confirm=true", ""); status == fiber.StatusOK {
+		t.Fatalf("a partial delete answered 200: %s", body)
+	}
+	if !reg.DatabaseRegistered("db") {
+		t.Fatal("a partial delete removed the registry entry")
+	}
+}

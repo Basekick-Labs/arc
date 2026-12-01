@@ -5140,6 +5140,13 @@ func (c *Coordinator) runCatchUpOnce() {
 // entry itself, but the barrier map is part of the snapshot, so a snapshot
 // taken after the barrier committed carries the token as well.
 func (c *Coordinator) waitForManifestSync(ctx context.Context, raftNode *raft.Node, timeout time.Duration) error {
+	return c.waitForManifestSyncLevel(ctx, raftNode, timeout, zerolog.InfoLevel)
+}
+
+// waitForManifestSyncLevel is waitForManifestSync logging its success at
+// level: a frequent caller (the database registry's catch-up, #1988) logs it
+// at Debug.
+func (c *Coordinator) waitForManifestSyncLevel(ctx context.Context, raftNode *raft.Node, timeout time.Duration, level zerolog.Level) error {
 	if raftNode == nil {
 		return errors.New("raft not available")
 	}
@@ -5197,7 +5204,7 @@ func (c *Coordinator) waitForManifestSync(ctx context.Context, raftNode *raft.No
 	defer ticker.Stop()
 	for {
 		if idx, ok := fsm.BarrierApplied(token); ok {
-			c.logger.Info().
+			c.logger.WithLevel(level).
 				Uint64("barrier_index", idx).
 				Uint64("applied_index", raftNode.AppliedIndex()).
 				Uint64("last_index", raftNode.LastIndex()).
