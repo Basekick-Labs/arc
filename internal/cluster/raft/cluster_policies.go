@@ -167,6 +167,9 @@ var policyKindFlags = map[string]policyKindFlagSpec{
 		"continuous query policies", "Cluster-wide continuous queries enabled"},
 	PolicyKindGovernance: {func(f *ClusterFSM) *bool { return &f.governanceEnabled },
 		"governance policies", "Cluster-wide governance policies enabled"},
+	// Not adopted (knownPolicyKind does not list it): see database_registry.go.
+	PolicyKindDatabases: {func(f *ClusterFSM) *bool { return &f.databasesEnabled },
+		"the database registry", "Cluster database registry enabled"},
 }
 
 // policyKindFlag returns the field holding kind's own flag, or nil for a kind
@@ -280,6 +283,11 @@ type clusterPoliciesState struct {
 	GovernanceEnabled bool                     `json:"governance_enabled,omitempty"`
 	GovernanceSeq     int64                    `json:"governance_seq,omitempty"`
 	Governance        []*GovernancePolicyEntry `json:"governance,omitempty"`
+	// The database registry (#1988). Written only once its flag is on.
+	DatabasesEnabled    bool                     `json:"databases_enabled,omitempty"`
+	DatabasesBackfilled bool                     `json:"databases_backfilled,omitempty"`
+	Databases           []*DatabaseRegistryEntry `json:"databases,omitempty"`
+	DatabaseTombstones  map[string]uint64        `json:"database_tombstones,omitempty"`
 }
 
 // EnableClusterPoliciesPayload turns the flag on; see
@@ -655,6 +663,7 @@ func (f *ClusterFSM) snapshotClusterPoliciesLocked() *clusterPoliciesState {
 	f.snapshotRetentionLocked(st)
 	f.snapshotCQLocked(st)
 	f.snapshotGovernanceLocked(st)
+	f.snapshotDatabasesLocked(st)
 	return st
 }
 
@@ -678,6 +687,7 @@ func (f *ClusterFSM) restoreClusterPoliciesLocked(st *clusterPoliciesState) {
 	f.restoreRetentionLocked(st)
 	f.restoreCQLocked(st)
 	f.restoreGovernanceLocked(st)
+	f.restoreDatabasesLocked(st)
 	if st == nil {
 		return
 	}

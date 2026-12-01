@@ -883,6 +883,10 @@ type QueryHandler struct {
 	coordinator        replicationReadiness
 	queryGateOnCatchup bool
 
+	// databaseRegistry: the cluster database registry SHOW DATABASES lists
+	// (#1988); nil off a cluster.
+	databaseRegistry showDatabasesRegistry
+
 	// coldMark: the cluster's cold mark (#1552), nil off a cluster;
 	// coldMarkState caches its trust check and coalesces read barriers.
 	// See query_cold_mark.go.
@@ -1410,11 +1414,21 @@ func (h *QueryHandler) SetCluster(coordinator *cluster.Coordinator, queryGateOnC
 	if coordinator == nil {
 		h.coordinator = nil
 		h.coldMark = nil
+		h.databaseRegistry = nil
 	} else {
 		h.coordinator = coordinator
 		h.coldMark = coordinator
+		h.databaseRegistry = coordinator
 	}
 	h.queryGateOnCatchup = queryGateOnCatchup
+}
+
+// showDatabasesRegistry is the part of the cluster database registry
+// (#1988) SHOW DATABASES reads: the registered names, and whether a marker
+// still counts (DatabaseRegistry).
+type showDatabasesRegistry interface {
+	RegisteredDatabases() []string
+	DatabaseRegistryDecides() bool
 }
 
 // gate503RetryAfterSeconds is the Retry-After header value returned with
@@ -5899,6 +5913,25 @@ func (h *QueryHandler) handleShowDatabases(c *fiber.Ctx, start time.Time, visibl
 		}
 	}
 
+	// Databases in the cluster registry (#1988): created on another node, or
+	// with no files yet. The caller's visible filter applies, and the hidden
+	// and warehouse filter below.
+	if h.databaseRegistry != nil {
+		if registered := keepVisible(h.databaseRegistry.RegisteredDatabases(), visible); len(registered) > 0 {
+			dbSet := make(map[string]bool, len(databases)+len(registered))
+			for _, db := range databases {
+				dbSet[db] = true
+			}
+			for _, db := range registered {
+				dbSet[db] = true
+			}
+			databases = make([]string, 0, len(dbSet))
+			for db := range dbSet {
+				databases = append(databases, db)
+			}
+		}
+	}
+
 	// Filter out hidden directories, and the Iceberg warehouse's (#1626)
 	filtered := make([]string, 0)
 	for _, db := range databases {
@@ -5943,8 +5976,9 @@ func (h *QueryHandler) handleShowDatabases(c *fiber.Ctx, start time.Time, visibl
 // store that keeps empty prefixes (SeaweedFS) keeps a deleted database's, and
 // GET /api/v1/databases/:name answers 404 for it (#1425). A database is shown
 // if it holds a hot file, its marker, or (in a cluster) a manifest entry, as
-// GET /api/v1/databases lists it; a cold-only database is added from the
-// tiering metadata after this. A failed check keeps the database, as it was
+// GET /api/v1/databases lists it (the marker not once the cluster database
+// registry decides, #1988); a cold-only or registered database is added
+// after this. A failed check keeps the database, as it was
 // shown before the check existed. One storage request per database (two for
 // one with only its marker), databaseCheckParallelism at a time.
 func (h *QueryHandler) dropEmptyDatabaseDirectories(ctx context.Context, dirs []string) []string {
@@ -5958,9 +5992,12 @@ func (h *QueryHandler) dropEmptyDatabaseDirectories(ctx context.Context, dirs []
 			visible = append(visible, db)
 		}
 	}
+	// Once the cluster registry decides (#1988), a marker alone is not a
+	// database: the registered ones are added by the caller.
+	markerCounts := h.databaseRegistry == nil || !h.databaseRegistry.DatabaseRegistryDecides()
 	answers := checkDatabases(visible, func(db string) (bool, error) {
 		found, err := databaseHasHotFiles(ctx, h.storage, db)
-		if err == nil && !found {
+		if err == nil && !found && markerCounts {
 			found, err = h.storage.Exists(ctx, db+"/.arc-database")
 			if storage.IsStoreNotFound(err) {
 				found, err = false, nil

@@ -762,6 +762,12 @@ func (c *Coordinator) handleForwardApply(conn net.Conn, req *protocol.ForwardApp
 	// reconcile measurements it knows. Ingest roles only, and validated here
 	// so an invalid one never reaches the log.
 	isIcebergNotice := cmd.Type == clusterraft.CommandIcebergPathsChanged || cmd.Type == clusterraft.CommandIcebergDatabaseDropped
+	// The database registry (#1988): a create or delete on the primary
+	// writer, which in local-storage mode need not be the leader, and the
+	// primary's backfill. The FSM validates the names.
+	isDatabaseRegistry := cmd.Type == clusterraft.CommandRegisterDatabases ||
+		cmd.Type == clusterraft.CommandUnregisterDatabase ||
+		cmd.Type == clusterraft.CommandBackfillDatabases
 	if cmd.Type == clusterraft.CommandIcebergPathsChanged {
 		var p clusterraft.IcebergPathsChangedPayload
 		if err := json.Unmarshal(cmd.Payload, &p); err != nil || clusterraft.ValidateIcebergPathsChanged(p) != nil {
@@ -798,7 +804,7 @@ func (c *Coordinator) handleForwardApply(conn net.Conn, req *protocol.ForwardApp
 			return
 		}
 	}
-	if !isManifest && !isAuth && !isRBAC && !isBarrier && !isPauseSet && !isPauseAck && !isTakeOver && !isCompaction && !isCompactionHeld && !isPolicy && !isWatermark && !isColdMark && !isColdMarkAck && !isIcebergNotice && !isRehome && !isRehomeAck && !isFence && !isAdvanceCompaction && !isBackupMark {
+	if !isManifest && !isAuth && !isRBAC && !isBarrier && !isPauseSet && !isPauseAck && !isTakeOver && !isCompaction && !isCompactionHeld && !isPolicy && !isWatermark && !isColdMark && !isColdMarkAck && !isIcebergNotice && !isDatabaseRegistry && !isRehome && !isRehomeAck && !isFence && !isAdvanceCompaction && !isBackupMark {
 		c.logger.Warn().
 			Str("requesting_node", req.NodeID).
 			Int("cmd_type", int(cmd.Type)).
@@ -806,7 +812,7 @@ func (c *Coordinator) handleForwardApply(conn net.Conn, req *protocol.ForwardApp
 		c.sendForwardApplyError(conn, req.Nonce, protocol.ForwardCodeInvalidCommand, "command type not allowed via forwarding")
 		return
 	}
-	if ((isManifest || isPauseSet) && !caps.CanIngest && !caps.CanCompact) || (isTakeOver && !caps.CanIngest) || (isCompaction && !caps.CanIngest && !caps.CanCompact) || (isIcebergNotice && !caps.CanIngest) || (isRehome && !caps.CanIngest) || (isAdvanceCompaction && !caps.CanIngest && !caps.CanCompact) {
+	if ((isManifest || isPauseSet) && !caps.CanIngest && !caps.CanCompact) || (isTakeOver && !caps.CanIngest) || (isCompaction && !caps.CanIngest && !caps.CanCompact) || (isIcebergNotice && !caps.CanIngest) || (isDatabaseRegistry && !caps.CanIngest) || (isRehome && !caps.CanIngest) || (isAdvanceCompaction && !caps.CanIngest && !caps.CanCompact) {
 		c.logger.Warn().
 			Str("peer", remoteAddr).
 			Str("requesting_node", req.NodeID).
