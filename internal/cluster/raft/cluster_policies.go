@@ -170,6 +170,9 @@ var policyKindFlags = map[string]policyKindFlagSpec{
 	// Not adopted (knownPolicyKind does not list it): see database_registry.go.
 	PolicyKindDatabases: {func(f *ClusterFSM) *bool { return &f.databasesEnabled },
 		"the database registry", "Cluster database registry enabled"},
+	// Not adopted: see node_local_tokens.go.
+	PolicyKindNodeLocalTokens: {func(f *ClusterFSM) *bool { return &f.nodeLocalTokensEnabled },
+		"node-local token names", "Cluster node-local token names enabled"},
 }
 
 // policyKindFlag returns the field holding kind's own flag, or nil for a kind
@@ -288,6 +291,9 @@ type clusterPoliciesState struct {
 	DatabasesBackfilled bool                     `json:"databases_backfilled,omitempty"`
 	Databases           []*DatabaseRegistryEntry `json:"databases,omitempty"`
 	DatabaseTombstones  map[string]uint64        `json:"database_tombstones,omitempty"`
+	// Node-local token names (#1992). Written only once their flag is on.
+	NodeLocalTokensEnabled bool                        `json:"node_local_tokens_enabled,omitempty"`
+	NodeLocalTokens        map[string][]NodeLocalToken `json:"node_local_tokens,omitempty"`
 }
 
 // EnableClusterPoliciesPayload turns the flag on; see
@@ -664,6 +670,7 @@ func (f *ClusterFSM) snapshotClusterPoliciesLocked() *clusterPoliciesState {
 	f.snapshotCQLocked(st)
 	f.snapshotGovernanceLocked(st)
 	f.snapshotDatabasesLocked(st)
+	f.snapshotNodeLocalTokensLocked(st)
 	return st
 }
 
@@ -688,6 +695,7 @@ func (f *ClusterFSM) restoreClusterPoliciesLocked(st *clusterPoliciesState) {
 	f.restoreCQLocked(st)
 	f.restoreGovernanceLocked(st)
 	f.restoreDatabasesLocked(st)
+	f.restoreNodeLocalTokensLocked(st)
 	if st == nil {
 		return
 	}

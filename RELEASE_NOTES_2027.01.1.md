@@ -2,6 +2,23 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Fix: on a cluster, no node issues a token under a name another node's local token holds ([#1992](https://github.com/Basekick-Labs/arc/issues/1992))
+
+**Who is affected:** clusters where some nodes hold tokens the cluster does not manage (`"node_local": true`), typically nodes that ran standalone before joining.
+
+The #1987 fix below refuses a create or rename whose name a local token holds on the node taking the request. A local token on another node was invisible to it: the create answered 201, and the token never worked on that node.
+
+Each node now publishes the names of its local tokens to the cluster state, and the cluster refuses a create or rename of any of them, on whichever node it arrives:
+
+- The answer is **409** with code `name_held_by_node_local`, naming the node that holds the name (`node_id`) and its local token ID. A node that has not applied the publication yet answers the plain 409 duplicate-name error, as does a name a cluster token holds.
+- A node publishes within seconds of the feature turning on (or of its startup auth reconcile, whichever is later), again whenever its local tokens change (a `?node=` delete or rename, a reconcile, a cluster token deleted), and checks every 30 s. Deleting the local token with `?node=<node_id>` releases the name cluster-wide within moments.
+- A restart keeps a node's names reserved, under the same node ID. A node that comes back under another ID (the default `hostname-PID` one when `cluster.node_id` is not set) leaves its old names reserved under the old ID until it is removed with `DELETE /api/v1/cluster/nodes/:id`; the 409 then says the holder is no longer a member and gives that call.
+- A local token name over 256 bytes cannot be published; it is left out, and logged, without keeping the rest of that node's names from being published.
+- The cluster's bootstrap `admin` token and a recovery token from `ARC_AUTH_FORCE_BOOTSTRAP` are exempt, as in the #1987 fix: refusing them would lock an operator out of a converted cluster.
+- It turns on by itself once every node runs this release: `node_local_tokens_enabled` under `cluster_policies` in `GET /api/v1/cluster`, with the nodes keeping it off (listed on the leader). From then on a node on an older release cannot join.
+- Local token **names** (not secrets) now replicate to every node and appear in these 409 answers, which only admins can reach.
+- A colliding **ID** is still handled as in #1987: on the node taking the request only.
+
 ## Fix: a config copy that a backup reports as failed is not left in the backup ([#1110](https://github.com/Basekick-Labs/arc/issues/1110))
 
 **Who is affected:** backups that copy `arc.toml`. The copy always goes to the default target. It is on by default only for a whole-instance backup when no configured backup target is remote; with any S3, Azure or GCS target configured, or for a backup scoped to databases, it is copied only when the request sets `include_config=true`. On a local default target a copy is left behind only when the directory sync fails after the write. The one-minute cleanup bound below applies to any backup write that fails on an S3, Azure or GCS target.

@@ -95,6 +95,20 @@ var policyKindSpecs = []policyKindSpec{
 		proposeFailed: "Proposing the cluster database registry failed; retrying",
 		enabledMsg:    "Cluster database registry enabled: every node supports it",
 	},
+	{
+		// Not a policy: node-local token names (#1992), its own flag and join
+		// gate, no adoption.
+		kind:          raft.PolicyKindNodeLocalTokens,
+		capability:    raft.CapabilityNodeLocalTokens,
+		gate:          func(c *Coordinator) *clusterPoliciesGate { return &c.nodeLocalTokensGate },
+		enabled:       (*raft.ClusterFSM).NodeLocalTokensEnabled,
+		enableCmd:     raft.CommandEnableNodeLocalTokens,
+		notEnabled:    ErrNodeLocalTokensNotEnabled,
+		joinRefused:   "cluster-wide node-local token names are enabled in this cluster: the node must run a release that supports them",
+		unconfirmed:   "the cluster could not confirm its node-local token names state; retry the join",
+		proposeFailed: "Proposing cluster-wide node-local token names failed; retrying",
+		enabledMsg:    "Cluster-wide node-local token names enabled: every node supports them",
+	},
 }
 
 // policyKindSpecFor returns kind's spec, or nil for tiering or an unknown

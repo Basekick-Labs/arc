@@ -2672,6 +2672,11 @@ func main() {
 								if proposer != nil {
 									authManager.SetRaftProposer(proposer)
 									log.Info().Msg("Cluster auth state replication enabled — token writes now propagate via Raft")
+									// This node's node-local token names are published to
+									// the cluster, so no node issues a token under one
+									// (#1992).
+									clusterCoordinator.SetLocalTokenLister(nodeLocalTokenLister(authManager))
+									authManager.SetNodeLocalTokensChanged(clusterCoordinator.NudgeNodeLocalTokens)
 
 									// Phase A: NOW run the deferred bootstrap.
 									// The proposer is wired, the FSM has its

@@ -133,6 +133,8 @@ const lastUsedBufferSize = 256
 type AuthManager struct {
 	// reconcileNow: SetClusterReconcileNow (#1987).
 	reconcileNow atomic.Pointer[clusterTokenReconcileNow]
+	// nodeLocalChanged: SetNodeLocalTokensChanged (#1992).
+	nodeLocalChanged atomic.Pointer[func()]
 
 	db           *sql.DB
 	dbPath       string
@@ -938,6 +940,9 @@ func (am *AuthManager) CreateToken(ctx context.Context, name, description, permi
 			// that refusal ErrNameConflict. Report it as the standalone path
 			// does.
 			if errors.Is(err, ErrNameConflict) {
+				if nerr := nodeLocalNameRefusal(p, name); nerr != nil {
+					return "", nerr // a node-local token on some node (#1992)
+				}
 				return "", errTokenNameExists(name)
 			}
 			return "", fmt.Errorf("create token: %w", err)
@@ -1387,6 +1392,9 @@ func (am *AuthManager) UpdateTokenScoped(ctx context.Context, id int64, name, de
 		payload.ChangedFields = changed
 		if err := am.proposeCommand(ctx, ProposalCommandUpdateToken, payload); err != nil {
 			if name != nil && errors.Is(err, ErrNameConflict) {
+				if nerr := nodeLocalNameRefusal(p, *name); nerr != nil {
+					return TokenWriteResult{}, nerr // #1992
+				}
 				return TokenWriteResult{}, errTokenNameExists(*name)
 			}
 			return TokenWriteResult{}, fmt.Errorf("update token: %w", err)
@@ -1514,7 +1522,8 @@ func (am *AuthManager) updateNodeLocalToken(p RaftProposer, t *tokenWriteTarget,
 	am.tokenRowChanged(t.row.id)
 	am.logLocalWrite(t, "update")
 	if name != nil && *name != t.row.name {
-		am.reconcileFreed(t.row.name, 0) // #1987: the ID stays this row's
+		am.reconcileFreed(t.row.name, 0)  // #1987: the ID stays this row's
+		am.NotifyNodeLocalTokensChanged() // #1992
 	}
 	return t.result(), nil
 }
@@ -1821,6 +1830,8 @@ func (am *AuthManager) ensureFirstToken(ctx context.Context, tokenValue, descrip
 	if am.getProposer() != nil {
 		payload := struct {
 			Token clusterTokenEntryWire `json:"token"`
+			// Exempt from the node-local name check (#1992): see raft.CreateTokenPayload.
+			ExemptNodeLocal bool `json:"exempt_node_local,omitempty"`
 		}{
 			Token: clusterTokenEntryWire{
 				Name:              "admin",
@@ -1831,6 +1842,7 @@ func (am *AuthManager) ensureFirstToken(ctx context.Context, tokenValue, descrip
 				CreatedAtUnixNano: time.Now().UnixNano(),
 				Enabled:           true,
 			},
+			ExemptNodeLocal: true,
 		}
 		// Cluster bootstrap can race a Raft leader-flap window: WaitForLeader
 		// in main.go observed an election, but by the time we ship the
@@ -1921,6 +1933,12 @@ func (am *AuthManager) EnsureInitialToken(ctx context.Context) (string, error) {
 // The context bounds the cluster-mode Raft proposal wait. Gemini #451
 // round-3 review.
 func (am *AuthManager) CreateTokenWithValue(ctx context.Context, tokenValue, name, description, permissions string, expiresAt *time.Time) (string, error) {
+	return am.createTokenWithValue(ctx, tokenValue, name, description, permissions, expiresAt, false)
+}
+
+// createTokenWithValue is CreateTokenWithValue; exemptNodeLocal skips the
+// cluster's node-local name check (#1992), for the recovery token only.
+func (am *AuthManager) createTokenWithValue(ctx context.Context, tokenValue, name, description, permissions string, expiresAt *time.Time, exemptNodeLocal bool) (string, error) {
 	if len(tokenValue) < 32 {
 		return "", fmt.Errorf("bootstrap token must be at least 32 characters long")
 	}
@@ -1945,6 +1963,8 @@ func (am *AuthManager) CreateTokenWithValue(ctx context.Context, tokenValue, nam
 		}
 		payload := struct {
 			Token clusterTokenEntryWire `json:"token"`
+			// Exempt from the node-local name check (#1992): see raft.CreateTokenPayload.
+			ExemptNodeLocal bool `json:"exempt_node_local,omitempty"`
 		}{
 			Token: clusterTokenEntryWire{
 				Name:              name,
@@ -1956,6 +1976,7 @@ func (am *AuthManager) CreateTokenWithValue(ctx context.Context, tokenValue, nam
 				ExpiresAtUnixNano: expiresAtNano,
 				Enabled:           true,
 			},
+			ExemptNodeLocal: exemptNodeLocal,
 		}
 		if err := am.proposeCommand(ctx, ProposalCommandCreateToken, payload); err != nil {
 			return "", fmt.Errorf("create token with value: %w", err)
@@ -2014,7 +2035,7 @@ func (am *AuthManager) ForceAddRecoveryToken(ctx context.Context, tokenValue str
 
 	am.logger.Warn().Msg("ARC_AUTH_FORCE_BOOTSTRAP=true: adding recovery admin token (existing tokens preserved)")
 
-	token, err := am.CreateTokenWithValue(ctx, tokenValue, recoveryTokenName, "Recovery admin token added via ARC_AUTH_FORCE_BOOTSTRAP", "read,write,delete,admin", nil)
+	token, err := am.createTokenWithValue(ctx, tokenValue, recoveryTokenName, "Recovery admin token added via ARC_AUTH_FORCE_BOOTSTRAP", "read,write,delete,admin", nil, true)
 	if err != nil {
 		if strings.Contains(err.Error(), "already exists") {
 			am.explainExistingRecoveryToken(tokenValue)
