@@ -3,6 +3,7 @@ package backup
 import (
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"sync"
 	"testing"
@@ -145,8 +146,10 @@ func TestCleanupPartialBackupWriteBoundsItsDelete(t *testing.T) {
 // restorable leg; deleting it would turn that into an aborted run with all of
 // its data present and nothing a restore can read, to agree with an error
 // message. The listing then shows it, exactly as it shows a run whose
-// finaliseRunIndex failed. Passes before #1110 by design: it pins the decision
-// against a later "every write gets the same compensation" refactor.
+// finaliseRunIndex failed. The no-Delete half passes before #1110 by design
+// (it pins the decision against a later "every write gets the same
+// compensation" refactor); the failure-text half is new in #1110 and fails
+// before it.
 func TestManifestCommittedButFailedIsKept(t *testing.T) {
 	rig := newConfigRig(t, writeConfig(t, "x = 1\n"))
 	fake := &lostResponseBackend{Backend: rig.m.backupStorage, failSuffix: "/manifest.json"}
@@ -192,5 +195,97 @@ func TestRunIndexCommittedButFailedIsKept(t *testing.T) {
 	}
 	if got := fake.deletedWithSuffix("/index.json"); len(got) != 0 {
 		t.Fatalf("Delete issued for %v; the run index must never be compensated", got)
+	}
+}
+
+// stagingLostResponseBackend is lostResponseBackend that still answers as a
+// StagingInspector, delegating to the LocalBackend underneath: the local
+// destination, the default one and the most common.
+type stagingLostResponseBackend struct {
+	*lostResponseBackend
+	si storage.StagingInspector
+}
+
+func (b *stagingLostResponseBackend) StagedSize(ctx context.Context, key string) (int64, error) {
+	return b.si.StagedSize(ctx, key)
+}
+
+func (b *stagingLostResponseBackend) ReadStaged(ctx context.Context, key string, w io.Writer) error {
+	return b.si.ReadStaged(ctx, key, w)
+}
+
+func (b *stagingLostResponseBackend) DeleteStaged(ctx context.Context, key string) error {
+	return b.si.DeleteStaged(ctx, key)
+}
+
+func (b *stagingLostResponseBackend) ListStaged(ctx context.Context, prefix string) ([]storage.ObjectInfo, error) {
+	return b.si.ListStaged(ctx, prefix)
+}
+
+var _ storage.StagingInspector = (*stagingLostResponseBackend)(nil)
+
+// On a LOCAL destination the config copy is removed too. LocalBackend.Write
+// leaves a file behind only when the directory fsync fails after the rename,
+// and the cleanup helper's staging branch would not touch it (a Write leaves
+// no staging file). The config site deletes the key on every backend.
+func TestConfigCopyCompensatesOnALocalDestination(t *testing.T) {
+	rig := newConfigRig(t, writeConfig(t, "x = 1\n"))
+	si, ok := rig.m.backupStorage.(storage.StagingInspector)
+	if !ok {
+		t.Fatal("the rig's backup storage is not a StagingInspector; this test would not model a local destination")
+	}
+	fake := &stagingLostResponseBackend{
+		lostResponseBackend: &lostResponseBackend{Backend: rig.m.backupStorage, failSuffix: "/config/arc.toml"},
+		si:                  si,
+	}
+	rig.m.backupStorage = fake
+
+	result, err := rig.m.CreateBackup(context.Background(), BackupOptions{IncludeConfig: true})
+	if err != nil {
+		t.Fatalf("CreateBackup: %v", err)
+	}
+	id := result.Manifest.BackupID
+	if result.Manifest.HasConfig {
+		t.Fatal("manifest has_config=true for a config copy that reported failure")
+	}
+	if ok, err := fake.Backend.Exists(context.Background(), id+"/config/arc.toml"); err != nil || ok {
+		t.Fatalf("config copy still in a local backup after a failed write (exists=%v, err=%v)", ok, err)
+	}
+}
+
+// A manifest that fails on a NON-default leg is not a complete backup, landed
+// or not: the default leg commits last and never does, so the listing shows a
+// partial run and restore refuses it. The error must say so, not repeat the
+// default leg's "complete and listed" (#1110 review).
+func TestRoutedManifestCommittedButFailedIsPartial(t *testing.T) {
+	rig := newRoutedRig(t, map[string]string{"auditdb": "audit"})
+	rig.write(t, "prod/cpu/2026/10/07/00/a.parquet", "PAR1")
+	rig.write(t, "auditdb/cpu/2026/10/07/00/b.parquet", "PAR1")
+	audit := rig.m.targets["audit"]
+	fake := &lostResponseBackend{Backend: audit.backend, failSuffix: "/manifest.json"}
+	audit.backend = fake
+	rig.m.targets["audit"] = audit
+
+	_, err := rig.m.CreateBackup(context.Background(), BackupOptions{})
+	if err == nil || !errors.Is(err, errLostResponse) {
+		t.Fatalf("CreateBackup error = %v, want the manifest write's error surfaced", err)
+	}
+	for _, msg := range []string{err.Error(), rig.m.GetProgress().Error} {
+		if strings.Contains(msg, "is complete") {
+			t.Errorf("failure text calls a partial run complete: %q", msg)
+		}
+		if !strings.Contains(msg, "is partial") {
+			t.Errorf("failure text does not say the run is partial: %q", msg)
+		}
+	}
+	if got := fake.deletedWithSuffix("/manifest.json"); len(got) != 0 {
+		t.Fatalf("Delete issued for %v; the manifest is never compensated", got)
+	}
+	listing, err := rig.m.ListBackupsDetailed(context.Background(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listing.IncompleteRuns) != 1 || len(listing.IncompleteRuns[0].Missing) != 1 || listing.IncompleteRuns[0].Missing[0] != "main" {
+		t.Fatalf("incomplete runs = %+v, want one run missing the default target", listing.IncompleteRuns)
 	}
 }
