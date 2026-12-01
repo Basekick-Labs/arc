@@ -77,9 +77,12 @@ takes the request answers `409` with code `name_held_by_node_local`, naming
 the local token's ID and the node; nothing is created. A create that commits
 at an ID a local row holds on that node is withdrawn and answered `503`
 (`not_materialised_here`, `Retry-After`); a retry gets another ID. A local row
-on a *different* node than the one that took the request is not visible to
-it: that node logs the collision above, and the token works there once its
-row is removed.
+on a *different* node than the one that took the request is refused the
+same way once every node runs a release with
+[#1992](https://github.com/Basekick-Labs/arc/issues/1992): each node
+publishes its local token names to the cluster, and the `409` names the node
+that holds the name. Until then, that node logs the collision above, and the
+token works there once its row is removed.
 
 On upgrade to 27.01.1 a token row is marked when its `created_at` carries a
 UTC offset. Among Arc's Go releases only the replication path writes one; the

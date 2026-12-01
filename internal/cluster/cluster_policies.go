@@ -147,6 +147,10 @@ type ClusterPoliciesStatus struct {
 	DatabasesEnabled    bool     `json:"databases_enabled"`
 	DatabasesBackfilled bool     `json:"databases_backfilled"`
 	DatabasesBlocking   []string `json:"databases_blocking_nodes,omitempty"`
+	// NodeLocalTokensEnabled / NodeLocalTokensBlocking: node-local token
+	// names (#1992), likewise.
+	NodeLocalTokensEnabled  bool     `json:"node_local_tokens_enabled"`
+	NodeLocalTokensBlocking []string `json:"node_local_tokens_blocking_nodes,omitempty"`
 }
 
 // PolicyKindStatus is one kind's adoption: seeded (the cluster holds it),
@@ -186,6 +190,10 @@ func (c *Coordinator) ClusterPoliciesStatus() ClusterPoliciesStatus {
 		st.GovernanceEnabled = fsm.GovernancePoliciesEnabled()
 		if b := c.governancePolicies.blockers.Load(); b != nil && !st.GovernanceEnabled && c.raftNode.IsLeader() {
 			st.GovernanceBlocking = *b
+		}
+		st.NodeLocalTokensEnabled = fsm.NodeLocalTokensEnabled()
+		if b := c.nodeLocalTokensGate.blockers.Load(); b != nil && !st.NodeLocalTokensEnabled && c.raftNode.IsLeader() {
+			st.NodeLocalTokensBlocking = *b
 		}
 		st.DatabasesEnabled = fsm.DatabaseRegistryEnabled()
 		st.DatabasesBackfilled = fsm.DatabasesBackfilled()

@@ -99,6 +99,8 @@ func runAuthReconcile(db *sql.DB, am *auth.AuthManager, rm *auth.RBACManager, st
 	rep, err := auth.ReconcileClusterState(context.Background(), db, st, logger)
 	// Whatever committed, the caches must not keep what came before it.
 	am.InvalidateCache()
+	// And this node's node-local tokens may have changed: republish (#1992).
+	am.NotifyNodeLocalTokensChanged()
 	if rm != nil {
 		rm.InvalidateAllCache()
 	}
@@ -129,5 +131,21 @@ func runAuthReconcile(db *sql.DB, am *auth.AuthManager, rm *auth.RBACManager, st
 	if rep.HistoryRebuilt {
 		logger.Error().
 			Msg("Cluster auth reconcile: this node's Raft history is older than the one its auth database last saw (Raft data rebuilt?). Its cluster tokens and grants are now treated as local-only and nothing was deleted; re-issue them through the API and clean up per operations/pre-26.06.1-token-upgrade.md")
+	}
+}
+
+// nodeLocalTokenLister adapts the auth manager's node-local token list for
+// the coordinator's publisher (#1992); auth cannot import the raft package.
+func nodeLocalTokenLister(am *auth.AuthManager) cluster.LocalTokenLister {
+	return func(ctx context.Context) ([]clusterraft.NodeLocalToken, bool, error) {
+		toks, ready, err := am.LocalOnlyTokens(ctx)
+		if err != nil || !ready {
+			return nil, ready, err
+		}
+		out := make([]clusterraft.NodeLocalToken, 0, len(toks))
+		for _, t := range toks {
+			out = append(out, clusterraft.NodeLocalToken{ID: t.ID, Name: t.Name})
+		}
+		return out, true, nil
 	}
 }

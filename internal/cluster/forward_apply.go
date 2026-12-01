@@ -765,6 +765,9 @@ func (c *Coordinator) handleForwardApply(conn net.Conn, req *protocol.ForwardApp
 	// The database registry (#1988): a create or delete on the primary
 	// writer, which in local-storage mode need not be the leader, and the
 	// primary's backfill. The FSM validates the names.
+	// Node-local token names (#1992): any role holds an auth database; a node
+	// publishes its own set only.
+	isNodeLocalTokens := cmd.Type == clusterraft.CommandSetNodeLocalTokens
 	isDatabaseRegistry := cmd.Type == clusterraft.CommandRegisterDatabases ||
 		cmd.Type == clusterraft.CommandUnregisterDatabase ||
 		cmd.Type == clusterraft.CommandBackfillDatabases
@@ -788,6 +791,14 @@ func (c *Coordinator) handleForwardApply(conn net.Conn, req *protocol.ForwardApp
 			return
 		}
 	}
+	if isNodeLocalTokens {
+		var p clusterraft.SetNodeLocalTokensPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil || p.NodeID != req.NodeID {
+			c.logger.Warn().Str("requesting_node", req.NodeID).Msg("ForwardApply rejected: node-local token names of another node")
+			c.sendForwardApplyError(conn, req.Nonce, protocol.ForwardCodeAuth, "node-local token names must be the requesting node's")
+			return
+		}
+	}
 	if isColdMarkAck {
 		// Ack and Alive have the same node_id field.
 		var p clusterraft.ColdMarkAckPayload
@@ -804,7 +815,7 @@ func (c *Coordinator) handleForwardApply(conn net.Conn, req *protocol.ForwardApp
 			return
 		}
 	}
-	if !isManifest && !isAuth && !isRBAC && !isBarrier && !isPauseSet && !isPauseAck && !isTakeOver && !isCompaction && !isCompactionHeld && !isPolicy && !isWatermark && !isColdMark && !isColdMarkAck && !isIcebergNotice && !isDatabaseRegistry && !isRehome && !isRehomeAck && !isFence && !isAdvanceCompaction && !isBackupMark {
+	if !isManifest && !isAuth && !isRBAC && !isBarrier && !isPauseSet && !isPauseAck && !isTakeOver && !isCompaction && !isCompactionHeld && !isPolicy && !isWatermark && !isColdMark && !isColdMarkAck && !isIcebergNotice && !isDatabaseRegistry && !isNodeLocalTokens && !isRehome && !isRehomeAck && !isFence && !isAdvanceCompaction && !isBackupMark {
 		c.logger.Warn().
 			Str("requesting_node", req.NodeID).
 			Int("cmd_type", int(cmd.Type)).

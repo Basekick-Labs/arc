@@ -219,7 +219,10 @@ type Coordinator struct {
 	governancePolicies clusterPoliciesGate
 	// databaseRegistryGate, databaseRegistry: the database registry's flag (#1988) and its backfill.
 	databaseRegistryGate clusterPoliciesGate
-	databaseRegistry     databaseRegistryState
+	// nodeLocalTokensGate, nodeLocalTokens: node-local token names (#1992).
+	nodeLocalTokensGate clusterPoliciesGate
+	nodeLocalTokens     nodeLocalTokensState
+	databaseRegistry    databaseRegistryState
 	// adoptMu serializes adoption passes: the loop's and an admin's nudge.
 	adoptMu         sync.Mutex
 	policyListersMu sync.Mutex
@@ -909,6 +912,7 @@ func (c *Coordinator) Start() error {
 	if c.raftNode != nil {
 		go c.compactionCommitEnableLoop(c.ctx)
 		go c.clusterPoliciesEnableLoop(c.ctx)
+		go c.nodeLocalTokensLoop(c.ctx)
 		go c.coldMarkLoop(c.ctx)
 		go c.rehomeEnableLoop(c.ctx)
 		c.startRehomeParticipant(c.ctx)
