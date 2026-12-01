@@ -283,6 +283,13 @@ const (
 	// CommandBackupMark: a backup or restore running on a node (#1857), see
 	// rehome_backup.go.
 	CommandBackupMark
+	// The cluster database registry (#1988), see database_registry.go.
+	// CommandEnableDatabaseRegistry turns its flag on once every node
+	// supports it; the others record, remove and backfill databases.
+	CommandEnableDatabaseRegistry
+	CommandRegisterDatabases
+	CommandUnregisterDatabase
+	CommandBackfillDatabases
 )
 
 // Command represents a command to be applied to the FSM.
@@ -940,6 +947,11 @@ type ClusterFSM struct {
 	governanceEnabled  bool
 	governancePolicies map[int64]*GovernancePolicyEntry
 	governanceSeq      int64
+	// The database registry (#1988), see database_registry.go.
+	databasesEnabled    bool
+	databasesBackfilled bool
+	databases           map[string]time.Time
+	databaseTombstones  map[string]uint64
 	// policyAdoptChoice: an admin's pending choice of node, per kind.
 	policyAdoptChoice map[string]*PolicyAdoptChoice
 	// onPoliciesChanged: AddPoliciesChangedCallback.
@@ -1051,6 +1063,8 @@ func NewClusterFSM(logger zerolog.Logger) *ClusterFSM {
 		policyAdoptChoice:       map[string]*PolicyAdoptChoice{},
 		cqs:                     map[int64]*CQEntry{},
 		governancePolicies:      map[int64]*GovernancePolicyEntry{},
+		databases:               map[string]time.Time{},
+		databaseTombstones:      map[string]uint64{},
 
 		logger: logger.With().Str("component", "cluster-fsm").Logger(),
 	}
@@ -1497,6 +1511,14 @@ func (f *ClusterFSM) Apply(log *raft.Log) interface{} {
 		return f.policiesChangedIfApplied(f.applySetGovernancePolicy(cmd.Payload))
 	case CommandDeleteGovernancePolicy:
 		return f.policiesChangedIfApplied(f.applyDeleteGovernancePolicy(cmd.Payload))
+	case CommandEnableDatabaseRegistry:
+		return f.applyEnablePolicyKind(PolicyKindDatabases, cmd.Payload)
+	case CommandRegisterDatabases:
+		return f.applyRegisterDatabases(cmd.Payload)
+	case CommandUnregisterDatabase:
+		return f.applyUnregisterDatabase(cmd.Payload, log.Index)
+	case CommandBackfillDatabases:
+		return f.applyBackfillDatabases(cmd.Payload)
 	case CommandIcebergPathsChanged:
 		return f.applyIcebergPathsChanged(cmd.Payload)
 	case CommandIcebergDatabaseDropped:
