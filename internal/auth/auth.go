@@ -1514,7 +1514,7 @@ func (am *AuthManager) updateNodeLocalToken(p RaftProposer, t *tokenWriteTarget,
 	am.tokenRowChanged(t.row.id)
 	am.logLocalWrite(t, "update")
 	if name != nil && *name != t.row.name {
-		am.reconcileFreedName(t.row.name) // #1987
+		am.reconcileFreed(t.row.name, 0) // #1987: the ID stays this row's
 	}
 	return t.result(), nil
 }
@@ -1935,9 +1935,10 @@ func (am *AuthManager) CreateTokenWithValue(ctx context.Context, tokenValue, nam
 
 	// Cluster mode: propose via Raft — same shape as CreateToken.
 	if p := am.getProposer(); p != nil {
-		if err := am.localNameRefusal(p, name, 0); err != nil {
-			return "", err
-		}
+		// The recovery token (its only caller) is neither refused nor
+		// withdrawn for a local row here (#1987): an operator recovering
+		// access needs it on the nodes where it works, and is told below
+		// when this is not one of them.
 		var expiresAtNano int64
 		if expiresAt != nil {
 			expiresAtNano = expiresAt.UnixNano()
@@ -1959,9 +1960,7 @@ func (am *AuthManager) CreateTokenWithValue(ctx context.Context, tokenValue, nam
 		if err := am.proposeCommand(ctx, ProposalCommandCreateToken, payload); err != nil {
 			return "", fmt.Errorf("create token with value: %w", err)
 		}
-		if err := am.confirmMaterialised(ctx, p, name, hash, true); err != nil {
-			return "", err
-		}
+		_ = am.confirmMaterialised(ctx, p, name, hash, false)
 		am.logger.Info().
 			Str("name", name).
 			Str("permissions", permissions).

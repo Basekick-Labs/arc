@@ -64,8 +64,12 @@ work on that node until the local row is removed. From 27.01.1 a
 `DELETE /api/v1/auth/tokens/<id>?node=<node_id>` (or a rename with `?node=`)
 of the local row writes the waiting cluster token on that node at once
 ([#1987](https://github.com/Basekick-Labs/arc/issues/1987)); before that it
-waited for the next restart. A revoke does not free the name: the revoked row
-still holds it.
+waited for the next restart. It runs the node's full reconcile, as a restart
+does (organizations realigned, marked rows the cluster no longer holds
+removed). A revoke does not free the name: the revoked row still holds it. A
+cluster token whose team membership is held by a local membership row is
+written without it, and so falls back to its own coarse permissions on that
+node until that row is removed; the reconcile logs the collision.
 
 **Creating or renaming a token to a name a local row holds** (27.01.1,
 [#1987](https://github.com/Basekick-Labs/arc/issues/1987)): the node that

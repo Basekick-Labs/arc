@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 )
 
 // A cluster token whose name or ID a local row holds on this node (#1987).
@@ -23,9 +24,9 @@ import (
 //   - a create that committed but could not be stored here (an ID collision,
 //     which nothing can see before the commit picks the ID) is withdrawn
 //     from the cluster and answered "retry" (confirmMaterialised);
-//   - when an operator frees such a name on this node (a ?node= delete or
-//     rename), the cluster state is reconciled at once, so the cluster token
-//     waiting for that name is written here then (reconcileFreedName).
+//   - when an operator frees such a name or ID on this node (a ?node= delete
+//     or rename), the cluster state is reconciled at once, so the cluster
+//     token waiting for it is written here then (reconcileFreed).
 //
 // A row holding the name on another node is not visible here: that node
 // logs the collision, as before, and the token works there once its row is
@@ -47,10 +48,16 @@ func (am *AuthManager) SetClusterReconcileNow(fn func() bool) {
 	am.reconcileNow.Store(&f)
 }
 
+// ClusterReconcileNowInstalled reports whether a freed name reconciles at
+// once (the boot reconcile has run).
+func (am *AuthManager) ClusterReconcileNowInstalled() bool { return am.reconcileNow.Load() != nil }
+
 // localNameRefusal says why name cannot be given to a cluster token from this
 // node, or nil. exceptID is the token being renamed (0 for a create): its own
 // row holding the name is no collision.
 func (am *AuthManager) localNameRefusal(p RaftProposer, name string, exceptID int64) error {
+	// Without the cluster view (a proposer that does not provide it) a
+	// marked row is taken for the cluster's own, which the FSM checks.
 	view, _ := p.(ClusterTokenView)
 	var applied uint64
 	nodeID := ""
@@ -109,10 +116,15 @@ func (am *AuthManager) localNameRefusal(p RaftProposer, name string, exceptID in
 	}
 }
 
+// materialiseWait bounds confirmMaterialised's wait for this node's apply.
+var materialiseWait = 3 * time.Second
+
 // confirmMaterialised checks, after a create committed, that this node stored
-// the token (its hash, marked). The proposer waits for this node's apply, so
-// a missing row once the apply ran is a collision a local row caused: most
-// often its ID, which the commit chose. The token is then withdrawn from the
+// the token (its hash, marked). A missing row once this node applied the
+// create is a collision a local row caused: most often its ID, which the
+// commit chose. The withdrawal's delete also removes a marked row of another
+// cluster history holding that ID here (it authenticated on this node only,
+// and the next reconcile rewrote it anyway). The token is then withdrawn from the
 // cluster and the caller answers "retry": a retry commits at another ID, and
 // nobody holds a secret for a token this node cannot use. Returns nil when
 // the token is here, or when this node cannot tell (no cluster view, its
@@ -123,37 +135,54 @@ func (am *AuthManager) confirmMaterialised(ctx context.Context, p RaftProposer, 
 	if !ok {
 		return nil
 	}
-	var one int
-	err := am.db.QueryRow(`SELECT 1 FROM api_tokens WHERE token_hash = ? AND raft_materialised = 1`, hash).Scan(&one)
-	if err == nil {
-		return nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		am.logger.Warn().Err(err).Str("name", name).Msg("Could not confirm that a new cluster token was stored on this node")
-		return nil
-	}
-	cid, held := view.ClusterTokenIDByName(name)
-	if !held {
-		return nil
-	}
-	e, ok := view.ClusterToken(cid)
-	if !ok || e.TokenHash != hash || view.AppliedDone() < uint64(cid) {
-		return nil
+	// The proposer waits for this node's apply on the leader, and on a
+	// follower once cluster policies are on; before that a follower does not,
+	// so wait here, bounded, for the create to be applied on this node.
+	var cid int64
+	deadline := time.Now().Add(materialiseWait)
+	for {
+		var one int
+		err := am.db.QueryRow(`SELECT 1 FROM api_tokens WHERE token_hash = ? AND raft_materialised = 1`, hash).Scan(&one)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			am.logger.Warn().Err(err).Str("name", name).Msg("Could not confirm that a new cluster token was stored on this node")
+			return nil
+		}
+		if id, held := view.ClusterTokenIDByName(name); held {
+			if e, ok := view.ClusterToken(id); ok && e.TokenHash == hash && view.AppliedDone() >= uint64(id) {
+				cid = id
+				break // applied here, and not stored: a collision
+			}
+		}
+		if time.Now().After(deadline) {
+			return nil // not applied here yet: this node cannot tell
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(25 * time.Millisecond):
+		}
 	}
 	nodeID := view.LocalNodeID()
 	on, param := nodeLabel(nodeID)
 	if !withdraw {
-		am.logger.Error().Int64("token_id", cid).Str("name", name).Str("node_id", nodeID).
-			Msg("Cluster token created but not usable on this node: a token the cluster does not manage holds its ID or name here. Remove that token on this node with DELETE /api/v1/auth/tokens/<id>?node=" + param + "; the cluster token is then written here at once")
+		am.logger.Error().Int64("token_id", cid).Str("name", name).Str("node_id", nodeID).Str("node_param", param).
+			Msg("Cluster token created but not usable on this node: a token the cluster does not manage holds its ID or name here. Delete that token on this node with ?node=<node_param>; the cluster token is then written here at once")
 		return nil
 	}
 	payload := struct {
 		ID int64 `json:"id"`
 	}{ID: cid}
 	if derr := am.proposeCommand(ctx, ProposalCommandDeleteToken, payload); derr != nil {
+		// Fail closed: the withdrawal may still commit (a timeout), so the
+		// secret is not handed out. The token exists in the cluster with no
+		// holder of its secret; an admin deletes it.
 		am.logger.Error().Err(derr).Int64("token_id", cid).Str("name", name).Str("node_id", nodeID).
-			Msg("Cluster token created but not usable on this node, and withdrawing it failed: it works on the other nodes only. Remove the local token holding its ID or name here with ?node=" + param)
-		return nil
+			Msg("Cluster token created but not usable on this node, and withdrawing it failed or could not be confirmed; its secret was not returned")
+		return &TokenScopeError{Code: TokenCodeNotMaterialised, TokenID: cid, NodeID: nodeID,
+			Message: fmt.Sprintf("The token could not be stored on %s (a token the cluster does not manage holds its ID %d or name there), and withdrawing it from the cluster failed or could not be confirmed. Its secret was not returned. Delete token %d (DELETE /api/v1/auth/tokens/%d) if it still exists, then retry.", on, cid, cid, cid)}
 	}
 	am.logger.Warn().Int64("token_id", cid).Str("name", name).Str("node_id", nodeID).
 		Msg("Cluster token could not be stored on this node (a token the cluster does not manage holds its ID or name) and was withdrawn; the client is asked to retry")
@@ -161,18 +190,28 @@ func (am *AuthManager) confirmMaterialised(ctx context.Context, p RaftProposer, 
 		Message: fmt.Sprintf("The token could not be stored on %s: a token the cluster does not manage holds its ID (%d) or name there. It was withdrawn and nothing was created; retry (a retry is given another ID).", on, cid)}
 }
 
-// reconcileFreedName runs the cluster auth reconcile when a ?node= delete or
-// rename on this node freed a name a cluster token holds: that token's row
-// (and its team memberships, which could not be written without it) is
-// written here at once instead of at the next restart. The write it follows
-// has succeeded; nothing here can fail it.
-func (am *AuthManager) reconcileFreedName(name string) {
+// reconcileFreed runs the cluster auth reconcile when a ?node= delete or
+// rename on this node freed a name a cluster token holds, or (a delete) the ID
+// one holds: that token's row (and its team memberships, which could not be
+// written without it) is written here at once instead of at the next restart.
+// The write it follows has succeeded; nothing here can fail it.
+//
+// It is the whole reconcile (cluster_reconcile.go): besides tokens it realigns
+// organizations and removes marked rows the cluster state no longer holds,
+// as at every restart. While it runs the auth applies on this node wait
+// (authMatMu); it is triggered only by an admin freeing a colliding row.
+func (am *AuthManager) reconcileFreed(name string, id int64) {
 	p := am.getProposer()
 	view, ok := p.(ClusterTokenView)
 	if !ok {
 		return
 	}
-	if _, held := view.ClusterTokenIDByName(name); !held {
+	_, nameHeld := view.ClusterTokenIDByName(name)
+	idHeld := false
+	if id != 0 {
+		_, idHeld = view.ClusterToken(id)
+	}
+	if !nameHeld && !idHeld {
 		return
 	}
 	fn := am.reconcileNow.Load()
@@ -180,6 +219,6 @@ func (am *AuthManager) reconcileFreedName(name string) {
 		return // the boot reconcile has not run yet; it writes the token
 	}
 	if (*fn)() {
-		am.logger.Info().Str("name", name).Msg("A name a cluster token holds was freed on this node; reconciled the cluster tokens here")
+		am.logger.Info().Str("name", name).Int64("token_id", id).Msg("A name or ID a cluster token holds was freed on this node; reconciled the cluster tokens here")
 	}
 }

@@ -94,8 +94,6 @@ func TestCreateRefusesANameANodeLocalTokenHolds(t *testing.T) {
 	if len(p.proposals()) != 0 {
 		t.Fatalf("proposed %v", p.proposals())
 	}
-	_, err = am.CreateTokenWithValue(ctx, "0123456789abcdef0123456789abcdef-x", "adopt-tok", "", "read", nil)
-	requireScopeCode(t, "create with value", err, TokenCodeNameHeldByNodeLocal)
 
 	// A free name: created, and usable here.
 	secret, err := am.CreateToken(ctx, "fresh", "", "read", nil)
@@ -239,5 +237,107 @@ func TestFreedNameReconcilesTheClusterToken(t *testing.T) {
 	}
 	if calls != 2 {
 		t.Fatalf("delete of the name's holder: %d reconciles, want 2", calls)
+	}
+}
+
+// The recovery token (CreateTokenWithValue) is neither refused nor withdrawn
+// for a local row here: an operator recovering access needs it on the nodes
+// where it works.
+func TestRecoveryTokenNotRefusedNorWithdrawn(t *testing.T) {
+	am := newTokenWriteTestManager(t)
+	localID, _ := legacyToken(t, am, "arc-recovery")
+	p := newApplyingProposer(am)
+	p.next = localID
+	am.SetRaftProposer(p)
+	if _, err := am.CreateTokenWithValue(context.Background(), "0123456789abcdef0123456789abcdef-rec", "arc-recovery", "", "admin", nil); err != nil {
+		t.Fatalf("recovery token refused: %v", err)
+	}
+	if n := proposedOf(p, ProposalCommandDeleteToken); n != 0 {
+		t.Fatal("the recovery token was withdrawn")
+	}
+}
+
+// commitOnlyProposer commits creates without applying them on this node: a
+// follower that has not applied yet. Nothing must be withdrawn then.
+type commitOnlyProposer struct{ *applyingProposer }
+
+func (p *commitOnlyProposer) Propose(ctx context.Context, cmdType uint8, payload []byte, timeout time.Duration) error {
+	if cmdType != ProposalCommandCreateToken {
+		return p.applyingProposer.Propose(ctx, cmdType, payload, timeout)
+	}
+	_ = p.fsmLikeTokenProposer.Propose(ctx, cmdType, payload, timeout)
+	var w struct {
+		Token clusterTokenEntryWire `json:"token"`
+	}
+	_ = json.Unmarshal(payload, &w)
+	p.vmu.Lock()
+	id := p.next
+	p.next++
+	p.tokens[id] = ClusterTokenEntry{ID: id, Name: w.Token.Name, TokenHash: w.Token.TokenHash, Enabled: true, LSN: uint64(id)}
+	p.applied = uint64(id) - 1 // committed, not applied here
+	p.vmu.Unlock()
+	return nil
+}
+
+func TestCreateNotWithdrawnBeforeThisNodeApplied(t *testing.T) {
+	old := materialiseWait
+	materialiseWait = 100 * time.Millisecond
+	t.Cleanup(func() { materialiseWait = old })
+	am := newTokenWriteTestManager(t)
+	p := &commitOnlyProposer{newApplyingProposer(am)}
+	am.SetRaftProposer(p)
+	secret, err := am.CreateToken(context.Background(), "later", "", "read", nil)
+	if err != nil || secret == "" {
+		t.Fatalf("create: %q %v", secret, err)
+	}
+	if n := proposedOf(p.applyingProposer, ProposalCommandDeleteToken); n != 0 {
+		t.Fatal("withdrew a token this node had not applied yet")
+	}
+}
+
+// failingDeleteProposer refuses the withdrawal.
+type failingDeleteProposer struct{ *applyingProposer }
+
+func (p *failingDeleteProposer) Propose(ctx context.Context, cmdType uint8, payload []byte, timeout time.Duration) error {
+	if cmdType == ProposalCommandDeleteToken {
+		return errors.New("timeout")
+	}
+	return p.applyingProposer.Propose(ctx, cmdType, payload, timeout)
+}
+
+// A withdrawal that fails or may still commit hands out no secret.
+func TestFailedWithdrawalReturnsNoSecret(t *testing.T) {
+	am := newTokenWriteTestManager(t)
+	localID, _ := legacyToken(t, am, "legacy")
+	ap := newApplyingProposer(am)
+	ap.next = localID
+	am.SetRaftProposer(&failingDeleteProposer{ap})
+	secret, err := am.CreateToken(context.Background(), "newname", "", "read", nil)
+	requireScopeCode(t, "create", err, TokenCodeNotMaterialised)
+	if secret != "" {
+		t.Fatal("a secret was returned for a token not usable here")
+	}
+}
+
+// Deleting a local row that holds a cluster token's ID (not its name) frees
+// that ID: the reconcile runs.
+func TestFreedIDReconcilesTheClusterToken(t *testing.T) {
+	am := newTokenWriteTestManager(t)
+	id, _ := legacyToken(t, am, "ci-bot")
+	p := newApplyingProposer(am)
+	am.SetRaftProposer(p)
+	p.vmu.Lock()
+	p.tokens[id] = ClusterTokenEntry{ID: id, Name: "someone-else", Enabled: true}
+	p.vmu.Unlock()
+	calls := 0
+	am.SetClusterReconcileNow(func() bool { calls++; return true })
+	if !am.ClusterReconcileNowInstalled() {
+		t.Fatal("hook not reported installed")
+	}
+	if _, err := am.DeleteTokenScoped(context.Background(), id, here); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("%d reconciles after freeing a cluster token's ID, want 1", calls)
 	}
 }

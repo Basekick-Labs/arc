@@ -376,7 +376,7 @@ func (am *AuthManager) localTokenWrite(t *tokenWriteTarget, op, query string) (T
 	am.tokenRowChanged(t.row.id)
 	am.logLocalWrite(t, op)
 	if op == "delete" {
-		am.reconcileFreedName(t.row.name) // #1987
+		am.reconcileFreed(t.row.name, t.row.id) // #1987
 	}
 	return t.result(), nil
 }
