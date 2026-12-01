@@ -2,6 +2,18 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Fix: audit log events that share a timestamp come back in the same order under every filter, and how to page the log ([#1983](https://github.com/Basekick-Labs/arc/issues/1983))
+
+**Who is affected:** clients of `GET /api/v1/audit/logs` (Enterprise audit logging, `audit_log.enabled`) that filter on `event_type`, `actor` or `database`, or that page through the log with `limit`/`offset`.
+
+Events are returned newest `timestamp` first, and events that share a `timestamp` highest `id` first, under every filter. Before, the order of such events was not specified: the unfiltered query returned them highest `id` first, but a query filtered on `event_type`, `actor` or `database` could return them lowest `id` first.
+
+Paging with `limit`/`offset` is approximate while Arc serves requests. An HTTP request's event carries the time the request started, but it is stored after the response, in batches of up to 100 or once a second. An event stored above the current offset shifts every later offset by one, so a row repeats at the next page boundary. That includes a slow request's event stamped older than events already returned, which the walk then never sees.
+
+Page by keyset instead: request the first page without `until`, then set `until` to the `timestamp` of the last row you got, exactly as returned (it is inclusive; a timestamp re-formatted at a coarser precision skips rows), skip the ids you have already seen, and stop when a page brings no new id. `limit` must be larger than the number of events that share one timestamp; otherwise a page of one timestamp brings no new id and the walk stops early. A keyset walk does not see an event stored after it passed that event's timestamp either. To catch late events, re-read with `since` set to the newest timestamp you saw minus a margin longer than your slowest request plus a second, and skip the ids you already have.
+
+Performance: unchanged. Unfiltered and `since`/`until` queries keep the same timestamp-index plan; filtered queries keep the sort they already had.
+
 ## New: the `arc-enterprise` Helm chart is published
 
 Releases used to ship only the OSS chart (`arc-<version>.tgz`). The Arc Enterprise chart, with writer, reader and compactor StatefulSets and both storage layouts, is now published as an OCI artifact at `oci://ghcr.io/basekick-labs/charts/arc-enterprise`, signed with cosign like the images, and attached to the release:
