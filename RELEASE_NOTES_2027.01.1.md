@@ -2,13 +2,18 @@
 
 > **Status:** Planned — January 2027 release.
 
-## Fix: audit log events that share a timestamp come back in one order, and how to page the log reliably ([#1983](https://github.com/Basekick-Labs/arc/issues/1983))
+## Fix: audit log events that share a timestamp come back in the same order under every filter, and how to page the log ([#1983](https://github.com/Basekick-Labs/arc/issues/1983))
 
-**Who is affected:** clients of `GET /api/v1/audit/logs` (audit logging on) that filter on `event_type`, `actor` or `database`, or that page with `limit`/`offset`.
+**Who is affected:** clients of `GET /api/v1/audit/logs` (Enterprise audit logging, `audit_log.enabled`) that filter on `event_type`, `actor` or `database`, or that page through the log with `limit`/`offset`.
 
-Events are returned newest first by `timestamp`, then by `id`. Before, a filtered query could return events that share a timestamp in the opposite order to the unfiltered one.
+Events are returned newest `timestamp` first, and events that share a `timestamp` highest `id` first, under every filter. Before, the order of such events was not specified: the unfiltered query returned them highest `id` first, but a query filtered on `event_type`, `actor` or `database` could return them lowest `id` first.
 
-`limit`/`offset` paging is approximate while Arc serves requests: an event's `timestamp` is the time its request started, and the event is stored after the response, so an event stored while a client pages, including a slow request's event older than events already returned, shifts later offsets and can repeat a row at a page boundary. To walk the log reliably, page by keyset: set `until` to the `timestamp` of the last row you got, exactly as returned (it is inclusive), and skip the ids you have already seen; `limit` must exceed the number of events that share one timestamp. Query performance is unchanged.
+Paging with `limit`/`offset` is approximate while Arc serves requests. An HTTP request's event carries the time the request started, but it is stored after the response, in batches of up to 100 or once a second. An event stored above the current offset shifts every later offset by one, so a row repeats at the next page boundary. That includes a slow request's event stamped older than events already returned, which the walk then never sees.
+
+Page by keyset instead: request the first page without `until`, then set `until` to the `timestamp` of the last row you got, exactly as returned (it is inclusive; a timestamp re-formatted at a coarser precision skips rows), skip the ids you have already seen, and stop when a page brings no new id. `limit` must be larger than the number of events that share one timestamp; otherwise a page of one timestamp brings no new id and the walk stops early. A keyset walk does not see an event stored after it passed that event's timestamp either. To catch late events, re-read with `since` set to the newest timestamp you saw minus a margin longer than your slowest request plus a second, and skip the ids you already have.
+
+Performance: unchanged. Unfiltered and `since`/`until` queries keep the same timestamp-index plan; filtered queries keep the sort they already had.
+
 ## Fix: on a cluster, database create and delete reach the primary writer from any node ([#1985](https://github.com/Basekick-Labs/arc/issues/1985), [#1986](https://github.com/Basekick-Labs/arc/issues/1986))
 
 **Who is affected:** clusters where clients reach Arc through a load balancer or a Service that spreads requests across nodes (Terraform, arcli, scripts).
