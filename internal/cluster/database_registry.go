@@ -72,6 +72,24 @@ func (c *Coordinator) RegisteredDatabases() []string {
 	return fsm.RegisteredDatabases()
 }
 
+// SyncDatabaseRegistry catches this node up with the leader, within ctx, so a
+// database registered through another node is seen here (#1988). The leader
+// needs none: every registration it answered was applied on it first, and its
+// own barrier would ignore ctx.
+func (c *Coordinator) SyncDatabaseRegistry(ctx context.Context) error {
+	if c.raftNode == nil {
+		return errors.New("raft not available")
+	}
+	if c.raftNode.IsLeader() {
+		return nil
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return errors.New("SyncDatabaseRegistry needs a deadline")
+	}
+	return c.waitForManifestSync(ctx, c.raftNode, time.Until(deadline))
+}
+
 // RegisterDatabase records name, and returns once this node has applied it
 // (proposePolicy): a read here right after sees it.
 func (c *Coordinator) RegisterDatabase(ctx context.Context, name string) error {

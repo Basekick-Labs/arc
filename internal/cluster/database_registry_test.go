@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/basekick-labs/arc/internal/cluster/protocol"
 	"github.com/basekick-labs/arc/internal/cluster/raft"
@@ -177,5 +178,19 @@ func TestForwardApply_DatabaseRegistry(t *testing.T) {
 	}
 	if !c.DatabaseRegistered("fwd2") || c.DatabaseRegistered("fwd") || !c.fsmOrNil().DatabasesBackfilled() {
 		t.Fatalf("after forwarding: %v backfilled=%v", c.RegisteredDatabases(), c.fsmOrNil().DatabasesBackfilled())
+	}
+}
+
+// The leader syncs at once (its barrier would ignore the request's budget);
+// a context without a deadline is refused rather than waiting unbounded.
+func TestSyncDatabaseRegistry(t *testing.T) {
+	c, _ := registryRig(t, RoleWriter)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := c.SyncDatabaseRegistry(ctx); err != nil {
+		t.Fatalf("on the leader: %v", err)
+	}
+	if err := (&Coordinator{}).SyncDatabaseRegistry(ctx); err == nil {
+		t.Fatal("synced without Raft")
 	}
 }

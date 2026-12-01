@@ -203,12 +203,12 @@ func (h *DatabasesHandler) SetCreateAdmission(a DatabaseCreateAdmission) {
 // failed sync answers what this node has: without a reachable leader a 404
 // must not wait out the barrier timeout.
 func (h *DatabasesHandler) registeredAfterSync(ctx context.Context, name string) bool {
-	if h.registry == nil || h.coordinator == nil || !h.registry.DatabaseRegistryActive() {
+	if h.registry == nil || !h.registry.DatabaseRegistryActive() {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(ctx, registrySyncBudget)
 	defer cancel()
-	if err := h.coordinator.SyncManifest(ctx); err != nil {
+	if err := h.registry.SyncDatabaseRegistry(ctx); err != nil {
 		h.logger.Debug().Err(err).Str("database", name).Msg("Could not sync with the leader before answering 404")
 		return false
 	}
@@ -231,6 +231,8 @@ type DatabaseRegistry interface {
 	DatabaseRegistryDecides() bool
 	DatabaseRegistered(name string) bool
 	RegisteredDatabases() []string
+	// SyncDatabaseRegistry catches this node up with the leader within ctx.
+	SyncDatabaseRegistry(ctx context.Context) error
 	RegisterDatabase(ctx context.Context, name string) error
 	UnregisterDatabase(ctx context.Context, name string) error
 }

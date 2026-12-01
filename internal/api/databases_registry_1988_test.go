@@ -29,8 +29,22 @@ type registryFake struct {
 	registerErr   error
 	unregisterErr error
 	events        *[]string
-	// lateName is registered by the first SyncManifest (a lagging node).
+	// lateName is registered by SyncDatabaseRegistry (a lagging node).
 	lateName string
+	synced   int
+}
+
+func (r *registryFake) SyncDatabaseRegistry(ctx context.Context) error {
+	if _, ok := ctx.Deadline(); !ok {
+		return errors.New("no deadline")
+	}
+	r.synced++
+	if r.lateName != "" {
+		r.mu.Lock()
+		r.names[r.lateName] = true
+		r.mu.Unlock()
+	}
+	return nil
 }
 
 func newRegistryFake(names ...string) *registryFake {
@@ -80,23 +94,6 @@ func (r *registryFake) UnregisterDatabase(_ context.Context, name string) error 
 	return nil
 }
 
-// syncingCoordinator is the delete fake whose SyncManifest makes the
-// registry's lateName appear, as a node catching up with the leader.
-type syncingCoordinator struct {
-	databaseDeleteCoordinatorFake
-	reg *registryFake
-}
-
-func (s *syncingCoordinator) SyncManifest(ctx context.Context) error {
-	s.synced++
-	if s.reg.lateName != "" {
-		s.reg.mu.Lock()
-		s.reg.names[s.reg.lateName] = true
-		s.reg.mu.Unlock()
-	}
-	return nil
-}
-
 func doReq(t *testing.T, app *fiber.App, method, target, body string) (int, string) {
 	t.Helper()
 	var rd io.Reader
@@ -142,14 +139,12 @@ func TestDatabaseGetSyncsBeforeNotFound(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	reg := newRegistryFake()
 	reg.lateName = "justmade"
-	coord := &syncingCoordinator{databaseDeleteCoordinatorFake: databaseDeleteCoordinatorFake{primary: false, role: "reader"}, reg: reg}
-	h.SetCoordinator(coord)
 	h.SetDatabaseRegistry(reg)
 	if status, body := doReq(t, app, "GET", "/api/v1/databases/justmade", ""); status != fiber.StatusOK {
 		t.Fatalf("GET after a lagging create: %d %s", status, body)
 	}
-	if coord.synced != 1 {
-		t.Fatalf("synced %d times, want 1", coord.synced)
+	if reg.synced != 1 {
+		t.Fatalf("synced %d times, want 1", reg.synced)
 	}
 	reg.lateName = ""
 	if status, _ := doReq(t, app, "GET", "/api/v1/databases/nosuch", ""); status != fiber.StatusNotFound {
@@ -157,9 +152,9 @@ func TestDatabaseGetSyncsBeforeNotFound(t *testing.T) {
 	}
 	// Without the registry on, no sync.
 	reg.active = false
-	before := coord.synced
+	before := reg.synced
 	doReq(t, app, "GET", "/api/v1/databases/nosuch2", "")
-	if coord.synced != before {
+	if reg.synced != before {
 		t.Fatal("synced with the registry off")
 	}
 }
