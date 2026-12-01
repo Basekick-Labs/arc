@@ -20,7 +20,7 @@ render() {
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
-python3 -c 'import yaml' 2>/dev/null || python3 -m pip install --quiet --user pyyaml
+python3 -c 'import yaml' 2>/dev/null || python3 -m pip install --quiet --user --break-system-packages pyyaml
 
 # The rendered PDBs and StatefulSets as JSON lines, one object per line.
 objects() {
