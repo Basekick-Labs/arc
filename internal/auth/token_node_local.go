@@ -78,6 +78,10 @@ const (
 	TokenCodeDeleteOnly        = "delete_only"        // a cluster row from another Raft history: only a delete is safe
 	TokenCodeNodeIDUnknown     = "node_id_unknown"    // ?node given, but this node cannot tell its own ID
 	TokenCodeClusterMembership = "cluster_membership" // the membership belongs to the cluster token at this ID
+	// #1987: a row the cluster does not manage holds the name here, and a
+	// create that could not be stored here was withdrawn.
+	TokenCodeNameHeldByNodeLocal = "name_held_by_node_local"
+	TokenCodeNotMaterialised     = "not_materialised_here"
 )
 
 // TokenScopeError refuses a token write because of where the token lives.
@@ -90,6 +94,16 @@ type TokenScopeError struct {
 }
 
 func (e *TokenScopeError) Error() string { return e.Message }
+
+// Unwrap makes a name refusal ErrNameConflict too, as a duplicate cluster
+// name is: callers that branch on it (the bootstrap and recovery tokens)
+// keep working.
+func (e *TokenScopeError) Unwrap() error {
+	if e.Code == TokenCodeNameHeldByNodeLocal {
+		return ErrNameConflict
+	}
+	return nil
+}
 
 type tokenClass int
 
@@ -361,6 +375,9 @@ func (am *AuthManager) localTokenWrite(t *tokenWriteTarget, op, query string) (T
 	am.InvalidateCache()
 	am.tokenRowChanged(t.row.id)
 	am.logLocalWrite(t, op)
+	if op == "delete" {
+		am.reconcileFreedName(t.row.name) // #1987
+	}
 	return t.result(), nil
 }
 

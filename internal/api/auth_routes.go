@@ -195,6 +195,11 @@ func (h *AuthHandler) createToken(c *fiber.Ctx) error {
 
 	token, err := h.authManager.CreateToken(c.UserContext(), req.Name, req.Description, permissions, expiresAt)
 	if err != nil {
+		// A name a token the cluster does not manage holds on this node, or
+		// a create withdrawn because this node could not store it (#1987).
+		if handled, rerr := tokenScopeErrorResponse(c, err); handled {
+			return rerr
+		}
 		if errors.Is(err, auth.ErrNameConflict) {
 			return c.Status(fiber.StatusConflict).JSON(fiber.Map{
 				"success": false,

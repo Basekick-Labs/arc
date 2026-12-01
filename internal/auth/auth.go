@@ -131,6 +131,9 @@ const lastUsedBufferSize = 256
 
 // AuthManager handles API token authentication with SQLite storage
 type AuthManager struct {
+	// reconcileNow: SetClusterReconcileNow (#1987).
+	reconcileNow atomic.Pointer[clusterTokenReconcileNow]
+
 	db           *sql.DB
 	dbPath       string
 	cacheTTL     time.Duration
@@ -904,7 +907,12 @@ func (am *AuthManager) CreateToken(ctx context.Context, name, description, permi
 	// node (including this one) and writes to local SQLite via the apply
 	// callback. The plaintext token value never lands in the Raft log —
 	// only the bcrypt hash and prefix. Returned to the caller out of band.
-	if am.getProposer() != nil {
+	if p := am.getProposer(); p != nil {
+		// A name a row the cluster does not manage holds here: the token
+		// would commit and never be usable on this node (#1987).
+		if err := am.localNameRefusal(p, name, 0); err != nil {
+			return "", err
+		}
 		var expiresAtNano int64
 		if expiresAt != nil {
 			expiresAtNano = expiresAt.UnixNano()
@@ -933,6 +941,9 @@ func (am *AuthManager) CreateToken(ctx context.Context, name, description, permi
 				return "", errTokenNameExists(name)
 			}
 			return "", fmt.Errorf("create token: %w", err)
+		}
+		if err := am.confirmMaterialised(ctx, p, name, hash, true); err != nil {
+			return "", err
 		}
 		am.logger.Info().
 			Str("name", name).
@@ -1368,6 +1379,11 @@ func (am *AuthManager) UpdateTokenScoped(ctx context.Context, id int64, name, de
 		if len(changed) == 0 {
 			return t.result(), nil
 		}
+		if name != nil && *name != t.row.name {
+			if err := am.localNameRefusal(p, *name, id); err != nil {
+				return TokenWriteResult{}, err
+			}
+		}
 		payload.ChangedFields = changed
 		if err := am.proposeCommand(ctx, ProposalCommandUpdateToken, payload); err != nil {
 			if name != nil && errors.Is(err, ErrNameConflict) {
@@ -1497,6 +1513,9 @@ func (am *AuthManager) updateNodeLocalToken(p RaftProposer, t *tokenWriteTarget,
 	am.InvalidateCache()
 	am.tokenRowChanged(t.row.id)
 	am.logLocalWrite(t, "update")
+	if name != nil && *name != t.row.name {
+		am.reconcileFreedName(t.row.name) // #1987
+	}
 	return t.result(), nil
 }
 
@@ -1830,6 +1849,9 @@ func (am *AuthManager) ensureFirstToken(ctx context.Context, tokenValue, descrip
 		for attempt := 0; attempt < maxAttempts; attempt++ {
 			err = am.proposeCommand(ctx, ProposalCommandCreateToken, payload)
 			if err == nil {
+				// Reported, not withdrawn: the secret works on every node
+				// but one where a local row holds the name or ID (#1987).
+				_ = am.confirmMaterialised(ctx, am.getProposer(), "admin", hash, false)
 				return tokenValue, nil
 			}
 			if strings.Contains(err.Error(), "already exists") {
@@ -1912,7 +1934,10 @@ func (am *AuthManager) CreateTokenWithValue(ctx context.Context, tokenValue, nam
 	permissions = storePermissions(permissions)
 
 	// Cluster mode: propose via Raft — same shape as CreateToken.
-	if am.getProposer() != nil {
+	if p := am.getProposer(); p != nil {
+		if err := am.localNameRefusal(p, name, 0); err != nil {
+			return "", err
+		}
 		var expiresAtNano int64
 		if expiresAt != nil {
 			expiresAtNano = expiresAt.UnixNano()
@@ -1933,6 +1958,9 @@ func (am *AuthManager) CreateTokenWithValue(ctx context.Context, tokenValue, nam
 		}
 		if err := am.proposeCommand(ctx, ProposalCommandCreateToken, payload); err != nil {
 			return "", fmt.Errorf("create token with value: %w", err)
+		}
+		if err := am.confirmMaterialised(ctx, p, name, hash, true); err != nil {
+			return "", err
 		}
 		am.logger.Info().
 			Str("name", name).
