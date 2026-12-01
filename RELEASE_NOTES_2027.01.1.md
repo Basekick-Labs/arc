@@ -2,6 +2,14 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Fix: audit log events that share a timestamp come back in one order, and how to page the log reliably ([#1983](https://github.com/Basekick-Labs/arc/issues/1983))
+
+**Who is affected:** clients of `GET /api/v1/audit/logs` (audit logging on) that filter on `event_type`, `actor` or `database`, or that page with `limit`/`offset`.
+
+Events are returned newest first by `timestamp`, then by `id`. Before, a filtered query could return events that share a timestamp in the opposite order to the unfiltered one.
+
+`limit`/`offset` paging is approximate while Arc serves requests: an event's `timestamp` is the time its request started, and the event is stored after the response, so an event stored while a client pages, including a slow request's event older than events already returned, shifts later offsets and can repeat a row at a page boundary. To walk the log reliably, page by keyset: set `until` to the `timestamp` of the last row you got, exactly as returned (it is inclusive), and skip the ids you have already seen; `limit` must exceed the number of events that share one timestamp. Query performance is unchanged.
+
 ## New: telemetry reports whether a node runs the Iceberg export, and where it publishes
 
 The telemetry report (on by default; `telemetry.enabled = false` or
