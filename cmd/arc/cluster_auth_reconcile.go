@@ -88,6 +88,8 @@ func startAuthReconcile(ctx context.Context, fsm authReconcileFSM, coord authRec
 		// what SQLite already moved past.
 		if am != nil {
 			am.SetClusterReconcileNow(fsm.ReconcileAuthNow)
+			// Ready now: publish this node's node-local token names (#1992).
+			am.NotifyNodeLocalTokensChanged()
 		}
 	}()
 	return done

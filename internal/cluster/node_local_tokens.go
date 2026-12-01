@@ -29,11 +29,11 @@ type LocalTokenLister func(ctx context.Context) (tokens []raft.NodeLocalToken, r
 var nodeLocalTokensPublishEvery = 30 * time.Second
 
 type nodeLocalTokensState struct {
-	mu        sync.Mutex
-	lister    LocalTokenLister
-	nudge     chan struct{}
-	lastWarn  atomic.Int64
-	published atomic.Bool // this node's set is in the cluster state (tests)
+	mu           sync.Mutex
+	lister       LocalTokenLister
+	nudge        chan struct{}
+	lastWarn     atomic.Int64
+	lastTrimWarn atomic.Int64
 }
 
 // SetLocalTokenLister installs the reader of this node's node-local tokens.
@@ -113,9 +113,9 @@ func (c *Coordinator) publishNodeLocalTokens(ctx context.Context) {
 		c.warnNodeLocalTokens(err, "this node's node-local token names are not published yet, so other nodes may still issue a token under one of them")
 		return
 	}
-	tokens = trimNodeLocalTokens(c.localNode.ID, tokens, c.warnNodeLocalTokens)
+	tokens = c.dropUnpublishableTokens(tokens)
+	tokens = trimNodeLocalTokens(c.localNode.ID, tokens, c.warnNodeLocalTrim)
 	if sameNodeLocalSet(fsm.NodeLocalTokensOf(c.localNode.ID), tokens) {
-		c.nodeLocalTokens.published.Store(true)
 		return
 	}
 	p := raft.SetNodeLocalTokensPayload{NodeID: c.localNode.ID, Tokens: tokens}
@@ -123,17 +123,44 @@ func (c *Coordinator) publishNodeLocalTokens(ctx context.Context) {
 		c.warnNodeLocalTokens(err, "publishing this node's node-local token names failed; retrying")
 		return
 	}
-	c.nodeLocalTokens.published.Store(true)
 	c.logger.Info().Int("tokens", len(tokens)).Msg("Published this node's node-local token names to the cluster")
 }
 
 func (c *Coordinator) warnNodeLocalTokens(err error, msg string) {
+	warnEveryMinute(&c.nodeLocalTokens.lastWarn, func() { c.logger.Warn().Err(err).Msg(msg + " (logged at most once a minute)") })
+}
+
+// warnNodeLocalTrim is warnNodeLocalTokens for names left out of a
+// publication, on a limiter of its own so it never hides a failing publish.
+func (c *Coordinator) warnNodeLocalTrim(err error, msg string) {
+	warnEveryMinute(&c.nodeLocalTokens.lastTrimWarn, func() { c.logger.Warn().Err(err).Msg(msg + " (logged at most once a minute)") })
+}
+
+func warnEveryMinute(last *atomic.Int64, log func()) {
 	now := time.Now().UnixNano()
-	last := c.nodeLocalTokens.lastWarn.Load()
-	if now-last < int64(time.Minute) || !c.nodeLocalTokens.lastWarn.CompareAndSwap(last, now) {
+	prev := last.Load()
+	if now-prev < int64(time.Minute) || !last.CompareAndSwap(prev, now) {
 		return
 	}
-	c.logger.Warn().Err(err).Msg(msg + " (logged at most once a minute)")
+	log()
+}
+
+// dropUnpublishableTokens leaves out the entries the cluster would refuse
+// (raft.ValidNodeLocalToken): one would make it refuse the whole set.
+func (c *Coordinator) dropUnpublishableTokens(tokens []raft.NodeLocalToken) []raft.NodeLocalToken {
+	kept := tokens[:0]
+	dropped := 0
+	for _, t := range tokens {
+		if raft.ValidNodeLocalToken(t) {
+			kept = append(kept, t)
+		} else {
+			dropped++
+		}
+	}
+	if dropped > 0 {
+		c.warnNodeLocalTrim(nil, "this node holds node-local tokens whose names cannot be published (empty or over 256 bytes); "+strconv.Itoa(dropped)+" such name(s) are not reserved cluster-wide")
+	}
+	return kept
 }
 
 // trimNodeLocalTokens sorts the set by name and keeps the longest prefix whose

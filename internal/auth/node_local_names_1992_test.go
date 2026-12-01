@@ -3,6 +3,8 @@ package auth
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -34,6 +36,8 @@ func (p *holderProposer) NodeLocalTokenHolder(name string) (string, int64, bool)
 	node, ok := p.held[name]
 	return node, 7, ok
 }
+
+func (p *holderProposer) NodeIsMember(node string) bool { return node != "gone" }
 
 // The cluster's refusal of a name a node-local token holds on another node is
 // answered with the code and that node.
@@ -75,8 +79,12 @@ func TestBootstrapAndRecoveryTokensAreExempt(t *testing.T) {
 	if v, err := am.ensureFirstToken(ctx, "0123456789abcdef0123456789abcdef-admin", "bootstrap"); err != nil || v == "" {
 		t.Fatalf("bootstrap admin: %q %v", v, err)
 	}
-	if _, err := am.CreateTokenWithValue(ctx, "0123456789abcdef0123456789abcdef-rec", "arc-recovery", "", "admin", nil); err != nil {
-		t.Fatalf("recovery: %v", err)
+	if v, err := am.ForceAddRecoveryToken(ctx, "0123456789abcdef0123456789abcdef-rec"); err != nil || v == "" {
+		t.Fatalf("recovery: %q %v", v, err)
+	}
+	// The exported create-with-value is not exempt: only the recovery path.
+	if _, err := am.CreateTokenWithValue(ctx, "0123456789abcdef0123456789abcdef-x", "arc-recovery", "", "admin", nil); err == nil {
+		t.Fatal("CreateTokenWithValue skipped the node-local name check")
 	}
 	if _, err := am.CreateToken(ctx, "plain", "", "read", nil); err != nil {
 		t.Fatal(err)
@@ -141,5 +149,28 @@ func TestNodeLocalWriteNudgesThePublisher(t *testing.T) {
 	}
 	if nudges != 2 {
 		t.Fatalf("%d nudges, want 2 (delete, rename)", nudges)
+	}
+}
+
+// A holder that left (perhaps under another node ID) is named as such, with
+// the node removal that releases the name; a name a cluster token holds is
+// the plain duplicate, whatever a node published.
+func TestNodeLocalRefusalWording(t *testing.T) {
+	am := newTokenWriteTestManager(t)
+	p := &holderProposer{viewProposer: newViewProposer(), held: map[string]string{"ghost-name": "gone", "admin": "C"}}
+	am.SetRaftProposer(p)
+	ctx := context.Background()
+	_, err := am.CreateToken(ctx, "ghost-name", "", "read", nil)
+	var se *TokenScopeError
+	if !asScope(err, &se) || se.NodeID != "gone" || !strings.Contains(se.Message, "DELETE /api/v1/cluster/nodes/gone") {
+		t.Fatalf("left holder: %v", err)
+	}
+	p.vmu.Lock()
+	p.tokens[100] = ClusterTokenEntry{ID: 100, Name: "admin", Enabled: true}
+	p.vmu.Unlock()
+	p.held["admin"] = "C"
+	_, err = am.CreateToken(ctx, "admin", "", "read", nil)
+	if err == nil || asScope(err, &se) || !errors.Is(err, ErrNameConflict) {
+		t.Fatalf("a cluster token's name: %v", err)
 	}
 }

@@ -1933,6 +1933,12 @@ func (am *AuthManager) EnsureInitialToken(ctx context.Context) (string, error) {
 // The context bounds the cluster-mode Raft proposal wait. Gemini #451
 // round-3 review.
 func (am *AuthManager) CreateTokenWithValue(ctx context.Context, tokenValue, name, description, permissions string, expiresAt *time.Time) (string, error) {
+	return am.createTokenWithValue(ctx, tokenValue, name, description, permissions, expiresAt, false)
+}
+
+// createTokenWithValue is CreateTokenWithValue; exemptNodeLocal skips the
+// cluster's node-local name check (#1992), for the recovery token only.
+func (am *AuthManager) createTokenWithValue(ctx context.Context, tokenValue, name, description, permissions string, expiresAt *time.Time, exemptNodeLocal bool) (string, error) {
 	if len(tokenValue) < 32 {
 		return "", fmt.Errorf("bootstrap token must be at least 32 characters long")
 	}
@@ -1970,7 +1976,7 @@ func (am *AuthManager) CreateTokenWithValue(ctx context.Context, tokenValue, nam
 				ExpiresAtUnixNano: expiresAtNano,
 				Enabled:           true,
 			},
-			ExemptNodeLocal: true,
+			ExemptNodeLocal: exemptNodeLocal,
 		}
 		if err := am.proposeCommand(ctx, ProposalCommandCreateToken, payload); err != nil {
 			return "", fmt.Errorf("create token with value: %w", err)
@@ -2029,7 +2035,7 @@ func (am *AuthManager) ForceAddRecoveryToken(ctx context.Context, tokenValue str
 
 	am.logger.Warn().Msg("ARC_AUTH_FORCE_BOOTSTRAP=true: adding recovery admin token (existing tokens preserved)")
 
-	token, err := am.CreateTokenWithValue(ctx, tokenValue, recoveryTokenName, "Recovery admin token added via ARC_AUTH_FORCE_BOOTSTRAP", "read,write,delete,admin", nil)
+	token, err := am.createTokenWithValue(ctx, tokenValue, recoveryTokenName, "Recovery admin token added via ARC_AUTH_FORCE_BOOTSTRAP", "read,write,delete,admin", nil, true)
 	if err != nil {
 		if strings.Contains(err.Error(), "already exists") {
 			am.explainExistingRecoveryToken(tokenValue)

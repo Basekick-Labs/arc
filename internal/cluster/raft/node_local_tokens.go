@@ -19,8 +19,11 @@ import (
 // Each node publishes the names of its node-local tokens (CommandSetNode-
 // LocalTokens, its whole set each time), and a create or rename of a name any
 // node published is refused here, deterministically, from the state alone.
-// A set is kept when its node leaves (a restart), and dropped when an operator
-// removes the node or its departure expires. The bootstrap admin token and the
+// A set is kept when its node leaves (a restart, under the same node ID), and
+// dropped when an operator removes the node (DELETE /api/v1/cluster/nodes/:id),
+// or when a writer's departure expires with stream claims on. A node that
+// came back under another ID (the default hostname-PID one) leaves its old
+// set until it is removed; the refusal then says so. The bootstrap admin token and the
 // recovery token are exempt (CreateTokenPayload.ExemptNodeLocal): a converted
 // cluster nearly always holds a local "admin", and refusing either would lock
 // an operator out; #1987's report covers them.
@@ -71,6 +74,12 @@ func (e *nodeLocalNameError) Error() string {
 
 func (e *nodeLocalNameError) Is(target error) bool { return target == ErrTokenNameExists }
 
+// ValidNodeLocalToken reports whether one entry may be published: a positive
+// ID and a name of 1..256 bytes (a token name's bound in the cluster state).
+func ValidNodeLocalToken(t NodeLocalToken) bool {
+	return t.ID > 0 && t.Name != "" && len(t.Name) <= 256
+}
+
 func validateNodeLocalTokens(p *SetNodeLocalTokensPayload) error {
 	if p.NodeID == "" {
 		return errors.New("node-local tokens: node_id is required")
@@ -80,7 +89,7 @@ func validateNodeLocalTokens(p *SetNodeLocalTokensPayload) error {
 	}
 	seen := make(map[string]bool, len(p.Tokens))
 	for _, t := range p.Tokens {
-		if t.ID <= 0 || t.Name == "" || len(t.Name) > 256 || seen[t.Name] {
+		if !ValidNodeLocalToken(t) || seen[t.Name] {
 			return fmt.Errorf("node-local tokens: invalid or repeated entry %d %q", t.ID, t.Name)
 		}
 		seen[t.Name] = true
@@ -141,8 +150,10 @@ func (f *ClusterFSM) dropNodeLocalTokensLocked(node string) {
 	delete(f.nodeLocalTokens, node)
 }
 
-// nodeLocalHolderLocked returns the node (lowest ID, for a stable answer) and
-// token ID of a node-local token holding name, when the kind is on.
+// nodeLocalHolderLocked returns the node and token ID of a node-local token
+// holding name, when the kind is on: a current member first (an operator can
+// reach it with ?node=), then a node that left; lowest ID within each, so the
+// answer is the same on every node.
 func (f *ClusterFSM) nodeLocalHolderLocked(name string) (string, int64, bool) {
 	if !f.nodeLocalTokensOnLocked() {
 		return "", 0, false
@@ -155,8 +166,23 @@ func (f *ClusterFSM) nodeLocalHolderLocked(name string) (string, int64, bool) {
 	for n := range holders {
 		nodes = append(nodes, n)
 	}
-	sort.Strings(nodes)
+	sort.Slice(nodes, func(i, j int) bool {
+		_, mi := f.nodes[nodes[i]]
+		_, mj := f.nodes[nodes[j]]
+		if mi != mj {
+			return mi
+		}
+		return nodes[i] < nodes[j]
+	})
 	return nodes[0], holders[nodes[0]], true
+}
+
+// NodeIsMember reports whether node is in the cluster's node table.
+func (f *ClusterFSM) NodeIsMember(node string) bool {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	_, ok := f.nodes[node]
+	return ok
 }
 
 // NodeLocalTokenHolder names a node holding name in a node-local token.

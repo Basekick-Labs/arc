@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 )
 
@@ -13,6 +14,9 @@ import (
 // node holding a name (*cluster.CoordinatorAuthProposer).
 type NodeLocalTokenView interface {
 	NodeLocalTokenHolder(name string) (nodeID string, tokenID int64, ok bool)
+	// NodeIsMember: the holder is a current member (else it left, perhaps
+	// under another node ID, and only removing it releases the name).
+	NodeIsMember(nodeID string) bool
 }
 
 // LocalOnlyToken is a token this node holds outside the cluster state.
@@ -34,38 +38,33 @@ func (am *AuthManager) LocalOnlyTokens(ctx context.Context) ([]LocalOnlyToken, b
 		return nil, false, nil
 	}
 	applied := view.AppliedDone()
-	rows, err := am.db.QueryContext(ctx, `SELECT id FROM api_tokens ORDER BY id`)
+	// One listing, read in full before anything else touches the database
+	// (it has a single connection), classified in memory.
+	rows, err := am.db.QueryContext(ctx, `SELECT id, name, token_hash, created_at, enabled, raft_materialised FROM api_tokens ORDER BY id`)
 	if err != nil {
 		return nil, false, fmt.Errorf("list tokens: %w", err)
 	}
-	var ids []int64
+	var all []tokenWriteRow
 	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
+		var r tokenWriteRow
+		var marked sql.NullInt64
+		if err := rows.Scan(&r.id, &r.name, &r.hash, &r.createdAt, &r.enabled, &marked); err != nil {
 			rows.Close()
 			return nil, false, err
 		}
-		ids = append(ids, id)
+		r.marked = marked.Int64 == 1
+		all = append(all, r)
 	}
 	if err := rows.Close(); err != nil {
 		return nil, false, err
 	}
-	// Rows read one at a time, outside the listing: the auth database has a
-	// single connection.
 	out := make([]LocalOnlyToken, 0)
-	for _, id := range ids {
-		row, err := am.getTokenRowForWrite(id)
-		if err != nil {
-			return nil, false, err
-		}
-		if row == nil {
-			continue
-		}
-		class, adopt, caughtUp := rowClass(view, applied, row)
+	for i := range all {
+		class, adopt, caughtUp := rowClass(view, applied, &all[i])
 		if !caughtUp || adopt || class == classCluster {
 			continue
 		}
-		out = append(out, LocalOnlyToken{ID: row.id, Name: row.name})
+		out = append(out, LocalOnlyToken{ID: all[i].id, Name: all[i].name})
 	}
 	return out, true, nil
 }
@@ -92,6 +91,13 @@ func (am *AuthManager) NotifyNodeLocalTokensChanged() {
 // cluster state knows which. Otherwise (a follower that has not applied the
 // publication yet) the plain name conflict stands.
 func nodeLocalNameRefusal(p RaftProposer, name string) error {
+	// A cluster token holding the name is the plain duplicate: deleting a
+	// node-local copy elsewhere would not free it.
+	if cv, ok := p.(ClusterTokenView); ok {
+		if _, held := cv.ClusterTokenIDByName(name); held {
+			return nil
+		}
+	}
 	view, ok := p.(NodeLocalTokenView)
 	if !ok {
 		return nil
@@ -99,6 +105,10 @@ func nodeLocalNameRefusal(p RaftProposer, name string) error {
 	node, id, held := view.NodeLocalTokenHolder(name)
 	if !held {
 		return nil
+	}
+	if !view.NodeIsMember(node) {
+		return &TokenScopeError{Code: TokenCodeNameHeldByNodeLocal, TokenID: id, NodeID: node,
+			Message: fmt.Sprintf("token with name '%s' is reserved by node %s, which is no longer a member of the cluster (it left, perhaps restarting under another node ID), for its token %d the cluster does not manage. Nothing was changed. If that node is not coming back under this ID, remove it with DELETE /api/v1/cluster/nodes/%s to release the name, or use another name.", name, node, id, node)}
 	}
 	return &TokenScopeError{Code: TokenCodeNameHeldByNodeLocal, TokenID: id, NodeID: node,
 		Message: fmt.Sprintf("token with name '%s' already exists on node %s as token %d, which the cluster does not manage; a cluster token could not be stored there under that name. Nothing was changed. Delete or rename it on that node with ?node=%s, or use another name.", name, node, id, node)}

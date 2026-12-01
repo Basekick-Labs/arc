@@ -29,6 +29,7 @@ func TestReferencesNodeSources(t *testing.T) {
 		}, true},
 		{"cold mark alive", func(f *ClusterFSM) { f.coldMark = &coldMarkState{Alive: map[string]time.Time{id: time.Now()}} }, true},
 		{"cold mark acked", func(f *ClusterFSM) { f.coldMark = &coldMarkState{Acked: map[string]bool{id: true}} }, true},
+		{"node-local token names (#1992)", func(f *ClusterFSM) { f.nodeLocalTokens[id] = map[string]int64{"x": 3} }, true},
 		{"departed", func(f *ClusterFSM) { f.takeover.departed[id] = time.Now() }, true},
 		{"current instance", func(f *ClusterFSM) { f.takeover.current[id] = 7 }, true},
 		{"live instance origin", func(f *ClusterFSM) {

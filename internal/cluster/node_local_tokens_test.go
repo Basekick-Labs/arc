@@ -117,3 +117,17 @@ func TestNodeLocalTokensTrimFitsTheForwardFrame(t *testing.T) {
 		t.Fatalf("the trimmed set does not fit the forward frame: %v", err)
 	}
 }
+
+// An entry the cluster would refuse (an over-long name) is left out, not the
+// whole set refused with it.
+func TestNodeLocalTokensPublisherDropsUnpublishableNames(t *testing.T) {
+	c := nlRig(t)
+	c.SetLocalTokenLister(func(context.Context) ([]raft.NodeLocalToken, bool, error) {
+		return []raft.NodeLocalToken{{ID: 3, Name: "ok"}, {ID: 4, Name: strings.Repeat("l", 300)}}, true, nil
+	})
+	c.publishNodeLocalTokens(context.Background())
+	got := c.fsmOrNil().NodeLocalTokensOf("writer-1")
+	if got["ok"] != 3 || len(got) != 1 {
+		t.Fatalf("published %v", got)
+	}
+}

@@ -92,6 +92,12 @@ func (p *CoordinatorAuthProposer) NodeLocalTokenHolder(name string) (string, int
 	return f.NodeLocalTokenHolder(name)
 }
 
+// NodeIsMember implements auth.NodeLocalTokenView.
+func (p *CoordinatorAuthProposer) NodeIsMember(node string) bool {
+	f := p.fsm()
+	return f != nil && f.NodeIsMember(node)
+}
+
 // AppliedDone implements auth.ClusterTokenView: the FSM's own finished-apply
 // index, not raft's AppliedIndex, which counts entries dispatched but not
 // yet applied.
