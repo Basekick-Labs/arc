@@ -2,6 +2,16 @@
 
 > **Status:** Planned — January 2027 release.
 
+## New: the `arc-enterprise` Helm chart is published
+
+Releases used to ship only the OSS chart (`arc-<version>.tgz`). The Arc Enterprise chart, with writer, reader and compactor StatefulSets and both storage layouts, is now published as an OCI artifact at `oci://ghcr.io/basekick-labs/charts/arc-enterprise`, signed with cosign like the images, and attached to the release:
+
+```bash
+helm install arc oci://ghcr.io/basekick-labs/charts/arc-enterprise --version <chart version> \
+  -f values.yaml
+```
+
+The chart is published by the new `Publish arc-enterprise chart` workflow (`.github/workflows/chart-publish.yml`), run with a git ref and a chart version; a published version is never overwritten.
 ## Fix: a token create no longer answers 201 for a token this node cannot use ([#1987](https://github.com/Basekick-Labs/arc/issues/1987))
 
 **Who is affected:** cluster nodes that hold tokens the cluster does not manage (`"node_local": true` in `GET /api/v1/auth/tokens`): tokens from before 26.06.1, tokens created while the node ran without its cluster, and the tokens of a standalone node restarted as a cluster member, its bootstrap `admin` among them.
