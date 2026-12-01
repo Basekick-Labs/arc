@@ -15,7 +15,7 @@ spec:
     metadata:
       labels:
         {{- include "arc-enterprise.roleLabels" (dict "ctx" . "role" "reader") | nindent 8 }}
-      {{- with .Values.podAnnotations }}
+      {{- with include "arc-enterprise.podAnnotations" . | fromYaml }}
       annotations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
@@ -79,6 +79,9 @@ spec:
             - name: data
               mountPath: /app/data
             {{- include "arc-enterprise.gcsVolumeMount" . | nindent 12 }}
+            {{- if eq (include "arc-enterprise.licenseFileSet" .) "true" }}
+            {{- include "arc-enterprise.licenseFileVolumeMount" . | nindent 12 }}
+            {{- end }}
             {{- if .Values.cluster.tls.enabled }}
             - name: tls
               mountPath: /etc/arc/tls
@@ -112,6 +115,9 @@ spec:
           resources:
             {{- toYaml .Values.reader.resources | nindent 12 }}
       volumes:
+        {{- if eq (include "arc-enterprise.licenseFileSet" .) "true" }}
+        {{- include "arc-enterprise.licenseFileVolume" . | nindent 8 }}
+        {{- end }}
         {{- if eq .Values.storage.mode "shared" }}
         - name: data
           emptyDir: {}

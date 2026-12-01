@@ -45,6 +45,22 @@ license:
   # named "license-key"). Otherwise the chart creates a Secret from `key`.
   existingSecret: ""
   key: ""                          # your ARC-ENT-... license key
+  # Offline licence file, for air-gapped clusters (#1996): verified from disk,
+  # no activation calls. It must be an unbound (site) licence file; a file
+  # bound to one machine cannot verify on Kubernetes. Set it INSTEAD of a key:
+  # Arc uses the file and ignores the key, and the chart refuses both.
+  #   - existingSecret: a Secret holding the file under `secretKey`
+  #       kubectl create secret generic arc-license-file --from-file=license.json=<file>
+  #   - content: the chart creates the Secret
+  #       helm install ... --set-file license.file.content=<file>
+  # Mounted read-only at /etc/arc/license (mode 0440, readable through
+  # podSecurityContext.fsGroup). Arc reads it once at start: renewing content
+  # rolls the pods; after renewing an existingSecret, run
+  # kubectl rollout restart statefulset -l app.kubernetes.io/instance=<release>.
+  file:
+    existingSecret: ""
+    secretKey: license.json
+    content: ""
 
 # -----------------------------------------------------------------------------
 # Authentication — initial admin token
