@@ -66,14 +66,15 @@
             },
             "secretKey": {
               "type": "string",
-              "pattern": "^[-._a-zA-Z0-9]+$"
+              "pattern": "^[-_a-zA-Z0-9][-._a-zA-Z0-9]*$"
             },
             "content": {
               "type": "string"
             }
           }
         }
-      }
+      },
+      "additionalProperties": false
     },
     "auth": {
       "type": "object",

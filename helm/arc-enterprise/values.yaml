@@ -53,8 +53,8 @@ license:
   #       kubectl create secret generic arc-license-file --from-file=license.json=<file>
   #   - content: the chart creates the Secret
   #       helm install ... --set-file license.file.content=<file>
-  # Mounted read-only at /etc/arc/license (mode 0440, readable through
-  # podSecurityContext.fsGroup). Arc reads it once at start: renewing content
+  # Mounted read-only at /etc/arc/license (mode 0444). Arc reads it once at
+  # start: renewing content
   # rolls the pods; after renewing an existingSecret, run
   # kubectl rollout restart statefulset -l app.kubernetes.io/instance=<release>.
   file:

@@ -62,13 +62,15 @@ Arc has verified offline licence files (`license.file_path`) since 26.09.1, but 
 - sets `ARC_LICENSE_FILE_PATH`;
 - sets no `ARC_LICENSE_KEY`.
 
-It must be an unbound (site) licence file: a machine-bound file cannot verify on Kubernetes pods. With `content`, the chart refuses a bound or expired file at render time, and renewing the file rolls the pods.
+It must be an unbound (site) licence file: a machine-bound file cannot verify on Kubernetes pods. With `content`, the chart refuses a bound file at render time, and renewing the file rolls the pods.
 
 The chart also refuses:
 - a key and a file together (Arc would ignore the key);
 - `ARC_LICENSE_*` in a role's `extraEnv`.
 
-Installs that use a key render exactly as before. The chart's check for a missing licence now lives in one place. A second copy in `secret-shared-secret.yaml` refused key-less installs before the first copy's `lookup` fallback could run, so that fallback had never taken effect. It has been removed, and behaviour is unchanged.
+**Action required on upgrade** if a role's `extraEnv` sets `ARC_LICENSE_KEY` or `ARC_LICENSE_FILE_PATH`, for example to point at a licence file baked into a custom image. The chart now refuses that. Move it to `license.key` / `license.existingSecret`, or to `license.file.*`.
+
+Installs that use a key render exactly as before. The chart's check for a missing licence now lives in one place. A second copy in `secret-shared-secret.yaml` refused every key-less install, whatever the first copy's `lookup` fallback found, so that fallback had never taken effect. It has been removed, and behaviour is unchanged.
 
 ## New: the `arc-enterprise` Helm chart is published
 

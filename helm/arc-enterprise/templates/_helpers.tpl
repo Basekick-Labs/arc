@@ -594,9 +594,11 @@ otherwise the key from its Secret (unchanged from earlier charts).
 
 {{/*
 Licence file volume and mount, included by writer, reader and compactor.
-Mode 0440: readable through the pod's fsGroup (podSecurityContext.fsGroup),
-like the GCS key. Only the named key is projected, so a wrong secretKey
-fails the mount rather than Arc's startup.
+Mode 0444: Arc runs as a non-root user, and with 0440 the file would be
+readable only through podSecurityContext.fsGroup; an override without one
+would leave every pod unlicensed and, on local storage, silently standalone
+(#2005). Only the named key is projected, so a wrong secretKey fails the
+mount rather than Arc's startup.
 */}}
 {{- define "arc-enterprise.licenseFileVolumeMount" -}}
 {{- if eq (include "arc-enterprise.licenseFileSet" .) "true" }}
@@ -611,7 +613,7 @@ fails the mount rather than Arc's startup.
 - name: license-file
   secret:
     secretName: {{ include "arc-enterprise.licenseFileSecretName" . | quote }}
-    defaultMode: 0440
+    defaultMode: 0444
     items:
       - key: {{ include "arc-enterprise.licenseFileKey" . | quote }}
         path: {{ include "arc-enterprise.licenseFileKey" . | quote }}

@@ -38,8 +38,9 @@ anything else (type, minimum) is caught by values.schema.json first.
 {{- end }}
 
 {{/*
-License key is required unless an existing Secret (chart-managed from a
-prior install, or operator-supplied) already contains it.
+A licence is required: a key (license.key or license.existingSecret) or an
+offline licence file (license.file.*, #1996), not both, and not through a
+role's extraEnv.
 */}}
 {{- define "arc-enterprise.validate.license" -}}
 {{- $lic := .Values.license | default dict -}}
@@ -61,8 +62,9 @@ prior install, or operator-supplied) already contains it.
 {{- end -}}
 {{- /* No lookup fallback for a Secret left by an earlier install: the
      chart-managed one is rendered only while license.key is set, so an
-     upgrade that clears the key deletes it. (secret-shared-secret.yaml used
-     to refuse a key-less install before this check could run its lookup.) */ -}}
+     upgrade that clears the key deletes it. (A second copy of this check in
+     secret-shared-secret.yaml refused every key-less install whatever the
+     lookup returned, so the fallback never took effect.) */ -}}
 {{- if and (not $file) (not $keySource) -}}
 {{- fail "a licence is required: set license.key, license.existingSecret, or an offline licence file with license.file.existingSecret or --set-file license.file.content=<file>" -}}
 {{- end -}}
@@ -76,10 +78,12 @@ An offline licence file passed as license.file.content: JSON with
 license_file (base64 of the signed licence) and license_signature. The
 signature is Arc's to check; the chart refuses what cannot work on
 Kubernetes:
-- a file bound to one machine (machine_fingerprint), whose fingerprint
-  (MAC addresses, CPU count) differs on every pod;
-- an expired file.
-Either would leave Arc unlicensed. On a multi-writer cluster that stops it;
+a file bound to one machine (machine_fingerprint), whose fingerprint (MAC
+addresses, CPU count) differs on every pod, so it would leave Arc
+unlicensed. Expiry is Arc's to judge, not the chart's: a paid licence keeps
+working through a grace period after expires_at, and a render-time clock
+check would stop an installed release from upgrading at all once the date
+passed. On a multi-writer cluster that stops it;
 on local storage or a single-writer shared cluster it runs as standalone
 nodes, with only a warning.
 */}}
@@ -94,12 +98,6 @@ nodes, with only a warning.
 {{- end -}}
 {{- if $signed.machine_fingerprint -}}
 {{- fail "license.file.content is bound to one machine (machine_fingerprint). On Kubernetes every pod has its own fingerprint, so it cannot verify: use an unbound (site) licence file." -}}
-{{- end -}}
-{{- with $signed.expires_at -}}
-{{- $t := toDate "2006-01-02T15:04:05Z07:00" (toString .) -}}
-{{- if and (gt $t.Year 1) (lt (unixEpoch $t | int64) (now | unixEpoch | int64)) -}}
-{{- fail (printf "license.file.content expired at %s" (toString .)) -}}
-{{- end -}}
 {{- end -}}
 {{- end }}
 

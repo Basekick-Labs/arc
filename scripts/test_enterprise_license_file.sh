@@ -49,7 +49,7 @@ for d in yaml.safe_load_all(sys.stdin):
     pod = d["spec"]["template"]
     c = pod["spec"]["containers"][0]
     env = {e["name"]: e.get("value", "secret") for e in c.get("env", []) if e["name"].startswith("ARC_LICENSE")}
-    mount = [m["mountPath"] for m in c.get("volumeMounts", []) if m["name"] == "license-file"]
+    mount = [m["mountPath"] for m in c.get("volumeMounts", []) if m["name"] == "license-file" and m.get("readOnly") is True]
     vol = [(v["secret"]["secretName"], v["secret"]["defaultMode"], [i["key"] for i in v["secret"]["items"]])
            for v in pod["spec"].get("volumes", []) if v["name"] == "license-file"]
     ck = "checksum" if "checksum/license-file" in (pod["metadata"].get("annotations") or {}) else "-"
@@ -67,9 +67,9 @@ $got"
 
 # A file from an existing Secret, default and non-default secretKey.
 got=$(render --set license.file.existingSecret=arc-lic | summary)
-want="compactor [('ARC_LICENSE_FILE_PATH', '/etc/arc/license/license.json')] ['/etc/arc/license'] [('arc-lic', 288, ['license.json'])] -
-reader [('ARC_LICENSE_FILE_PATH', '/etc/arc/license/license.json')] ['/etc/arc/license'] [('arc-lic', 288, ['license.json'])] -
-writer [('ARC_LICENSE_FILE_PATH', '/etc/arc/license/license.json')] ['/etc/arc/license'] [('arc-lic', 288, ['license.json'])] -"
+want="compactor [('ARC_LICENSE_FILE_PATH', '/etc/arc/license/license.json')] ['/etc/arc/license'] [('arc-lic', 292, ['license.json'])] -
+reader [('ARC_LICENSE_FILE_PATH', '/etc/arc/license/license.json')] ['/etc/arc/license'] [('arc-lic', 292, ['license.json'])] -
+writer [('ARC_LICENSE_FILE_PATH', '/etc/arc/license/license.json')] ['/etc/arc/license'] [('arc-lic', 292, ['license.json'])] -"
 [ "$got" = "$want" ] || fail "file.existingSecret:
 $got"
 render --set license.file.existingSecret=arc-lic --set license.file.secretKey=arc.json | summary | grep -c "'/etc/arc/license/arc.json'.*\['arc.json'\]" | grep -qx 3 || fail "secretKey not used for both the path and the projected item"
@@ -81,7 +81,7 @@ assert not [d for d in yaml.safe_load_all(sys.stdin) if d and d.get("kind") == "
 # The file itself (--set-file): the chart's Secret, a checksum annotation, and
 # the same mount on every role. On every preset, and with TLS and GCS volumes.
 out=$(render --set-file license.file.content="$tmp/site.json")
-summary <<<"$out" | grep -c "arc-arc-enterprise-license-file', 288, \['license.json'\])\] checksum" | grep -qx 3 || fail "file.content: roles not wired: $(summary <<<"$out")"
+summary <<<"$out" | grep -c "arc-arc-enterprise-license-file', 292, \['license.json'\])\] checksum" | grep -qx 3 || fail "file.content: roles not wired: $(summary <<<"$out")"
 python3 -c '
 import sys, yaml, base64
 s = [d for d in yaml.safe_load_all(sys.stdin) if d and d.get("kind") == "Secret" and d["metadata"]["name"].endswith("license-file")]
@@ -107,7 +107,11 @@ a=$(render --set-file license.file.content="$tmp/site.json" | grep -m1 'checksum
 fake "$tmp/site2.json" '{"license_key":"ARC-ENT-TEST2","expires_at":"2099-01-01T00:00:00Z"}'
 c=$(render --set-file license.file.content="$tmp/site2.json" | grep -m1 'checksum/license-file')
 [ -n "$a" ] && [ "$a" != "$c" ] || fail "checksum does not change with the file"
-render --set-file license.file.content="$tmp/site.json" --set podAnnotations.team=data | grep -q 'team: data' || fail "podAnnotations lost next to the checksum"
+render --set-file license.file.content="$tmp/site.json" --set podAnnotations.team=data -s templates/writer-statefulset.yaml | python3 -c '
+import sys, yaml
+a = yaml.safe_load(sys.stdin)["spec"]["template"]["metadata"]["annotations"]
+assert a.get("team") == "data" and "checksum/license-file" in a, a
+' || fail "writer podAnnotations lost next to the checksum"
 
 # Refusals.
 refused "not both: Arc uses the file" --set license.key=k --set license.file.existingSecret=arc-lic
@@ -115,12 +119,20 @@ refused "not both: Arc uses the file" --set license.existingSecret=s --set-file 
 refused "existingSecret or license.file.content, not both" --set license.file.existingSecret=arc-lic --set-file license.file.content="$tmp/site.json"
 refused "a licence is required" 
 refused "bound to one machine" --set-file license.file.content="$tmp/bound.json"
-refused "expired at 2020-01-01" --set-file license.file.content="$tmp/expired.json"
+# Expiry is Arc's to judge (a paid licence has a grace period), and a clock
+# check would stop an installed release from upgrading once the date passed.
+render --set-file license.file.content="$tmp/expired.json" >/dev/null || fail "an expired file refused at render time"
+printf '{"license_file": "%s", "license_signature": "c2ln"}' "$(printf 'not json' | base64)" > "$tmp/undecodable.json"
+refused "does not decode to a licence" --set-file license.file.content="$tmp/undecodable.json"
 refused "is not an Arc offline licence file" --set-file license.file.content="$tmp/notalicence.json"
 refused "is not an Arc offline licence file" --set license.file.content=garbage
 refused "not writer.extraEnv (ARC_LICENSE_FILE_PATH)" --set license.key=k --set 'writer.extraEnv[0].name=ARC_LICENSE_FILE_PATH' --set 'writer.extraEnv[0].value=/x'
+refused "not reader.extraEnv (ARC_LICENSE_KEY)" --set license.key=k --set 'reader.extraEnv[0].name=ARC_LICENSE_KEY' --set 'reader.extraEnv[0].value=x'
 refused "not compactor.extraEnv (ARC_LICENSE_KEY)" --set license.key=k --set 'compactor.extraEnv[0].name=ARC_LICENSE_KEY' --set 'compactor.extraEnv[0].value=x'
-refused "values don't meet the specifications of the schema" --set license.fileSecret=x --set license.file.existingSecret=arc-lic --set license.file.secretKey=../x
+refused "values don't meet the specifications of the schema" --set license.fileSecret=x --set license.key=k
+for bad in ../x . .. .hidden a/b; do
+  refused "values don't meet the specifications of the schema" --set license.file.existingSecret=arc-lic --set license.file.secretKey="$bad"
+done
 refused "values don't meet the specifications of the schema" --set license.key=k --set license.file.existingSecretz=x
 
 echo "OK: offline licence file"

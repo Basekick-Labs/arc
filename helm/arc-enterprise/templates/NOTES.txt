@@ -17,8 +17,9 @@ External object storage: {{ .Values.storage.shared.endpoint }}
 {{- end }}
 
 Licence: {{ if eq (include "arc-enterprise.licenseFileSet" .) "true" }}offline file /etc/arc/license/{{ include "arc-enterprise.licenseFileKey" . }} (Secret {{ include "arc-enterprise.licenseFileSecretName" . }}){{ else }}key (Secret {{ include "arc-enterprise.licenseSecretName" . }}){{ end }}
-  Check it took: GET /health on any pod; "license"."status" must be "active".
-  "unlicensed" means the configured licence failed (the pod's log says why).
+  Check it took: GET /health on any pod; "license"."status" must not be
+  "unlicensed", which means the configured licence failed (the pod's log
+  says why).
   On local storage or a single-writer shared cluster, such a pod still goes
   Ready and runs standalone, outside the cluster (#2005).
 
