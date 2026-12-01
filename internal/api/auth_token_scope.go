@@ -31,7 +31,7 @@ func tokenScopeErrorResponse(c *fiber.Ctx, err error) (bool, error) {
 	}
 	status := fiber.StatusConflict
 	switch se.Code {
-	case auth.TokenCodeNotCaughtUp, auth.TokenCodeNodeIDUnknown:
+	case auth.TokenCodeNotCaughtUp, auth.TokenCodeNodeIDUnknown, auth.TokenCodeNotMaterialised:
 		status = fiber.StatusServiceUnavailable
 		c.Set(fiber.HeaderRetryAfter, "5")
 	case auth.TokenCodeInvalidNode:

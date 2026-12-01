@@ -52,14 +52,34 @@ Rows **without** the marker are never changed or removed by it. They are:
 
 - legacy tokens from before 26.06.1;
 - tokens created on a node that ran standalone because its cluster coordinator
-  failed to start.
+  failed to start;
+- tokens of a standalone node later restarted as a cluster member (its
+  bootstrap `admin` among them).
 
 Each restart logs them at `Warn` ("local row the cluster does not know") and
 counts them in `arc_cluster_auth_reconcile_local_rows`. A replicated entry that
 cannot be written because a local row holds its ID or name is logged at
 `Error` and counted in `arc_cluster_auth_reconcile_collisions`: it does not
-work on that node until the local row is removed. Removing local rows is still
-the offline procedure below.
+work on that node until the local row is removed. From 27.01.1 a
+`DELETE /api/v1/auth/tokens/<id>?node=<node_id>` (or a rename with `?node=`)
+of the local row writes the waiting cluster token on that node at once
+([#1987](https://github.com/Basekick-Labs/arc/issues/1987)); before that it
+waited for the next restart. It runs the node's full reconcile, as a restart
+does (organizations realigned, marked rows the cluster no longer holds
+removed). A revoke does not free the name: the revoked row still holds it. A
+cluster token whose team membership is held by a local membership row is
+written without it, and so falls back to its own coarse permissions on that
+node until that row is removed; the reconcile logs the collision.
+
+**Creating or renaming a token to a name a local row holds** (27.01.1,
+[#1987](https://github.com/Basekick-Labs/arc/issues/1987)): the node that
+takes the request answers `409` with code `name_held_by_node_local`, naming
+the local token's ID and the node; nothing is created. A create that commits
+at an ID a local row holds on that node is withdrawn and answered `503`
+(`not_materialised_here`, `Retry-After`); a retry gets another ID. A local row
+on a *different* node than the one that took the request is not visible to
+it: that node logs the collision above, and the token works there once its
+row is removed.
 
 On upgrade to 27.01.1 a token row is marked when its `created_at` carries a
 UTC offset. Among Arc's Go releases only the replication path writes one; the
@@ -94,7 +114,10 @@ name with the old one on that node until the old row is removed.
    `arc_cluster_auth_apply_create_total` on every node. Revoke **this new token**
    through `POST /api/v1/auth/tokens/:id/revoke`; verify rejection on every node.
 5. Re-issue each inventoried token through `POST /api/v1/auth/tokens` on any node,
-   preserving its scope and permissions. Capture the returned plaintext once
+   preserving its scope and permissions, under a **new name**: from 27.01.1 a
+   create under the old token's name answers `409` (`name_held_by_node_local`)
+   on a node that holds the old token, and on any other node it would not be
+   usable where the old token remains. Capture the returned plaintext once
    into the approved secret store. Verify it on every node before rotating any
    consumer. If an ID collision prevents materialisation, stop and resolve the
    divergence as described below before proceeding.
@@ -103,6 +126,7 @@ name with the old one on that node until the old row is removed.
 7. Remove the old token **locally on every node that holds it**. From 27.01.1,
    revoke or delete it through the API with `?node=<node_id>` on each node, as
    above, after checking its name in that node's `GET /api/v1/auth/tokens`.
+   Prefer the delete: a revoked row still holds its name.
    On earlier versions, or where identity cannot be established that way: stop the node,
    take a fresh backup, and remove only the positively identified legacy rows
    from its local auth database. (Marked, replicated rows need no manual
