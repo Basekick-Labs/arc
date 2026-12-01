@@ -1259,22 +1259,33 @@ func (m *Manager) CreateBackup(ctx context.Context, opts BackupOptions) (*Backup
 		// index is never compensated either: it is overwritten in place.)
 		//
 		// The run reports failed and run.fail marks this leg failed even when
-		// its manifest landed, so the error says what the operator should
+		// its manifest landed, so a Warn line says what the operator should
 		// check: on the default leg the backup may be complete, which "failed"
-		// must not hide; on any other leg it is partial either way.
+		// must not hide; on any other leg it is partial either way. The log,
+		// not the error: the returned error and /status keep the text they
+		// have always had, a published contract. The line carries no Err: the
+		// caller (BackupHandler.CreateBackup) logs the returned error at Error
+		// already. Decided from the leg alone, with no Exists probe, so this
+		// diagnostic cannot add a failure of its own.
 		manifestCtx, cancelManifest := withDestinationTimeout(ctx)
 		err = leg.target.backend.Write(manifestCtx, manifestPath, manifestData)
 		cancelManifest()
 		if err != nil {
+			warn := m.logger.Warn().Str("backup_id", backupID)
+			if leg.target.name != "" {
+				warn.Str("target", leg.target.name)
+			}
 			if leg == run.def {
-				err = fmt.Errorf("failed to write the manifest to %s (if the store committed it before the error, backup %s is complete and listed; check the backup list before taking another): %w", leg.target.describe(), backupID, err)
+				warn.Str("backup_state", "complete_if_committed").
+					Msg("Manifest write failed on the default target; if the store committed it before the error, the backup is complete and listed: check the backup list before taking another")
 			} else {
-				err = fmt.Errorf("failed to write the manifest to %s, so backup %s never committed on %s and is partial whether or not this manifest landed; a restore refuses it: delete it and take another: %w", leg.target.describe(), backupID, run.def.target.describe(), err)
+				warn.Str("default_target", run.def.target.name).Str("backup_state", "partial").
+					Msg("Manifest write failed on a non-default target, so the backup never committed on the default target and is partial whether or not this manifest landed; restore refuses it: delete it and take another")
 			}
 			progress.Status = "failed"
 			progress.Error = err.Error()
 			run.fail(leg)
-			return nil, err
+			return nil, fmt.Errorf("failed to write the manifest to %s: %w", leg.target.describe(), err)
 		}
 		leg.status = legCommitted
 		run.publishTargets()

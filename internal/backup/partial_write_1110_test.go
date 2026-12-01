@@ -1,7 +1,9 @@
 package backup
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"strings"
@@ -10,6 +12,7 @@ import (
 	"time"
 
 	"github.com/basekick-labs/arc/internal/storage"
+	"github.com/rs/zerolog"
 )
 
 // errLostResponse is the failure #1110 is about: the object was committed and
@@ -69,6 +72,72 @@ func (b *lostResponseBackend) deletedWithSuffix(suffix string) []string {
 }
 
 var _ storage.Backend = (*lostResponseBackend)(nil)
+
+// syncBuffer is a bytes.Buffer safe to read while copy workers may still log.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) lines() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return strings.Split(strings.TrimSpace(b.buf.String()), "\n")
+}
+
+// captureWarnings points the manager's logger at a buffer, Warn and above.
+func captureWarnings(m *Manager) *syncBuffer {
+	out := &syncBuffer{}
+	m.logger = zerolog.New(out).Level(zerolog.WarnLevel)
+	return out
+}
+
+// manifestFailureWarnings returns the decoded log lines that carry the
+// manifest-failure decision (the ones with a backup_state field).
+func manifestFailureWarnings(t *testing.T, out *syncBuffer) []map[string]any {
+	t.Helper()
+	var found []map[string]any
+	for _, line := range out.lines() {
+		if line == "" {
+			continue
+		}
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("log line is not JSON: %q: %v", line, err)
+		}
+		if _, ok := entry["backup_state"]; ok {
+			found = append(found, entry)
+		}
+	}
+	return found
+}
+
+// The manifest-failure text is a published contract (#1110 follow-up): the
+// returned error is "failed to write the manifest to <target>: <cause>" and
+// /status carries the cause alone, exactly as before #1110. The new reading
+// of the failure goes to the log, never into either string.
+func assertManifestFailureTextUnchanged(t *testing.T, err error, statusErr, describe string) {
+	t.Helper()
+	if want := "failed to write the manifest to " + describe + ": " + errLostResponse.Error(); err.Error() != want {
+		t.Errorf("returned error = %q, want the unchanged %q", err.Error(), want)
+	}
+	if want := errLostResponse.Error(); statusErr != want {
+		t.Errorf("/status error = %q, want the unchanged %q", statusErr, want)
+	}
+	for _, msg := range []string{err.Error(), statusErr} {
+		for _, added := range []string{"complete and listed", "is partial", "take another"} {
+			if strings.Contains(msg, added) {
+				t.Errorf("user-visible failure text gained %q: %q; it belongs in the Warn log", added, msg)
+			}
+		}
+	}
+}
 
 // A config copy whose write committed but reported failure is removed, so the
 // manifest's has_config=false matches what the backup holds: no copy of
@@ -148,23 +217,37 @@ func TestCleanupPartialBackupWriteBoundsItsDelete(t *testing.T) {
 // message. The listing then shows it, exactly as it shows a run whose
 // finaliseRunIndex failed. The no-Delete half passes before #1110 by design
 // (it pins the decision against a later "every write gets the same
-// compensation" refactor); the failure-text half is new in #1110 and fails
-// before it.
+// compensation" refactor). The error text is unchanged from before #1110; the
+// Warn line saying the backup may be complete is new in #1110.
 func TestManifestCommittedButFailedIsKept(t *testing.T) {
 	rig := newConfigRig(t, writeConfig(t, "x = 1\n"))
 	fake := &lostResponseBackend{Backend: rig.m.backupStorage, failSuffix: "/manifest.json"}
 	rig.m.backupStorage = fake
+	logs := captureWarnings(rig.m)
 
 	_, err := rig.m.CreateBackup(context.Background(), BackupOptions{})
 	if err == nil || !errors.Is(err, errLostResponse) {
 		t.Fatalf("CreateBackup error = %v, want the manifest write's error surfaced", err)
 	}
-	// "failed" must not read as "no backup": the error and /status both say
-	// the backup may be complete and listed.
-	for _, msg := range []string{err.Error(), rig.m.GetProgress().Error} {
-		if !strings.Contains(msg, "is complete and listed") {
-			t.Errorf("failure text does not say the backup may be complete: %q", msg)
-		}
+	assertManifestFailureTextUnchanged(t, err, rig.m.GetProgress().Error, "the backup destination")
+	// "failed" must not read as "no backup": the log says the backup may be
+	// complete and listed.
+	warnings := manifestFailureWarnings(t, logs)
+	if len(warnings) != 1 {
+		t.Fatalf("manifest-failure log lines = %v, want exactly one", warnings)
+	}
+	w := warnings[0]
+	if w["level"] != "warn" || w["backup_state"] != "complete_if_committed" {
+		t.Errorf("log line = %v, want level=warn backup_state=complete_if_committed", w)
+	}
+	if msg, _ := w["message"].(string); !strings.Contains(msg, "complete and listed") {
+		t.Errorf("log message does not say the backup may be complete and listed: %q", msg)
+	}
+	if _, ok := w["error"]; ok {
+		t.Errorf("log line repeats the error, which the caller already logs: %v", w)
+	}
+	if _, ok := w["target"]; ok {
+		t.Errorf("log line carries an empty target for the unnamed destination: %v", w)
 	}
 	if got := fake.deletedWithSuffix("/manifest.json"); len(got) != 0 {
 		t.Fatalf("Delete issued for %v; a landed manifest is a complete leg and must not be removed", got)
@@ -175,6 +258,9 @@ func TestManifestCommittedButFailedIsKept(t *testing.T) {
 	}
 	if len(backups) != 1 {
 		t.Fatalf("listing shows %d backups, want the one whose manifest landed", len(backups))
+	}
+	if w["backup_id"] != backups[0].BackupID {
+		t.Errorf("log backup_id = %v, want %s", w["backup_id"], backups[0].BackupID)
 	}
 	if ok, err := fake.Backend.Exists(context.Background(), backups[0].BackupID+"/manifest.json"); err != nil || !ok {
 		t.Fatalf("manifest.json gone (exists=%v, err=%v)", ok, err)
@@ -255,8 +341,9 @@ func TestConfigCopyCompensatesOnALocalDestination(t *testing.T) {
 
 // A manifest that fails on a NON-default leg is not a complete backup, landed
 // or not: the default leg commits last and never does, so the listing shows a
-// partial run and restore refuses it. The error must say so, not repeat the
-// default leg's "complete and listed" (#1110 review).
+// partial run and restore refuses it. The Warn line must say so, not repeat
+// the default leg's "complete and listed" (#1110 review); the error text stays
+// as it was.
 func TestRoutedManifestCommittedButFailedIsPartial(t *testing.T) {
 	rig := newRoutedRig(t, map[string]string{"auditdb": "audit"})
 	rig.write(t, "prod/cpu/2026/10/07/00/a.parquet", "PAR1")
@@ -265,18 +352,30 @@ func TestRoutedManifestCommittedButFailedIsPartial(t *testing.T) {
 	fake := &lostResponseBackend{Backend: audit.backend, failSuffix: "/manifest.json"}
 	audit.backend = fake
 	rig.m.targets["audit"] = audit
+	logs := captureWarnings(rig.m)
 
 	_, err := rig.m.CreateBackup(context.Background(), BackupOptions{})
 	if err == nil || !errors.Is(err, errLostResponse) {
 		t.Fatalf("CreateBackup error = %v, want the manifest write's error surfaced", err)
 	}
-	for _, msg := range []string{err.Error(), rig.m.GetProgress().Error} {
-		if strings.Contains(msg, "is complete") {
-			t.Errorf("failure text calls a partial run complete: %q", msg)
-		}
-		if !strings.Contains(msg, "is partial") {
-			t.Errorf("failure text does not say the run is partial: %q", msg)
-		}
+	assertManifestFailureTextUnchanged(t, err, rig.m.GetProgress().Error, "backup target audit")
+	warnings := manifestFailureWarnings(t, logs)
+	if len(warnings) != 1 {
+		t.Fatalf("manifest-failure log lines = %v, want exactly one", warnings)
+	}
+	w := warnings[0]
+	if w["level"] != "warn" || w["backup_state"] != "partial" || w["target"] != "audit" || w["default_target"] != "main" {
+		t.Errorf("log line = %v, want level=warn backup_state=partial target=audit default_target=main", w)
+	}
+	msg, _ := w["message"].(string)
+	if strings.Contains(msg, "is complete") {
+		t.Errorf("log message calls a partial run complete: %q", msg)
+	}
+	if !strings.Contains(msg, "is partial") {
+		t.Errorf("log message does not say the run is partial: %q", msg)
+	}
+	if _, ok := w["error"]; ok {
+		t.Errorf("log line repeats the error, which the caller already logs: %v", w)
 	}
 	if got := fake.deletedWithSuffix("/manifest.json"); len(got) != 0 {
 		t.Fatalf("Delete issued for %v; the manifest is never compensated", got)
