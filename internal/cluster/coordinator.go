@@ -649,6 +649,8 @@ func NewCoordinator(cfg *CoordinatorConfig) (*Coordinator, error) {
 			return c.designatedPrimaryWriterID()
 		},
 		StandbyWriteTarget:  c.WriteForwardTarget,
+		StandbyCreateTarget: c.DatabaseCreateForwardTarget,
+		PrimaryWriterTarget: c.PrimaryWriterTarget,
 		WriteTimeout:        time.Duration(cfg.Config.WriteForwardTimeoutMs) * time.Millisecond,
 		ImportTimeout:       time.Duration(max(cfg.Config.ImportForwardTimeoutMs, 0)) * time.Millisecond,
 		SharedSecret:        cfg.Config.SharedSecret,
@@ -656,6 +658,7 @@ func NewCoordinator(cfg *CoordinatorConfig) (*Coordinator, error) {
 		PeerForwardIdentity: c.peerForwardIdentity,
 		PeerReadQueries:     c.peerReadQueries,
 		PeerDatabaseCreate:  c.peerDatabaseCreate,
+		PeerDatabaseDelete:  c.peerDatabaseDelete,
 	})
 
 	// Initialize writer failover manager (Phase 3) — requires license and Raft.

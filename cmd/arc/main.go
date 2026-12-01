@@ -4888,9 +4888,13 @@ func main() {
 		// every cold object under the database and the database's manifest
 		// entries for every node (#1599).
 		databasesHandler.SetCoordinator(clusterCoordinator)
+		// A node that ingests creates a database itself only if it may: a
+		// standby writer forwards it to the primary or refuses it (#1985).
+		databasesHandler.SetCreateAdmission(clusterCoordinator)
 		// The listings forward from a node that cannot serve queries, as the
 		// query routes do; a create, from a node that does not ingest, to
-		// the writer.
+		// the writer; a delete, from any node but the primary writer, to it
+		// (#1986).
 		if router := clusterCoordinator.GetRouter(); router != nil {
 			databasesHandler.SetRouter(router)
 		}

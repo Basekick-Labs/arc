@@ -57,6 +57,9 @@ type DatabasesHandler struct {
 	// compactor) to one that can, and a create from a node that does not
 	// ingest to the writer; nil outside a cluster.
 	router *cluster.Router
+	// createAdmission says whether a create may be made on this node's own
+	// storage (#1985); nil outside a cluster.
+	createAdmission DatabaseCreateAdmission
 	// warehouse names the Iceberg warehouse's directories in the storage root,
 	// which are not databases (#1626); nil when Iceberg export is off.
 	warehouse WarehouseDirs
@@ -168,6 +171,23 @@ func (h *DatabasesHandler) SetCoordinator(c DatabaseDeleteCoordinator) {
 		return
 	}
 	h.coordinator = c
+}
+
+// DatabaseCreateAdmission says whether this node may make a database create
+// on its own storage (*cluster.Coordinator.MayCreateDatabase).
+type DatabaseCreateAdmission interface {
+	MayCreateDatabase() bool
+}
+
+// SetCreateAdmission wires the check a node that ingests makes before it
+// creates a database itself (#1985): a standby writer of a local-storage
+// cluster forwards the create to the primary or refuses it, never creates it
+// on its own disk. A nil interface is ignored, as in SetCoordinator.
+func (h *DatabasesHandler) SetCreateAdmission(a DatabaseCreateAdmission) {
+	if a == nil {
+		return
+	}
+	h.createAdmission = a
 }
 
 // SetFieldSchema installs the field schema registry so deleting a database
@@ -427,8 +447,9 @@ func (h *DatabasesHandler) handleList(c *fiber.Ctx) error {
 // handleCreate handles POST /api/v1/databases
 func (h *DatabasesHandler) handleCreate(c *fiber.Ctx) error {
 	// A node that does not ingest (a reader or compactor) sends the create to
-	// the writer, where the database's writes land. Before the body is read,
-	// as every forwarded write: the writer validates it.
+	// the writer, where the database's writes land; a standby writer, to the
+	// primary (#1985). Before the body is read, as every forwarded write: the
+	// writer validates it.
 	if handled, err := h.forwardCreate(c); handled {
 		return err
 	}
@@ -505,10 +526,14 @@ func (h *DatabasesHandler) handleCreate(c *fiber.Ctx) error {
 }
 
 // forwardCreate forwards a create to the writer when this node does not
-// ingest. handled=false: create locally — no cluster, a node that ingests,
-// or a writer too old to accept it (cluster.ErrNoCapablePeer).
+// ingest, and to the primary when this node is a standby writer (#1985).
+// handled=false: create locally — no cluster, a node that may create
+// (forwardStandbyCreate), or, on a reader or compactor, a writer too old to
+// accept it (cluster.ErrNoCapablePeer).
 func (h *DatabasesHandler) forwardCreate(c *fiber.Ctx) (bool, error) {
 	switch WriteForwardDecision(h.router, c) {
+	case ForwardLocal:
+		return h.forwardStandbyCreate(c)
 	case ForwardAlreadyForwarded:
 		return true, RespondAlreadyForwarded(c)
 	case ForwardToPeer:
@@ -537,6 +562,107 @@ func (h *DatabasesHandler) forwardCreate(c *fiber.Ctx) (bool, error) {
 		return true, CopyResponse(c, resp)
 	}
 	return false, nil
+}
+
+// forwardStandbyCreate runs on a node that ingests. A standby writer of a
+// local-storage cluster forwards the create to the primary writer (#1985):
+// made here, the database would exist only on this node's disk, invisible to
+// the primary and the readers and deletable from nowhere. With no primary to
+// forward to (a failover window, a primary too old to accept it, a create
+// already forwarded here by a reader before this node lost the role), it is
+// refused with 503, never made here. A node that may create
+// (MayCreateDatabase: the primary, every writer in shared storage, a
+// standalone node) creates it itself, as before. handled=false: create
+// locally.
+func (h *DatabasesHandler) forwardStandbyCreate(c *fiber.Ctx) (bool, error) {
+	// One hop at most: a create a peer forwarded here is never sent on.
+	if h.router != nil && c.Get(ForwardedByHeader) == "" {
+		if node, ok := h.router.StandbyDatabaseCreateTarget(); ok {
+			// The router's lifetime, as forwardCreate (#1629).
+			fctx := h.router.Lifetime()
+			req, release, err := BuildHTTPRequest(c, fctx)
+			if err != nil {
+				h.logger.Error().Err(err).Msg("Failed to build database create request for forwarding")
+				return true, c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+					"error": "Failed to prepare request for forwarding",
+				})
+			}
+			defer release()
+			resp, err := h.router.ForwardWriteTo(fctx, node, req)
+			if err != nil {
+				return true, h.respondCreateForwardError(c, err)
+			}
+			return true, CopyResponse(c, resp)
+		}
+	}
+	if h.createAdmission != nil && !h.createAdmission.MayCreateDatabase() {
+		h.logger.Warn().Bool("forwarded", c.Get(ForwardedByHeader) != "").
+			Msg("Database create refused: this node is not the primary writer and has no primary to forward it to")
+		c.Set(fiber.HeaderRetryAfter, "5")
+		return true, c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
+			"error": "Database not created: this node is not the primary writer and cannot reach one to forward it to; nothing was created, retry",
+		})
+	}
+	return false, nil
+}
+
+// forwardDelete sends a database delete that reached a node that is not the
+// primary writer to the primary (#1986), sent once and never retried
+// (Router.RouteDatabaseDelete). It is refused with 503, as before, when the
+// delete was already forwarded here (one hop at most: a node that lost the
+// role between the hops refuses rather than bouncing it), when no primary can
+// be addressed, or when the primary is too old to accept it.
+func (h *DatabasesHandler) forwardDelete(c *fiber.Ctx, name string) error {
+	role := h.coordinator.Role()
+	refuse := func(retry bool) error {
+		h.logger.Warn().Str("database", name).Str("role", role).
+			Msg("Database deletion rejected: this node is not the primary writer and did not forward it")
+		if retry {
+			c.Set(fiber.HeaderRetryAfter, "5")
+		}
+		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
+			"error": fmt.Sprintf("database delete rejected: node role %q is not primary writer; route to the primary writer", role),
+			"role":  role,
+		})
+	}
+	if c.Get(ForwardedByHeader) != "" {
+		return refuse(true)
+	}
+	if h.router == nil {
+		return refuse(false)
+	}
+	// The router's lifetime, as forwardCreate (#1629).
+	fctx := h.router.Lifetime()
+	req, release, err := BuildHTTPRequest(c, fctx)
+	if err != nil {
+		h.logger.Error().Err(err).Str("database", name).Msg("Failed to build database delete request for forwarding")
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+			"error": "Failed to prepare request for forwarding",
+		})
+	}
+	defer release()
+	resp, err := h.router.RouteDatabaseDelete(fctx, req)
+	switch {
+	case err == nil:
+		return CopyResponse(c, resp)
+	case errors.Is(err, cluster.ErrNoWriterAvailable):
+		return refuse(true)
+	case errors.Is(err, cluster.ErrNoCapablePeer):
+		return refuse(false)
+	case errors.Is(err, cluster.ErrWriteForwardUnavailable):
+		h.logger.Warn().Err(err).Str("database", name).Msg("Database delete could not be forwarded to the primary writer")
+		c.Set(fiber.HeaderRetryAfter, "5")
+		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
+			"error": "Database not deleted: the primary writer could not be reached; nothing was deleted, retry",
+		})
+	case errors.Is(err, cluster.ErrWriteForwardAmbiguous):
+		h.logger.Warn().Err(err).Str("database", name).Msg("Database delete forwarded to the primary writer got no answer")
+		return c.Status(fiber.StatusGatewayTimeout).JSON(fiber.Map{
+			"error": "Database delete forwarded to the primary writer got no answer; it may have been deleted (a retry answers 404 if so)",
+		})
+	}
+	h.logger.Error().Err(err).Str("database", name).Msg("Failed to route database delete request")
+	return HandleRoutingError(c, err)
 }
 
 // respondCreateForwardError answers a forwarded create that failed. The
@@ -817,6 +943,17 @@ func (h *DatabasesHandler) handleDelete(c *fiber.Ctx) error {
 			"error": "Cannot delete reserved database '" + name + "'",
 		})
 	}
+	// Only the primary writer deletes, as the row delete API and retention
+	// (#1094); any other node forwards the delete to it (#1986). Checked
+	// before the tier reservation, and whether or not tiering runs here: in a
+	// local-storage cluster without replication a writer's tiering is
+	// ungated, so BeginDatabaseDelete alone would admit a standby writer
+	// (#1599). And before the re-home block and the warehouse check: a node
+	// that forwards holds nothing of this node's and answers nothing from its
+	// state; the primary makes both checks itself.
+	if h.coordinator != nil && !h.coordinator.IsPrimaryWriter() {
+		return h.forwardDelete(c, name)
+	}
 	// Kept apart from a re-home job on a file of this database (#1825): the
 	// delete would remove the file the job is moving, or the files it writes,
 	// under it. Held for the whole delete, so no job begins meanwhile.
@@ -839,20 +976,6 @@ func (h *DatabasesHandler) handleDelete(c *fiber.Ctx) error {
 				"error": "Cannot delete database '" + name + "': it contains the Iceberg warehouse '" + rel + "' (iceberg.warehouse); move the warehouse first",
 			})
 		}
-	}
-	// Refuse a node that is not the primary writer, as the row delete API and
-	// retention do (#1094). Checked before the tier reservation, and whether
-	// or not tiering runs here: in a local-storage cluster without
-	// replication a writer's tiering is ungated, so BeginDatabaseDelete alone
-	// would admit a standby writer (#1599).
-	if h.coordinator != nil && !h.coordinator.IsPrimaryWriter() {
-		role := h.coordinator.Role()
-		h.logger.Warn().Str("database", name).Str("role", role).
-			Msg("Database deletion rejected: this node is not the primary writer")
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
-			"error": fmt.Sprintf("database delete rejected: node role %q is not primary writer; route to the primary writer", role),
-			"role":  role,
-		})
 	}
 	if h.tieringManager != nil {
 		release, err := h.tieringManager.BeginDatabaseDelete()

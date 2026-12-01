@@ -306,9 +306,9 @@ func BuildHTTPRequest(c *fiber.Ctx, ctx context.Context) (req *http.Request, rel
 	return req, release, nil
 }
 
-// forwardedRoutes are the requests a peer forwards (writes, imports, queries
-// and database creation; see the RouteWrite/RouteImport/RouteQuery/
-// RouteReadQuery/RouteDatabaseCreate callers). A forwarded identity is
+// forwardedRoutes are the requests a peer forwards (writes, imports, queries,
+// and database creation and deletion; see the RouteWrite/RouteImport/
+// RouteQuery/RouteReadQuery/RouteDatabaseCreate/RouteDatabaseDelete callers). A forwarded identity is
 // accepted only on these, so it cannot stand in for a token anywhere else;
 // the route's own permission check still applies to the forwarded token.
 var forwardedRoutes = map[string]bool{
@@ -331,9 +331,9 @@ var forwardedRoutes = map[string]bool{
 	"POST /api/v1/query/estimate": true,
 	"GET /api/v1/measurements":    true,
 	"GET /api/v1/databases":       true,
-	// Forwarded only to a writer advertising CapabilityForwardDatabaseCreate.
-	// Creation only: DELETE /api/v1/databases/:name is not forwarded and
-	// stays refused.
+	// Forwarded only to a writer advertising CapabilityForwardDatabaseCreate,
+	// from a reader or compactor or a standby writer (#1985). Its delete is a
+	// pattern below.
 	"POST /api/v1/databases": true,
 }
 
@@ -347,6 +347,10 @@ var forwardedRoutePatterns = []struct {
 	{"GET", []string{"api", "v1", "databases", "*"}},
 	{"GET", []string{"api", "v1", "databases", "*", "measurements"}},
 	{"GET", []string{"api", "v1", "databases", "*", "measurements", "*", "schema"}},
+	// A database delete, forwarded only to the primary writer and only when it
+	// advertises CapabilityForwardDatabaseDelete (#1986). The receiver checks
+	// admin on the forwarded token, as on the caller's own.
+	{"DELETE", []string{"api", "v1", "databases", "*"}},
 }
 
 // forwardableRoute reports whether a forwarded identity may stand in for a
