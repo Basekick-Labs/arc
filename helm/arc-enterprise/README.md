@@ -375,6 +375,21 @@ rolling upgrade does not trip it.
 Only the pod with ordinal `-0` bootstraps Raft on first install; the other
 writers join via the seed list.
 
+#### Starting writers in parallel
+
+By default writers start one at a time (`OrderedReady`): writer-1 waits until writer-0 is Ready. `writer.podManagementPolicy: Parallel` starts them together, which shortens a fresh install or a scale-up. It is safe for Raft: only writer-0 bootstraps, and the others keep retrying their join until it is up. Rolling updates stay one pod at a time either way.
+
+Two things change:
+- **Scale-downs remove writers together.** Every writer that stops leaves the Raft configuration, so the chart refuses a drop of more than `(n-1)/2` writers at once. 3 → 1 and 7 → 3 are refused; 5 → 3 is allowed. Scale down a step at a time.
+- **Kubernetes cannot change the policy on an existing StatefulSet.** The chart refuses the upgrade and prints the migration:
+  1. Upgrade to this chart version, keeping the current policy. Pod labels carry the chart version, so this rolls the writers anyway.
+  2. Run `kubectl delete statefulset <release>-arc-enterprise-writer --cascade=orphan`. The pods and volumes stay.
+  3. Upgrade again with the same chart version and the new policy. The new StatefulSet adopts the running pods without restarting them.
+
+  Do not drain nodes between steps 2 and 3.
+
+Both checks read the cluster, so they do not run under `helm template` or Argo CD. There, Kubernetes rejects a policy change with `updates to statefulset spec for fields other than ... are forbidden`.
+
 ## Operations
 
 ### Check cluster status

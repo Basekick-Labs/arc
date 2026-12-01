@@ -24,6 +24,7 @@ that template, so validation fires exactly once).
 {{- include "arc-enterprise.validate.externalStorageCredentials" . -}}
 {{- include "arc-enterprise.validate.seaweedfsCredentials" . -}}
 {{- include "arc-enterprise.validate.podDisruptionBudget" . -}}
+{{- include "arc-enterprise.validate.writerPodManagement" . -}}
 {{- end }}
 
 {{/*
@@ -350,3 +351,48 @@ Call as: include "arc-enterprise.pdbSelects" (dict "sel" $selector "labels" $pod
 {{- end -}}
 {{- $ok -}}
 {{- end -}}
+
+{{/*
+Writer podManagementPolicy (#1995), checked against the live StatefulSet.
+`lookup` is empty under `helm template` and client-side dry runs, so this
+runs only against a cluster.
+- Kubernetes refuses to change podManagementPolicy on an existing
+  StatefulSet; say how to migrate instead of letting the upgrade fail
+  half-way with "updates to statefulset spec ... are forbidden".
+- Under Parallel, a scale-down deletes the removed writers at once, and every
+  writer that stops leaves the Raft configuration. More than (n-1)/2 at once
+  from n can lose quorum, so it is refused: scale down a step at a time.
+*/}}
+{{- define "arc-enterprise.validate.writerPodManagement" -}}
+{{- $name := include "arc-enterprise.writerName" . -}}
+{{- $live := lookup "apps/v1" "StatefulSet" .Release.Namespace $name | default dict -}}
+{{- $msg := include "arc-enterprise.writerPodManagementCheck" (dict "live" $live "want" (include "arc-enterprise.writerPodManagementPolicy" .) "next" (int .Values.writer.replicas) "name" $name "ns" .Release.Namespace) -}}
+{{- if $msg -}}{{- fail $msg -}}{{- end -}}
+{{- end }}
+
+{{/*
+The check itself, without the lookup, so it can be tested: returns the
+refusal, or nothing.
+Call as: include "arc-enterprise.writerPodManagementCheck" (dict "live" $statefulSet "want" "Parallel" "next" 3 "name" $name "ns" $namespace)
+*/}}
+{{- define "arc-enterprise.writerPodManagementCheck" -}}
+{{- $live := .live | default dict -}}
+{{- if $live.spec -}}
+{{- $want := .want -}}
+{{- $has := $live.spec.podManagementPolicy | default "OrderedReady" -}}
+{{- if ne $has $want -}}
+{{- if ($live.metadata | default dict).deletionTimestamp -}}
+{{- printf "StatefulSet %s is being deleted. Wait until it is gone (kubectl -n %s get statefulset %s), then run this upgrade again." .name .ns .name -}}
+{{- else -}}
+{{- printf "writer.podManagementPolicy is %s, but StatefulSet %s was created with %s, and Kubernetes cannot change it in place. To switch: (1) upgrade to this chart version with writer.podManagementPolicy=%s; (2) kubectl -n %s delete statefulset %s --cascade=orphan (the writer pods and volumes stay); (3) run this upgrade again, with the same chart version: the new StatefulSet adopts the running pods without restarting them. Do not drain nodes between (2) and (3)." $want .name $has $has .ns .name -}}
+{{- end -}}
+{{- else -}}
+{{- $n := int ($live.spec.replicas | default 1) -}}
+{{- $next := int .next -}}
+{{- $tolerated := div (sub $n 1) 2 -}}
+{{- if and (eq $want "Parallel") (ge $n 3) (gt (sub $n $next) $tolerated) -}}
+{{- printf "writer.replicas %d -> %d removes %d writers at once (writer.podManagementPolicy=Parallel deletes them together), and a Raft quorum of %d survives only %d leaving. Scale down in steps of at most %d." $n $next (sub $n $next) $n $tolerated $tolerated -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end }}

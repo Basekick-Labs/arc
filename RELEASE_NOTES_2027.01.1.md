@@ -72,6 +72,12 @@ The chart also refuses:
 
 Installs that use a key render exactly as before. The chart's check for a missing licence now lives in one place. A second copy in `secret-shared-secret.yaml` refused every key-less install, whatever the first copy's `lookup` fallback found, so that fallback had never taken effect. It has been removed, and behaviour is unchanged.
 
+## New: `writer.podManagementPolicy` in the `arc-enterprise` Helm chart ([#1995](https://github.com/Basekick-Labs/arc/issues/1995))
+
+Writers start one at a time by default (`OrderedReady`), which is unchanged; the rendered manifest is identical to the previous chart. `writer.podManagementPolicy: Parallel` starts them together, for a faster fresh install or scale-up. Raft is still bootstrapped only by writer-0. Under `Parallel`, the chart refuses a scale-down that would remove more than `(n-1)/2` writers at once.
+
+Kubernetes cannot change this field on an installed StatefulSet. Instead of letting the upgrade fail half-way, the chart refuses it and prints the three-step migration, which uses `kubectl delete statefulset --cascade=orphan` and keeps the pods. See the chart README.
+
 ## New: the `arc-enterprise` Helm chart is published
 
 Releases used to ship only the OSS chart (`arc-<version>.tgz`). The Arc Enterprise chart, with writer, reader and compactor StatefulSets and both storage layouts, is now published as an OCI artifact at `oci://ghcr.io/basekick-labs/charts/arc-enterprise`, signed with cosign like the images, and attached to the release:

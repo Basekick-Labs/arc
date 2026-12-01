@@ -7,6 +7,9 @@ metadata:
     {{- include "arc-enterprise.roleLabels" (dict "ctx" . "role" "writer") | nindent 4 }}
 spec:
   serviceName: {{ include "arc-enterprise.writerHeadlessName" . }}
+  {{- if eq (include "arc-enterprise.writerPodManagementPolicy" .) "Parallel" }}
+  podManagementPolicy: Parallel
+  {{- end }}
   replicas: {{ .Values.writer.replicas }}
   selector:
     matchLabels:
