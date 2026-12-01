@@ -1,0 +1,111 @@
+# Publish the arc-enterprise Helm chart.
+#
+# Pushes it as an OCI artifact to ghcr.io/<owner>/charts/arc-enterprise,
+# signs it with cosign (keyless, like the images), and, when the ref is a
+# release tag, attaches the packaged chart and its checksum to that release.
+#
+# Run it by hand (Actions -> Publish arc-enterprise chart) with the git ref and
+# the chart version to publish. A chart version is published once: OCI tags are
+# not overwritten, so bump `version` for any change.
+#
+# The ghcr package is private when it is first created; make it public once in
+# the package settings so `helm install` and Terraform pull it without login.
+name: Publish arc-enterprise chart
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Git ref to package (a release tag such as v27.01.1, or a commit)
+        required: true
+      version:
+        description: Chart version to publish (SemVer, e.g. 0.6.0)
+        required: true
+      app_version:
+        description: Arc version the chart installs by default (appVersion); empty keeps Chart.yaml's
+        required: false
+        default: ""
+
+permissions:
+  contents: write    # attach the chart to a release
+  packages: write    # push to ghcr.io
+  id-token: write    # cosign keyless signing
+
+jobs:
+  publish:
+    name: Package, push and sign
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: '3.16.4'
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Validate inputs
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::version must be SemVer (MAJOR.MINOR.PATCH), got '$VERSION'"; exit 1
+          fi
+
+      - name: Set chart version
+        env:
+          VERSION: ${{ inputs.version }}
+          APP_VERSION: ${{ inputs.app_version }}
+        run: |
+          sed -i "s/^version:.*/version: ${VERSION}/" helm/arc-enterprise/Chart.yaml
+          if [ -n "$APP_VERSION" ]; then
+            sed -i "s/^appVersion:.*/appVersion: \"${APP_VERSION}\"/" helm/arc-enterprise/Chart.yaml
+          fi
+          grep -E '^(version|appVersion):' helm/arc-enterprise/Chart.yaml
+
+      - name: Lint and package
+        run: |
+          helm lint helm/arc-enterprise \
+            --set license.key=lint --set cluster.sharedSecret.value=lint \
+            --set seaweedfs.credentials.accessKey=lint --set seaweedfs.credentials.secretKey=lint
+          mkdir -p dist
+          helm package helm/arc-enterprise --destination dist/
+          cd dist && sha256sum arc-enterprise-*.tgz > "$(ls arc-enterprise-*.tgz).sha256"
+          ls -l
+
+      - name: Refuse to overwrite a published version
+        env:
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          owner=$(printf '%s' "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          echo "${{ github.token }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+          if helm show chart "oci://ghcr.io/${owner}/charts/arc-enterprise" --version "$VERSION" >/dev/null 2>&1; then
+            echo "::error::arc-enterprise ${VERSION} is already published; bump the version"; exit 1
+          fi
+
+      - name: Push to ghcr.io and sign
+        run: |
+          owner=$(printf '%s' "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          out=$(helm push dist/arc-enterprise-*.tgz "oci://ghcr.io/${owner}/charts" 2>&1)
+          echo "$out"
+          digest=$(printf '%s\n' "$out" | sed -n 's/^Digest: //p')
+          if [ -z "$digest" ]; then echo "::error::no digest in helm push output"; exit 1; fi
+          echo "${{ github.token }}" | cosign login ghcr.io -u "${{ github.actor }}" --password-stdin
+          cosign sign --yes "ghcr.io/${owner}/charts/arc-enterprise@${digest}"
+
+      - name: Attach to the release
+        if: startsWith(inputs.ref, 'v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${{ inputs.ref }}" >/dev/null 2>&1; then
+            gh release upload "${{ inputs.ref }}" dist/arc-enterprise-*.tgz dist/arc-enterprise-*.tgz.sha256 --clobber
+          else
+            echo "No release named ${{ inputs.ref }}; skipping the release asset."
+          fi
