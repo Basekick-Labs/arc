@@ -15,6 +15,8 @@
 
   The forwarding node still checks `delete.enabled`, the name, `confirm=true` and reserved names before it forwards. The primary checks them again, along with admin permission. A forwarded delete may take as long as the primary needs: it is bounded by `cluster.import_forward_timeout_ms` (default 1 h; `0` removes the bound), not the 60 s write-forward timeout. Forwarded creates and deletes are counted in `arc_cluster_writes_forwarded_total` with the forwarded writes, as forwarded creates from readers already were.
 
+A forwarded delete is authorised on the primary by the caller's token, asserted by the forwarding node under the cluster's shared secret (#1305), as forwarded writes, queries and creates already are; the primary checks that the token is still valid and has admin. A node holding `cluster.shared_secret` can therefore now ask the primary to delete a database on behalf of an admin token, where before it could forward only writes, queries and creates. Keep the secret to cluster members, as before.
+
 **Rolling upgrade:** a node forwards a create or delete only to a primary that advertises the new capability (`forward_database_create_v1`, `forward_database_delete_v1`). Until the primary is upgraded, a create on a standby writer answers 503 instead of landing on the standby, and a delete on any other node answers 503 as before.
 
 ## New: telemetry reports whether a node runs the Iceberg export, and where it publishes

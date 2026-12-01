@@ -80,6 +80,14 @@ func TestForwardIdentityVerifier_OnlyOnForwardedRoutes(t *testing.T) {
 		// A database delete, forwarded to the primary writer since #1986;
 		// only that one shape.
 		{"DELETE", "/api/v1/databases/x", "accepted", true},
+		// Variants Fiber routes to the same delete handler, with the name one
+		// segment (the handler validates it); a dot segment is refused.
+		{"DELETE", "/api/v1/databases/x/", "accepted", true},
+		{"DELETE", "/API/V1/Databases/x", "accepted", true},
+		{"DELETE", "/api/v1/databases/a%2Fb", "accepted", true},
+		{"DELETE", "/api/v1/databases/x;y", "accepted", true},
+		{"DELETE", "/api/v1/databases/x/..", "refused", true},
+		{"OPTIONS", "/api/v1/databases/x", "refused", true},
 		{"DELETE", "/api/v1/databases", "refused", true},
 		{"DELETE", "/api/v1/databases/x/measurements", "refused", true},
 		{"DELETE", "/api/v1/databases/x/measurements/cpu", "refused", true},
