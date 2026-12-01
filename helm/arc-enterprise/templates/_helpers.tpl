@@ -518,3 +518,42 @@ would move the listener away from the container and Service ports.
 {{- end -}}
 {{- $p -}}
 {{- end -}}
+
+{{/*
+PodDisruptionBudget settings for one role, as JSON:
+  {"enabled": bool, "field": "maxUnavailable"|"minAvailable", "value": int|string, "explicitBoth": bool}
+Call as: include "arc-enterprise.pdbSpec" (dict "ctx" . "role" "writer") | fromJson
+
+No `default` on these values: it would turn an explicit false into true and
+an explicit 0 into 1 (maxUnavailable: 0 is a legitimate "freeze voluntary
+evictions"). A missing or null block, as an upgrade with --reuse-values from
+a chart without it leaves, means enabled with maxUnavailable 1.
+*/}}
+{{- define "arc-enterprise.pdbSpec" -}}
+{{- $pdb := .ctx.Values.podDisruptionBudget | default dict -}}
+{{- $r := index $pdb .role | default dict -}}
+{{- $on := true -}}
+{{- if and (kindIs "bool" $pdb.enabled) (not $pdb.enabled) -}}{{- $on = false -}}{{- end -}}
+{{- if and (kindIs "bool" $r.enabled) (not $r.enabled) -}}{{- $on = false -}}{{- end -}}
+{{- $hasMin := and (hasKey $r "minAvailable") (not (kindIs "invalid" $r.minAvailable)) -}}
+{{- $hasMax := and (hasKey $r "maxUnavailable") (not (kindIs "invalid" $r.maxUnavailable)) -}}
+{{- $field := "maxUnavailable" -}}
+{{- $value := 1 -}}
+{{- if $hasMin -}}
+{{- $field = "minAvailable" -}}{{- $value = $r.minAvailable -}}
+{{- else if $hasMax -}}
+{{- $value = $r.maxUnavailable -}}
+{{- end -}}
+{{- if not (kindIs "string" $value) -}}{{- $value = int $value -}}{{- end -}}
+{{- dict "enabled" $on "field" $field "value" $value "explicitBoth" (and $hasMin $hasMax) | toJson -}}
+{{- end -}}
+
+{{/*
+The roles that get a PodDisruptionBudget: every role whose StatefulSet the
+chart renders. Readers always exist (the schema requires one or more).
+*/}}
+{{- define "arc-enterprise.pdbRoles" -}}
+{{- $roles := list "writer" "reader" -}}
+{{- if .Values.compactor.enabled -}}{{- $roles = append $roles "compactor" -}}{{- end -}}
+{{- $roles | toJson -}}
+{{- end -}}

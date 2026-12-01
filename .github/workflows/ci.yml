@@ -314,3 +314,9 @@ jobs:
 
       - name: Flight SQL listener in both charts (off by default, ports when on)
         run: bash scripts/test_helm_flight_sql.sh
+
+      # One PodDisruptionBudget per role whose selector is the StatefulSet's,
+      # and the render-time refusals: both fields, a writer budget that loses
+      # quorum, unhealthyPodEvictionPolicy below Kubernetes 1.27 (#1994).
+      - name: Enterprise chart PodDisruptionBudgets
+        run: bash scripts/test_enterprise_pdb.sh helm/arc-enterprise
