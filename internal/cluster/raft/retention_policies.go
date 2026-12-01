@@ -367,7 +367,7 @@ func (f *ClusterFSM) applyChoosePolicyAdoption(payload []byte) interface{} {
 	}
 	// Tiering always seeds on its own (its merge never refuses): only the
 	// kinds with a flag of their own wait for a choice.
-	if f.policyKindFlag(p.Kind) == nil || p.Node == "" || p.Hash == "" {
+	if !knownPolicyKind(p.Kind) || f.policyKindFlag(p.Kind) == nil || p.Node == "" || p.Hash == "" {
 		return fmt.Errorf("choose policy adoption: the retention, cq or governance kind, a node and a hash are required (kind %q)", p.Kind)
 	}
 	f.mu.Lock()

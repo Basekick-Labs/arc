@@ -4891,6 +4891,11 @@ func main() {
 		// A node that ingests creates a database itself only if it may: a
 		// standby writer forwards it to the primary or refuses it (#1985).
 		databasesHandler.SetCreateAdmission(clusterCoordinator)
+		// Database existence in the cluster state (#1988): every node finds a
+		// database with no files yet, and the primary writer backfills the
+		// registry once from its own markers.
+		databasesHandler.SetDatabaseRegistry(clusterCoordinator)
+		clusterCoordinator.SetLocalDatabaseLister(databasesHandler.LocalMarkedDatabases)
 		// The listings forward from a node that cannot serve queries, as the
 		// query routes do; a create, from a node that does not ingest, to
 		// the writer; a delete, from any node but the primary writer, to it

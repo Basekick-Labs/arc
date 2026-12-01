@@ -12,6 +12,28 @@ The cleanup after any failed backup write now gives up after one minute, so a st
 
 The backup manifest is deliberately not cleaned up the same way. On the default target it is the last thing a backup writes, so a manifest that landed while its write reported an error belongs to a complete, restorable backup: the run reports failed, but the backup is listed and can be restored. On any other target the backup stops there without committing on the default target, so it is partial whether the manifest landed or not, and restore refuses it. The failure message and the `/status` error are unchanged; a new warning in the log (`backup_state` `complete_if_committed` or `partial`) says which case applies: on the default target, check the backup list before taking another; on any other target, delete the backup and take another.
 
+## Fix: on a cluster, a database with no data yet is found on every node, and survives a failover ([#1988](https://github.com/Basekick-Labs/arc/issues/1988))
+
+**Who is affected:** clusters that keep data per node (local storage with Raft, and a single bucket shared with `shared_storage_mode` off).
+
+`POST /api/v1/databases` records a database as a marker file on the primary writer's storage. That marker is not a data file, so replication never copied it. Until rows were written, standby writers and readers answered 404 to `GET /api/v1/databases/:name` and left the database out of `GET /api/v1/databases` and `SHOW DATABASES`. A failover lost it from the whole cluster: the new primary had no marker either. A client going through a load balancer (Terraform, arcli) saw the database it had just created disappear.
+
+Database existence now lives in the cluster state, as a registry replicated by Raft:
+
+- A create records the database there, after writing its marker. A delete removes it, before the marker goes.
+- Every node finds a registered database: `GET`, the listing and `SHOW DATABASES`. A `GET` that would answer 404 first catches up with the leader once, so a read right after a create made on another node finds it.
+- After a failover the new primary finds the database, and can delete it.
+- If the create cannot be confirmed in the cluster it answers 503 with `Retry-After: 5`, and the marker is kept. A retry answers 409 if the database was created (and records it if it was not yet), 201 if it was not.
+
+**Enabling, upgrading:**
+
+- The registry turns on by itself once every node runs this release; its state is under `cluster_policies` in `GET /api/v1/cluster`: `databases_enabled`, `databases_backfilled`, and the nodes keeping it off. From then on a node on an older release cannot join.
+- Once it is on, the primary writer records the databases whose markers it holds, once for the cluster.
+- After that, on storage per node, a marker alone no longer makes a database. One an earlier primary kept on its own disk after the database was deleted elsewhere is ignored, and a create of that name succeeds.
+- Empty databases created before the upgrade on a node that is not the primary at that moment are not recorded; write to them or create them again.
+- A database deleted while the registry is being enabled is not brought back by it. One deleted *before* the upgrade, while another node was primary, can reappear (empty) if the primary at upgrade time still holds its marker; delete it again.
+- With shared storage (`shared_storage_mode` on) the marker was already visible everywhere. The registry runs there too, and markers still count.
+
 ## Fix: on a cluster, database create and delete reach the primary writer from any node ([#1985](https://github.com/Basekick-Labs/arc/issues/1985), [#1986](https://github.com/Basekick-Labs/arc/issues/1986))
 
 **Who is affected:** clusters where clients reach Arc through a load balancer or a Service that spreads requests across nodes (Terraform, arcli, scripts).
