@@ -33,6 +33,12 @@ func TestAuditLogsKeysetWalk(t *testing.T) {
 		t.Fatal(err)
 	}
 	al.Start()
+	stopped := false
+	t.Cleanup(func() {
+		if !stopped {
+			al.Stop()
+		}
+	})
 
 	base := time.Now().UTC().Truncate(time.Second).Add(123456789 * time.Nanosecond)
 	// Offsets in ms from base; three rows share base+0 (a tie group), and every
@@ -53,6 +59,7 @@ func TestAuditLogsKeysetWalk(t *testing.T) {
 		al.LogEvent(&audit.AuditEvent{Timestamp: ts, EventType: "auth.failed", Actor: "x", Method: "POST", Path: "/api/v1/write", StatusCode: 401})
 	}
 	al.Stop() // drains the writer
+	stopped = true
 
 	h := NewAuditHandler(al, nil, nil, zerolog.Nop())
 	app := fiber.New()
