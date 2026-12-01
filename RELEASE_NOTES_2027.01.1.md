@@ -2,6 +2,16 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Fix: a config copy that a backup reports as failed is not left in the backup ([#1110](https://github.com/Basekick-Labs/arc/issues/1110))
+
+**Who is affected:** backups that copy `arc.toml`. The copy always goes to the default target. It is on by default only for a whole-instance backup when no configured backup target is remote; with any S3, Azure or GCS target configured, or for a backup scoped to databases, it is copied only when the request sets `include_config=true`. On a local default target a copy is left behind only when the directory sync fails after the write. The one-minute cleanup bound below applies to any backup write that fails on an S3, Azure or GCS target.
+
+When the config copy fails, the backup carries on without it and records `has_config: false`. If the copy had in fact landed and only the answer was lost (a dropped response, or the one-minute deadline firing just after the store committed), `arc.toml` stayed in the backup anyway: a file holding every target's credentials in a backup whose manifest says it has none. Restore never read it, but nothing told the operator it was there. Arc now deletes that key after a failed config copy on every kind of target, as #1101 does on remote targets for the other files a backup copies. The delete is best-effort and never fails the backup; if it fails too, a warning in the log names the backup that may still hold the file. It narrows the case rather than closing it: a delete that reaches the store before a late commit lands cannot remove it, and on a bucket with object versioning or soft delete the deleted copy stays as an old version.
+
+The cleanup after any failed backup write now gives up after one minute, so a stalled store can no longer hold a backup (and the lock that keeps other backups and restores out) for the rest of `backup.operation_timeout` while it cleans up. A failed config copy can now take up to two minutes (the write, then the cleanup) before the backup carries on.
+
+The backup manifest is deliberately not cleaned up the same way. On the default target it is written after every other target has committed, so a manifest that landed while its write reported an error belongs to a complete, restorable backup: the run reports failed, but the backup is listed and can be restored. On any other target the backup stops there without committing on the default target, so it is partial whether the manifest landed or not, and restore refuses it. The failure message and the `/status` error are unchanged; a new warning in the log (`backup_state` `complete_if_committed` or `partial`) says which case applies: on the default target, check the backup list before taking another; on any other target, delete the backup and take another.
+
 ## Fix: audit log events that share a timestamp come back in the same order under every filter, and how to page the log ([#1983](https://github.com/Basekick-Labs/arc/issues/1983))
 
 **Who is affected:** clients of `GET /api/v1/audit/logs` (Enterprise audit logging, `audit_log.enabled`) that filter on `event_type`, `actor` or `database`, or that page through the log with `limit`/`offset`.
@@ -12675,7 +12685,7 @@ the data path skips.
 Reaching this at all needs a file with a very long name dropped under
 `_compaction_state/`; Arc's own state keys are short and fixed-shape.
 
-### A failed write to a remote backup destination no longer leaves an object behind ([#1101](https://github.com/Basekick-Labs/arc/issues/1101))
+### A failed copy to a remote backup destination no longer leaves an object behind ([#1101](https://github.com/Basekick-Labs/arc/issues/1101))
 
 Backup cleanup only ran for a destination that stages its writes, which in
 practice means a local directory: it removed the `.part` file and stopped.
@@ -12686,14 +12696,17 @@ That is true and it was the wrong conclusion. Neither commits anything on a
 failed upload (the AWS SDK aborts its own multipart, and an Azure block-blob
 commit is atomic), but a commit that *succeeds* while its response is lost
 leaves an object that no backup references. Cleanup now deletes the
-destination key in that case, logs at debug if the delete itself fails, and
+destination key in that case (S3, Azure and GCS alike), logs at debug if the delete itself fails, and
 never fails the backup over it. The copy of the metadata database, which had
 no cleanup at all, is covered too.
 
-Nothing changes for you yet. A backup destination is still always a local
-directory, which does stage, so the new branch is unreachable until a backup
-can be sent to a named remote target. This lands now because that is the
-change it is a prerequisite for.
+This covers the files copied into a backup, not the backup manifest or the
+run index, which are deliberately never deleted after a failed write (#1110).
+A manifest that landed on the default target belongs to a complete backup; on
+any other target the run is partial either way and restore refuses it. The
+run index is overwritten in place and is the record that lets a listing find
+an aborted run's leftovers. The config copy gained a cleanup of its own in
+#1110, on every kind of target.
 
 Restore cleanup deliberately did not change: it is handed live data keys, and
 since a failed overwrite leaves the previous object intact, deleting there
