@@ -54,8 +54,10 @@ type DatabasesHandler struct {
 	flusher DeleteFlusher
 	pending DatabasePendingRegistrations
 	// router forwards the listings from a node that cannot serve queries (a
-	// compactor) to one that can, and a create from a node that does not
-	// ingest to the writer; nil outside a cluster.
+	// compactor) to one that can, a create from a node that does not ingest
+	// to the writer and from a standby writer to the primary (#1985), and a
+	// delete from any node but the primary writer to it (#1986); nil outside
+	// a cluster.
 	router *cluster.Router
 	// createAdmission says whether a create may be made on this node's own
 	// storage (#1985); nil outside a cluster.
@@ -101,8 +103,8 @@ func warehouseDatabaseError(name string) string {
 	return fmt.Sprintf("database name %q is reserved for the Iceberg warehouse", name)
 }
 
-// SetRouter installs the cluster router the listings and creates forward
-// through.
+// SetRouter installs the cluster router the listings, creates and deletes
+// forward through.
 func (h *DatabasesHandler) SetRouter(r *cluster.Router) { h.router = r }
 
 // forwardListing forwards a listing from a node that cannot serve queries;
@@ -596,8 +598,12 @@ func (h *DatabasesHandler) forwardStandbyCreate(c *fiber.Ctx) (bool, error) {
 		}
 	}
 	if h.createAdmission != nil && !h.createAdmission.MayCreateDatabase() {
-		h.logger.Warn().Bool("forwarded", c.Get(ForwardedByHeader) != "").
-			Msg("Database create refused: this node is not the primary writer and has no primary to forward it to")
+		// At most once a minute: a client retrying through a failover window
+		// would otherwise log a line per attempt.
+		if logEvery(&lastCreateRefusedLog) {
+			h.logger.Warn().Bool("forwarded", c.Get(ForwardedByHeader) != "").
+				Msg("Database create refused: this node is not the primary writer and has no primary to forward it to (logged at most once a minute)")
+		}
 		c.Set(fiber.HeaderRetryAfter, "5")
 		return true, c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
 			"error": "Database not created: this node is not the primary writer and cannot reach one to forward it to; nothing was created, retry",
@@ -614,9 +620,16 @@ func (h *DatabasesHandler) forwardStandbyCreate(c *fiber.Ctx) (bool, error) {
 // be addressed, or when the primary is too old to accept it.
 func (h *DatabasesHandler) forwardDelete(c *fiber.Ctx, name string) error {
 	role := h.coordinator.Role()
+	// retry: only for a delete already forwarded here, from a node whose view
+	// of the primary was a moment old. With no primary known, or one on an
+	// older build, the answer is the one older builds gave, without
+	// Retry-After: on a cluster that can never name a primary from here it
+	// would invite retrying for ever.
 	refuse := func(retry bool) error {
-		h.logger.Warn().Str("database", name).Str("role", role).
-			Msg("Database deletion rejected: this node is not the primary writer and did not forward it")
+		if logEvery(&lastDeleteRefusedLog) {
+			h.logger.Warn().Str("database", name).Str("role", role).
+				Msg("Database deletion rejected: this node is not the primary writer and did not forward it (logged at most once a minute)")
+		}
 		if retry {
 			c.Set(fiber.HeaderRetryAfter, "5")
 		}
@@ -645,9 +658,7 @@ func (h *DatabasesHandler) forwardDelete(c *fiber.Ctx, name string) error {
 	switch {
 	case err == nil:
 		return CopyResponse(c, resp)
-	case errors.Is(err, cluster.ErrNoWriterAvailable):
-		return refuse(true)
-	case errors.Is(err, cluster.ErrNoCapablePeer):
+	case errors.Is(err, cluster.ErrNoWriterAvailable), errors.Is(err, cluster.ErrNoCapablePeer):
 		return refuse(false)
 	case errors.Is(err, cluster.ErrWriteForwardUnavailable):
 		h.logger.Warn().Err(err).Str("database", name).Msg("Database delete could not be forwarded to the primary writer")
@@ -690,6 +701,18 @@ func (h *DatabasesHandler) respondCreateForwardError(c *fiber.Ctx, err error) er
 }
 
 var lastCreateNoCapableLog atomic.Int64
+
+// Refusals of a create on a standby writer (#1985) and of a delete on a node
+// that is not the primary writer (#1986), logged at most once a minute each.
+var lastCreateRefusedLog, lastDeleteRefusedLog atomic.Int64
+
+// logEvery reports whether a line rate-limited by last may be logged now, at
+// most once every noCapablePeerLogEvery, and claims the slot if so.
+func logEvery(last *atomic.Int64) bool {
+	now := time.Now().UnixNano()
+	prev := last.Load()
+	return now-prev >= int64(noCapablePeerLogEvery) && last.CompareAndSwap(prev, now)
+}
 
 // warnCreateNoCapableWriter logs, at most once a minute, that creates are
 // made locally because the writer does not accept them forwarded yet.
@@ -948,9 +971,11 @@ func (h *DatabasesHandler) handleDelete(c *fiber.Ctx) error {
 	// before the tier reservation, and whether or not tiering runs here: in a
 	// local-storage cluster without replication a writer's tiering is
 	// ungated, so BeginDatabaseDelete alone would admit a standby writer
-	// (#1599). And before the re-home block and the warehouse check: a node
-	// that forwards holds nothing of this node's and answers nothing from its
-	// state; the primary makes both checks itself.
+	// (#1599). And before the re-home block and the nested-warehouse check:
+	// a node that forwards holds no re-home block of its own, and the primary
+	// makes both checks itself. The checks above (delete.enabled, the name,
+	// confirm, reserved names and warehouse directories) run here first, from
+	// this node's configuration, and again on the primary.
 	if h.coordinator != nil && !h.coordinator.IsPrimaryWriter() {
 		return h.forwardDelete(c, name)
 	}

@@ -308,9 +308,10 @@ func BuildHTTPRequest(c *fiber.Ctx, ctx context.Context) (req *http.Request, rel
 
 // forwardedRoutes are the requests a peer forwards (writes, imports, queries,
 // and database creation and deletion; see the RouteWrite/RouteImport/
-// RouteQuery/RouteReadQuery/RouteDatabaseCreate/RouteDatabaseDelete callers). A forwarded identity is
-// accepted only on these, so it cannot stand in for a token anywhere else;
-// the route's own permission check still applies to the forwarded token.
+// RouteQuery/RouteReadQuery/RouteDatabaseCreate/RouteDatabaseDelete
+// callers). A forwarded identity is accepted only on these, so it cannot
+// stand in for a token anywhere else; the route's own permission check still
+// applies to the forwarded token.
 var forwardedRoutes = map[string]bool{
 	"POST /write":                      true,
 	"POST /api/v2/write":               true,

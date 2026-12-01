@@ -250,3 +250,61 @@ func TestRouteDatabaseDelete(t *testing.T) {
 		t.Fatalf("hits %d uri %v", hits.Load(), gotURI.Load())
 	}
 }
+
+// A primary whose designation has passed to another writer while stream
+// takeover is on refuses a create, as it refuses writes (#1207); with
+// takeover off the same node creates.
+func TestMayCreateDatabaseRefusesASupersededPrimary(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires a real Raft leader")
+	}
+	rn := startSingleNodeRaft(t, "w-5")
+	c := newPauseForwardingCoordinator(t, "w-5", RoleWriter, rn)
+	for _, id := range []string{"w-1", "w-5"} {
+		if err := rn.AddNode(&raft.NodeInfo{ID: id, Name: id, Role: string(RoleWriter), ClusterName: "c", Address: "127.0.0.1:1", State: string(StateHealthy)}, 5*time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+	promoteAndWait(t, rn, "w-1", "")
+	// No failover manager: MayAcceptIngest holds for any writer, so only the
+	// takeover check can refuse.
+	if !c.MayCreateDatabase() {
+		t.Fatal("refused without stream takeover")
+	}
+	st := &takeoverOriginState{}
+	st.knownOn.Store(true)
+	c.takeoverOrigin.Store(st)
+	if c.MayCreateDatabase() {
+		t.Fatal("a superseded primary with stream takeover on may create")
+	}
+	promoteAndWait(t, rn, "w-5", "w-1")
+	if !c.MayCreateDatabase() {
+		t.Fatal("the designated primary with stream takeover on may not create")
+	}
+}
+
+// A forwarded database delete is bounded by the import timeout, not the
+// write timeout: the primary bounds a delete by its file count.
+func TestRouteDatabaseDeleteOutlastsTheWriteTimeout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(400 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	primary := writerNode("w-1", strings.TrimPrefix(srv.URL, "http://"))
+	r := NewRouter(&RouterConfig{
+		Registry: NewRegistry(&RegistryConfig{Logger: zerolog.Nop()}), LocalNode: NewNode("r-1", "r-1", RoleReader, "c"), Logger: zerolog.Nop(),
+		WriteTimeout: 100 * time.Millisecond, ImportTimeout: 5 * time.Second,
+		PrimaryWriterTarget: func() (*Node, bool) { return primary, true },
+		PeerDatabaseDelete:  func(string) bool { return true },
+	})
+	req, err := http.NewRequest(http.MethodDelete, "http://x/api/v1/databases/db?confirm=true", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := r.RouteDatabaseDelete(context.Background(), req)
+	if err != nil {
+		t.Fatalf("a delete outlasting the write timeout failed: %v", err)
+	}
+	resp.Body.Close()
+}

@@ -297,10 +297,10 @@ func (r *Router) RouteWrite(ctx context.Context, req *http.Request) (*http.Respo
 // RouteDatabaseCreate forwards POST /api/v1/databases from a node that does
 // not ingest (a reader or compactor) to the writer RouteWrite would pick, so
 // the database is created where its writes land. A standby writer forwards
-// its creates through StandbyDatabaseCreateTarget instead (#1985). Only to a writer that
-// advertises CapabilityForwardDatabaseCreate: an older one would refuse the
-// forwarded identity on that route, so ErrNoCapablePeer tells the caller to
-// create it locally, as before. The target is not shopped for: a write goes
+// its creates through StandbyDatabaseCreateTarget instead (#1985). Only to a
+// writer that advertises CapabilityForwardDatabaseCreate: an older one would
+// refuse the forwarded identity on that route, so ErrNoCapablePeer tells the
+// caller to create it locally, as before. The target is not shopped for: a write goes
 // to the primary for a reason. Sent once, never retried (ForwardWriteTo).
 //
 // With a primary designated but not reachable (a failover window),

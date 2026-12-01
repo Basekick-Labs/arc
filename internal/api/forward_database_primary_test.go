@@ -252,7 +252,7 @@ func TestNonPrimaryForwardsDatabaseDelete(t *testing.T) {
 				marked     bool
 				retryAfter string
 			}{
-				{"noprimary", primaryRouterOpts{role: role, peerURL: srv.URL, target: false, deleteCap: true}, false, "5"},
+				{"noprimary", primaryRouterOpts{role: role, peerURL: srv.URL, target: false, deleteCap: true}, false, ""},
 				{"oldprimary", primaryRouterOpts{role: role, peerURL: srv.URL, target: true, deleteCap: false}, false, ""},
 				{"forwarded", primaryRouterOpts{role: role, peerURL: srv.URL, target: true, deleteCap: true}, true, "5"},
 			} {
