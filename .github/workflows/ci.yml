@@ -323,6 +323,6 @@ jobs:
 
       # Offline licence file: mounted on every Arc role with
       # ARC_LICENSE_FILE_PATH and no ARC_LICENSE_KEY, and the refusals
-      # (key and file, bound or expired file, extraEnv) (#1996).
+      # (key and file, a machine-bound file, extraEnv) (#1996).
       - name: Enterprise chart offline licence file
         run: bash scripts/test_enterprise_license_file.sh helm/arc-enterprise
