@@ -81,6 +81,7 @@ func (c *Coordinator) clusterPoliciesEnableLoop(ctx context.Context) {
 			c.maybeEnableClusterPolicies()
 			c.maybeEnablePolicyKinds()
 			c.maybeSeedPolicies(ctx)
+			c.maybeBackfillDatabases(ctx)
 		}
 	}
 }
@@ -141,6 +142,11 @@ type ClusterPoliciesStatus struct {
 	// likewise.
 	GovernanceEnabled  bool     `json:"governance_enabled"`
 	GovernanceBlocking []string `json:"governance_blocking_nodes,omitempty"`
+	// DatabasesEnabled / DatabasesBlocking: the database registry's flag
+	// (#1988), likewise; DatabasesBackfilled: its one backfill is done.
+	DatabasesEnabled    bool     `json:"databases_enabled"`
+	DatabasesBackfilled bool     `json:"databases_backfilled"`
+	DatabasesBlocking   []string `json:"databases_blocking_nodes,omitempty"`
 }
 
 // PolicyKindStatus is one kind's adoption: seeded (the cluster holds it),
@@ -180,6 +186,11 @@ func (c *Coordinator) ClusterPoliciesStatus() ClusterPoliciesStatus {
 		st.GovernanceEnabled = fsm.GovernancePoliciesEnabled()
 		if b := c.governancePolicies.blockers.Load(); b != nil && !st.GovernanceEnabled && c.raftNode.IsLeader() {
 			st.GovernanceBlocking = *b
+		}
+		st.DatabasesEnabled = fsm.DatabaseRegistryEnabled()
+		st.DatabasesBackfilled = fsm.DatabasesBackfilled()
+		if b := c.databaseRegistryGate.blockers.Load(); b != nil && !st.DatabasesEnabled && c.raftNode.IsLeader() {
+			st.DatabasesBlocking = *b
 		}
 		st.Kinds = map[string]PolicyKindStatus{}
 		for _, kind := range policyKinds {

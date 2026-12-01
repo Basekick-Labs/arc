@@ -81,6 +81,20 @@ var policyKindSpecs = []policyKindSpec{
 		proposeFailed: "Proposing cluster-wide governance policies failed; retrying",
 		enabledMsg:    "Cluster-wide governance policies enabled: every node supports them",
 	},
+	{
+		// Not a policy: database existence (#1988). It has a flag of its own
+		// and so its join gate, and no adoption (policyKinds does not list it).
+		kind:          raft.PolicyKindDatabases,
+		capability:    raft.CapabilityDatabaseRegistry,
+		gate:          func(c *Coordinator) *clusterPoliciesGate { return &c.databaseRegistryGate },
+		enabled:       (*raft.ClusterFSM).DatabaseRegistryEnabled,
+		enableCmd:     raft.CommandEnableDatabaseRegistry,
+		notEnabled:    ErrDatabaseRegistryNotEnabled,
+		joinRefused:   "the cluster database registry is enabled in this cluster: the node must run a release that supports it",
+		unconfirmed:   "the cluster could not confirm its database registry state; retry the join",
+		proposeFailed: "Proposing the cluster database registry failed; retrying",
+		enabledMsg:    "Cluster database registry enabled: every node supports it",
+	},
 }
 
 // policyKindSpecFor returns kind's spec, or nil for tiering or an unknown

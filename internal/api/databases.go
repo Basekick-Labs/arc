@@ -62,6 +62,9 @@ type DatabasesHandler struct {
 	// createAdmission says whether a create may be made on this node's own
 	// storage (#1985); nil outside a cluster.
 	createAdmission DatabaseCreateAdmission
+	// registry is the cluster database registry (#1988); nil outside a
+	// cluster.
+	registry DatabaseRegistry
 	// warehouse names the Iceberg warehouse's directories in the storage root,
 	// which are not databases (#1626); nil when Iceberg export is off.
 	warehouse WarehouseDirs
@@ -190,6 +193,89 @@ func (h *DatabasesHandler) SetCreateAdmission(a DatabaseCreateAdmission) {
 		return
 	}
 	h.createAdmission = a
+}
+
+// registeredAfterSync reports whether name is registered once this node has
+// caught up with the leader (#1988). A create answers once the node that
+// took it applied the entry; a client reading right after through another
+// node (a load balancer) would otherwise get 404 from one that has not yet.
+// Only a would-be 404 pays the sync, and a failed sync answers what this
+// node has.
+func (h *DatabasesHandler) registeredAfterSync(ctx context.Context, name string) bool {
+	if h.registry == nil || h.coordinator == nil || !h.registry.DatabaseRegistryActive() {
+		return false
+	}
+	if err := h.coordinator.SyncManifest(ctx); err != nil {
+		h.logger.Debug().Err(err).Str("database", name).Msg("Could not sync with the leader before answering 404")
+		return false
+	}
+	return h.registry.DatabaseRegistered(name)
+}
+
+// DatabaseRegistry is the cluster database registry (#1988,
+// *cluster.Coordinator): database existence kept in the cluster state, so a
+// database with no files yet is found on every node, and after a failover.
+type DatabaseRegistry interface {
+	// DatabaseRegistryActive: the registry's flag is on (every node
+	// supports it).
+	DatabaseRegistryActive() bool
+	// DatabaseRegistryDecides: the registry and the files alone say which
+	// databases exist; a marker no longer does (storage per node, once
+	// backfilled).
+	DatabaseRegistryDecides() bool
+	DatabaseRegistered(name string) bool
+	RegisteredDatabases() []string
+	RegisterDatabase(ctx context.Context, name string) error
+	UnregisterDatabase(ctx context.Context, name string) error
+}
+
+// SetDatabaseRegistry wires the cluster database registry. A nil interface is
+// ignored, as in SetCoordinator.
+func (h *DatabasesHandler) SetDatabaseRegistry(r DatabaseRegistry) {
+	if r == nil {
+		return
+	}
+	h.registry = r
+}
+
+// LocalMarkedDatabases returns the databases holding a marker on this node's
+// storage, the Iceberg warehouse's directories and reserved names left out:
+// what the primary writer backfills the registry from (#1988).
+func (h *DatabasesHandler) LocalMarkedDatabases(ctx context.Context) ([]string, error) {
+	dirs, err := h.listDatabases(ctx)
+	if err != nil {
+		if storage.IsStoreNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	candidates := make([]string, 0, len(dirs))
+	for _, db := range dirs {
+		if !storage.IsReservedRootDir(db) && !h.isWarehouseDir(db) && !reservedDatabaseNames[strings.ToLower(db)] {
+			candidates = append(candidates, db)
+		}
+	}
+	var failed atomic.Bool
+	answers := checkDatabases(candidates, func(db string) (bool, error) {
+		ok, err := h.storage.Exists(ctx, db+"/.arc-database")
+		if err != nil && !storage.IsStoreNotFound(err) {
+			failed.Store(true)
+			return false, err
+		}
+		return ok, nil
+	})
+	if failed.Load() {
+		// A partial listing would backfill without a database the next try
+		// would find: the backfill is once per cluster.
+		return nil, errors.New("listing database markers failed")
+	}
+	out := make([]string, 0, len(answers))
+	for _, db := range candidates {
+		if answers[db] {
+			out = append(out, db)
+		}
+	}
+	return out, nil
 }
 
 // SetFieldSchema installs the field schema registry so deleting a database
@@ -518,6 +604,21 @@ func (h *DatabasesHandler) handleCreate(c *fiber.Ctx) error {
 		})
 	}
 
+	// Recorded in the cluster (#1988), after the marker and only then reading
+	// the flag: a create that finds it off left a marker the primary's
+	// backfill lists. A failure keeps the marker, as the entry may still
+	// commit: a retry either finds the database (409) or, where the registry
+	// decides, creates it again and registers it.
+	if h.registry != nil && h.registry.DatabaseRegistryActive() {
+		if err := h.registry.RegisterDatabase(ctx, req.Name); err != nil {
+			h.logger.Warn().Err(err).Str("database", req.Name).Msg("Database marker written but recording it in the cluster failed or could not be confirmed")
+			c.Set(fiber.HeaderRetryAfter, "5")
+			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
+				"error": "Database create could not be confirmed in the cluster; retry (a retry answers 409 if it was created)",
+			})
+		}
+	}
+
 	h.logger.Info().Str("database", req.Name).Msg("Created database")
 
 	return c.Status(fiber.StatusCreated).JSON(DatabaseInfo{
@@ -775,6 +876,9 @@ func (h *DatabasesHandler) handleGet(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 			"error": "Failed to check database",
 		})
+	}
+	if !exists {
+		exists = h.registeredAfterSync(ctx, name)
 	}
 
 	if !exists {
@@ -1259,6 +1363,18 @@ func (h *DatabasesHandler) handleDelete(c *fiber.Ctx) error {
 		}
 	}
 
+	// Out of the cluster registry (#1988) before the marker goes, as the
+	// manifest before storage: an entry that fails to go keeps the marker,
+	// and a retry finds the database and finishes. In the registry the
+	// database is gone from every node, a marker an earlier primary keeps
+	// included.
+	if len(deleteErrors) == 0 && h.registry != nil && h.registry.DatabaseRegistryActive() {
+		if err := h.registry.UnregisterDatabase(ctx, name); err != nil {
+			h.logger.Warn().Err(err).Str("database", name).Msg("Failed to remove the database from the cluster registry; its marker is kept, retry the delete")
+			deleteErrors = append(deleteErrors, "cluster database registry: "+err.Error())
+		}
+	}
+
 	// Also delete the .arc-database marker file (not included in List due to hidden file filter)
 	markerPath := name + "/.arc-database"
 	if len(deleteErrors) == 0 {
@@ -1592,6 +1708,20 @@ func (h *DatabasesHandler) listDatabasesWithMeasurementCounts(ctx context.Contex
 		}
 	}
 
+	// Databases in the cluster registry (#1988): created on another node,
+	// or with no files yet. Before the visible filter, like every name.
+	if h.registry != nil {
+		for _, db := range h.registry.RegisteredDatabases() {
+			if storage.IsReservedRootDir(db) || h.isWarehouseDir(db) {
+				continue
+			}
+			if dbMeasurements[db] == nil {
+				dbMeasurements[db] = make(map[string]bool)
+			}
+			hasContent[db] = true
+		}
+	}
+
 	if visible != nil {
 		for db := range dbMeasurements {
 			if !visible(db) {
@@ -1780,6 +1910,18 @@ func databaseSpellingError(backend storage.Backend, name string) error {
 }
 
 func (h *DatabasesHandler) databaseExists(ctx context.Context, name string) (bool, error) {
+	// In a cluster the database registry answers first, from memory (#1988):
+	// a database registered with no files yet, on any node.
+	if h.registry != nil && h.registry.DatabaseRegistered(name) {
+		return true, nil
+	}
+	// Once the registry decides (storage per node, backfilled), a marker is
+	// not a database: an earlier primary's marker, left on its own disk by a
+	// delete that ran elsewhere, must not bring one back. The files still
+	// are: a database written by ingest has no marker and no entry.
+	if h.registry != nil && h.registry.DatabaseRegistryDecides() {
+		return h.databaseHasContent(ctx, name)
+	}
 	// Optimized: Check for database marker file directly instead of listing all databases.
 	// A database exists if it has a .arc-database marker file OR has any content.
 	//
@@ -1814,9 +1956,10 @@ var (
 //     directory, or no marker, file, cold-tier row or manifest entry (404);
 //   - any other error: the check itself failed (500).
 //
-// It looks only at this node: on a cluster that keeps data per node, a
-// database created through POST /api/v1/databases is a marker on the
-// writer's disk, which a reader or compactor does not see.
+// On a cluster with the database registry (#1988) a database created on
+// another node is found too; without it (a node on an older build in the
+// cluster), a database with no files is a marker on the writer's disk,
+// which a reader or compactor does not see.
 func (h *DatabasesHandler) CheckDatabase(ctx context.Context, name string) error {
 	if !isSafeStoragePathSegment(name) {
 		return ErrInvalidDatabaseName

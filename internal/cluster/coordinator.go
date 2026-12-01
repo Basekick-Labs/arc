@@ -217,6 +217,9 @@ type Coordinator struct {
 	cqPolicies clusterPoliciesGate
 	// governancePolicies: the same for the governance flag (#1627).
 	governancePolicies clusterPoliciesGate
+	// databaseRegistryGate, databaseRegistry: the database registry's flag (#1988) and its backfill.
+	databaseRegistryGate clusterPoliciesGate
+	databaseRegistry     databaseRegistryState
 	// adoptMu serializes adoption passes: the loop's and an admin's nudge.
 	adoptMu         sync.Mutex
 	policyListersMu sync.Mutex
