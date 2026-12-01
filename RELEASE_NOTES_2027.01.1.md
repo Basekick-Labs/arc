@@ -12,6 +12,42 @@ The cleanup after any failed backup write now gives up after one minute, so a st
 
 The backup manifest is deliberately not cleaned up the same way. On the default target it is written after every other target has committed, so a manifest that landed while its write reported an error belongs to a complete, restorable backup: the run reports failed, but the backup is listed and can be restored. On any other target the backup stops there without committing on the default target, so it is partial whether the manifest landed or not, and restore refuses it. The failure message and the `/status` error are unchanged; a new warning in the log (`backup_state` `complete_if_committed` or `partial`) says which case applies: on the default target, check the backup list before taking another; on any other target, delete the backup and take another.
 
+## Fix: audit log events that share a timestamp come back in the same order under every filter, and how to page the log ([#1983](https://github.com/Basekick-Labs/arc/issues/1983))
+
+**Who is affected:** clients of `GET /api/v1/audit/logs` (Enterprise audit logging, `audit_log.enabled`) that filter on `event_type`, `actor` or `database`, or that page through the log with `limit`/`offset`.
+
+Events are returned newest `timestamp` first, and events that share a `timestamp` highest `id` first, under every filter. Before, the order of such events was not specified: the unfiltered query returned them highest `id` first, but a query filtered on `event_type`, `actor` or `database` could return them lowest `id` first.
+
+Paging with `limit`/`offset` is approximate while Arc serves requests. An HTTP request's event carries the time the request started, but it is stored after the response, in batches of up to 100 or once a second. An event stored above the current offset shifts every later offset by one, so a row repeats at the next page boundary. That includes a slow request's event stamped older than events already returned, which the walk then never sees.
+
+Page by keyset instead: request the first page without `until`, then set `until` to the `timestamp` of the last row you got, exactly as returned (it is inclusive; a timestamp re-formatted at a coarser precision skips rows), skip the ids you have already seen, and stop when a page brings no new id. `limit` must be larger than the number of events that share one timestamp; otherwise a page of one timestamp brings no new id and the walk stops early. A keyset walk does not see an event stored after it passed that event's timestamp either. To catch late events, re-read with `since` set to the newest timestamp you saw minus a margin longer than your slowest request plus a second, and skip the ids you already have.
+
+Performance: unchanged. Unfiltered and `since`/`until` queries keep the same timestamp-index plan; filtered queries keep the sort they already had.
+
+## New: the `arc-enterprise` Helm chart is published
+
+Releases used to ship only the OSS chart (`arc-<version>.tgz`). The Arc Enterprise chart, with writer, reader and compactor StatefulSets and both storage layouts, is now published as an OCI artifact at `oci://ghcr.io/basekick-labs/charts/arc-enterprise`, signed with cosign like the images, and attached to the release:
+
+```bash
+helm install arc oci://ghcr.io/basekick-labs/charts/arc-enterprise --version <chart version> \
+  -f values.yaml
+```
+
+The chart is published by the new `Publish arc-enterprise chart` workflow (`.github/workflows/chart-publish.yml`), run with a git ref and a chart version; a published version is never overwritten.
+## Fix: a token create no longer answers 201 for a token this node cannot use ([#1987](https://github.com/Basekick-Labs/arc/issues/1987))
+
+**Who is affected:** cluster nodes that hold tokens the cluster does not manage (`"node_local": true` in `GET /api/v1/auth/tokens`): tokens from before 26.06.1, tokens created while the node ran without its cluster, and the tokens of a standalone node restarted as a cluster member, its bootstrap `admin` among them.
+
+`POST /api/v1/auth/tokens` with the name of such a token answered 201 with a secret. The cluster only checks names against its own tokens, so the token was created, but this node could not store it, because its own token held the name. The new token's ID answered 404, the name answered 409 from then on, and the secret did not work on this node. A create that committed at an ID such a token holds here failed the same way.
+
+- A create, or a rename of a cluster token, whose name such a token holds on the node taking the request now answers **409** with code `name_held_by_node_local`, naming the local token's ID and the node. Nothing is created.
+- A create that commits at an ID such a token holds on this node (once this node has applied it, which the request waits up to 3 s for) is withdrawn from the cluster and answered **503** (`not_materialised_here`, `Retry-After: 5`). A retry gets another ID. If the withdrawal fails or cannot be confirmed, the answer is still 503 and no secret is returned; the message names the token ID to delete.
+- Deleting or renaming the local token with `?node=<node_id>` now writes the waiting cluster token on that node at once, with its team memberships, instead of at the next restart. That applies whether the local token held the cluster token's name or its ID. It runs this node's full cluster auth reconcile, as a restart does. A revoke does not free the name.
+- The bootstrap `admin` token of a cluster, and a recovery token from `ARC_AUTH_FORCE_BOOTSTRAP`, are still created when a local token holds the name or ID on a node. That node logs at `Error` how to remove the local one.
+- A local token on a different node than the one taking the request is not visible to it. That node logs the collision (`arc_cluster_auth_reconcile_collisions`), as before, and the token works there once the local row is deleted.
+
+`operations/pre-26.06.1-token-upgrade.md` is updated: re-issue a token under a new name, and delete the old one rather than revoking it.
+
 ## Fix: on a cluster, a database with no data yet is found on every node, and survives a failover ([#1988](https://github.com/Basekick-Labs/arc/issues/1988))
 
 **Who is affected:** clusters that keep data per node (local storage with Raft, and a single bucket shared with `shared_storage_mode` off).
