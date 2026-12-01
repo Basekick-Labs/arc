@@ -254,6 +254,39 @@ func (f *ingestFence) inSteadyContact() bool {
 // is another node, healthy, with an API address. Never derived from a refusal
 // error, and counts nothing.
 func (c *Coordinator) WriteForwardTarget() (*Node, bool) {
+	return c.primaryForwardTarget(true)
+}
+
+// DatabaseCreateForwardTarget names the primary writer a database create
+// that reaches this standby writer is forwarded to (#1985): WriteForwardTarget
+// without this node's own stream-takeover gates (claimed, announcing, a
+// DELETE acknowledgement). Those protect the writes this node would buffer; a
+// create forwarded to the primary buffers nothing here, and the primary checks
+// its own admission before it creates (MayCreateDatabase).
+func (c *Coordinator) DatabaseCreateForwardTarget() (*Node, bool) {
+	return c.primaryForwardTarget(false)
+}
+
+// MayCreateDatabase reports whether a database create may put its marker on
+// this node's own storage (#1985). A database's marker lives on one node's
+// storage; on a local-storage cluster that must be the primary writer's, or
+// the database exists only where nothing else looks. So: where writes are sent
+// (MayAcceptIngest: every writer in shared storage, without a failover
+// manager, or standalone; otherwise the elected primary, not fenced), and not
+// a primary that has claimed its exit or that another writer has replaced
+// (takeoverDesignationRefuses): both still hold WriterState primary for a
+// moment. Not the whole ingest gate: an announcing node or one owing a DELETE
+// acknowledgement is still the primary, and a create lands correctly there.
+func (c *Coordinator) MayCreateDatabase() bool {
+	if !c.MayAcceptIngest() {
+		return false
+	}
+	return !c.claimedExit.Load() && !c.takeoverDesignationRefuses()
+}
+
+// primaryForwardTarget is WriteForwardTarget; localGates applies this node's
+// own stream-takeover gates.
+func (c *Coordinator) primaryForwardTarget(localGates bool) (*Node, bool) {
 	if c.cfg.SharedStorageMode || c.raftNode == nil || c.localNode == nil || c.localNode.Role != RoleWriter {
 		return nil, false
 	}
@@ -267,7 +300,7 @@ func (c *Coordinator) WriteForwardTarget() (*Node, bool) {
 	if d == "" || d == c.localNode.ID {
 		return nil, false
 	}
-	if c.claimedExit.Load() || c.takeoverGateClosed() || c.deleteAckOwed() {
+	if localGates && (c.claimedExit.Load() || c.takeoverGateClosed() || c.deleteAckOwed()) {
 		return nil, false
 	}
 	f := c.ingestFence.Load()
