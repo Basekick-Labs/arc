@@ -633,3 +633,11 @@ chart-managed licence file, so renewing it with --set-file rolls the pods
 {{- end -}}
 {{- toYaml $a -}}
 {{- end }}
+
+{{/*
+Writer podManagementPolicy (#1995): OrderedReady (the default, rendered as
+no field, so earlier releases' manifests are unchanged) or Parallel.
+*/}}
+{{- define "arc-enterprise.writerPodManagementPolicy" -}}
+{{- .Values.writer.podManagementPolicy | default "OrderedReady" -}}
+{{- end -}}

@@ -239,6 +239,16 @@ writer:
                                    # quorum once a single failure is absorbed. Arc logs a warning
                                    # while a cluster sits below 3 (#856). Drop to 1 only for a
                                    # single-node or development install, where HA is not expected.
+  # How the writer StatefulSet creates and removes pods (#1995):
+  #   OrderedReady (default): writer-N starts once writer-(N-1) is Ready.
+  #   Parallel: all writers start together, which shortens a fresh install
+  #     or a scale-up. Raft is still bootstrapped only by writer-0; the
+  #     others join it, retrying until it is up. Writers are never scaled
+  #     down under Parallel (the chart refuses it): switch back first.
+  # Kubernetes cannot change this on an existing StatefulSet: switching an
+  # installed release needs a `kubectl delete statefulset --cascade=orphan`;
+  # the chart refuses the upgrade and says how. See the README.
+  podManagementPolicy: OrderedReady
   resources:
     requests: { cpu: 500m, memory: 1Gi }
     limits:   { cpu: 4000m, memory: 8Gi }

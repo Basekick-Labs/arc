@@ -380,6 +380,18 @@
         },
         "extraEnv": {
           "type": "array"
+        },
+        "podManagementPolicy": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "OrderedReady",
+            "Parallel",
+            null
+          ],
+          "description": "How the writer StatefulSet creates and removes pods (#1995). Cannot change in place on an installed release."
         }
       }
     },
