@@ -1238,7 +1238,10 @@ holds a job's files before they are moved into place; backup skips it.
 
 **Startup.** Every node now reads `_rehome/` in its storage root at start, on any
 storage: one listing of a prefix that is empty unless a job was left. A record there
-that cannot be read stops the start and names the file.
+that cannot be read stops the start and names the file. A bucket or container that
+does not exist yet holds no jobs and does not stop the start (#2004): a fresh install
+on a store that creates its bucket on the first write, such as the `arc-enterprise`
+chart's bundled SeaweedFS, starts as before.
 
 **Not in this release:** undoing a job by request, and metrics for jobs.
 

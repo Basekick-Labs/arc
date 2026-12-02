@@ -27,7 +27,10 @@ var ErrResumeNotSupported = errors.New("storage: resume not supported by this ba
 // misconfigured bucket name into a silently wrong answer.
 //
 // So the backends report it and the few read paths that want leniency opt in
-// with IsStoreNotFound. Everything else keeps failing as it always did. The
+// with IsStoreNotFound. Everything else keeps failing as it always did. One
+// decider opts in on purpose: rehome.Registry.Seed reads a missing store as
+// an empty re-home journal, because on an object store that journal is never
+// the only record of a job (#2004; the reasons are on Seed). The
 // listing methods and the reads (Read, ReadTo, ReadToAt) wrap it alongside
 // the SDK's own error, so both chains stay inspectable; a read of a missing
 // store is never a missing object (#1238). So do StatFile and Exists: an S3

@@ -211,6 +211,9 @@ type Registry struct {
 	// (replaced.go); replacedSkipped: those Seed could not use.
 	replacedAfter   map[string]ReplacedRecord
 	replacedSkipped []string
+
+	// storeMissing: Seed found no bucket or container to read (#2004).
+	storeMissing atomic.Bool
 }
 
 // NewRegistry creates a registry over the storage root. Call Seed before
@@ -221,13 +224,36 @@ func NewRegistry(store storage.Backend) *Registry {
 
 // Seed reads every record under JournalRoot. A record that cannot be read or
 // is not valid is an error naming it: the caller must not go on.
+//
+// A bucket or container that does not exist is the one listing failure Seed
+// accepts, as an empty journal (#2004). A fresh deployment on a store that
+// creates its bucket on the first write (the arc-enterprise chart's bundled
+// SeaweedFS) has none until Arc first flushes, so refusing it stopped every
+// such install before it could write. Reading a missing store as empty is
+// what storage.ErrStoreNotFound warns deciders against; it is safe here, and
+// only here, because the journal on an object store never carries the sole
+// copy of a job:
+//   - a node whose storage is not local never runs a job itself (the mover
+//     requires local storage, api.RehomeHandler.mover), so its journal is
+//     empty by construction;
+//   - on a cluster that shares the store, a job's ownership and the files
+//     reads leave out also come from the Raft record (cluster.RehomeSource,
+//     bound in cmd/arc/main.go), which a missing bucket does not erase.
+//
+// Every other listing failure is returned, as before.
 func (r *Registry) Seed(ctx context.Context) error {
 	if r == nil {
 		return nil
 	}
 	keys, err := r.store.List(ctx, JournalRoot+"/")
 	if err != nil {
-		return fmt.Errorf("list %s/: %w", JournalRoot, err)
+		if !storage.IsStoreNotFound(err) {
+			return fmt.Errorf("list %s/: %w", JournalRoot, err)
+		}
+		keys = nil
+		r.storeMissing.Store(true)
+	} else {
+		r.storeMissing.Store(false)
 	}
 	jobs := map[string]*Job{}
 	after := map[string]ReplacedRecord{}
