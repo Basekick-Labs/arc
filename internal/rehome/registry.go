@@ -222,6 +222,12 @@ func NewRegistry(store storage.Backend) *Registry {
 	return &Registry{store: store, jobs: map[string]*Job{}, owned: map[string]string{}, claims: map[string]int{}, blocks: map[string]int{}, replacedAfter: map[string]ReplacedRecord{}}
 }
 
+// StoreMissing reports that Seed found no bucket or container and read the
+// journal as empty (#2004), for the caller to log.
+func (r *Registry) StoreMissing() bool {
+	return r != nil && r.storeMissing.Load()
+}
+
 // Seed reads every record under JournalRoot. A record that cannot be read or
 // is not valid is an error naming it: the caller must not go on.
 //
@@ -231,16 +237,22 @@ func NewRegistry(store storage.Backend) *Registry {
 // SeaweedFS) has none until Arc first flushes, so refusing it stopped every
 // such install before it could write. Reading a missing store as empty is
 // what storage.ErrStoreNotFound warns deciders against; it is safe here, and
-// only here, because the journal on an object store never carries the sole
-// copy of a job:
-//   - a node whose storage is not local never runs a job itself (the mover
-//     requires local storage, api.RehomeHandler.mover), so its journal is
-//     empty by construction;
-//   - on a cluster that shares the store, a job's ownership and the files
-//     reads leave out also come from the Raft record (cluster.RehomeSource,
-//     bound in cmd/arc/main.go), which a missing bucket does not erase.
+// only here, because nothing ever writes JournalRoot on a store that is not
+// local, and only an object store or container can be missing:
+//   - Advance and KeepReplaced are reached only from the local swap paths,
+//     each behind api.RehomeHandler.mover, which requires local storage;
+//   - Mirror is reached only through the local cluster participant (also
+//     behind mover) and RecordLocal, which cmd/arc/main.go wires only when
+//     the hot store is local;
+//   - a shared object-store cluster does run jobs, but its records live in
+//     Raft (cluster.RehomeSource); its swap calls only Begin and DropOwn,
+//     which stay in memory.
 //
-// Every other listing failure is returned, as before.
+// So on an object store the journal is always empty, missing bucket or not.
+// A change that makes a non-local store write JournalRoot must revisit this.
+// The local backend never reports ErrStoreNotFound (a missing directory
+// lists as empty), so local deployments do not reach this branch. Every
+// other listing failure is returned, as before.
 func (r *Registry) Seed(ctx context.Context) error {
 	if r == nil {
 		return nil

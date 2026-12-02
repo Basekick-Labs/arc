@@ -1066,8 +1066,9 @@ func main() {
 	// retention off a job's files and tells reads which side of a swap to
 	// leave out. A journal that cannot be read stops the start: guessing
 	// would let compaction merge a file with the files replacing it. A
-	// bucket that does not exist yet is not that: it holds no journal, and
-	// Seed reads it as empty (#2004; see Seed for why that is safe). The
+	// bucket that does not exist yet is not that: nothing writes the journal
+	// on an object store, and Seed reads a missing one as empty (#2004; see
+	// Seed for why that is safe). The
 	// jobs are taken up further down (rehomeHandler.Recover).
 	rehomeRegistry := rehome.NewRegistry(storageBackend)
 	// A few tries: on an object store this is one LIST of a prefix that is
@@ -1080,7 +1081,7 @@ func main() {
 		}
 		if seedErr = rehomeRegistry.Seed(context.Background()); seedErr == nil {
 			if rehomeRegistry.StoreMissing() {
-				log.Info().Msg("The storage bucket does not exist yet, so there are no re-home jobs to take up; the first write creates it on stores that allow that")
+				log.Info().Msg("The storage bucket does not exist yet, so there are no re-home jobs to take up; the first write creates it on stores that allow that, and fails on stores that do not")
 			}
 			for _, s := range rehomeRegistry.ReplacedSkipped() {
 				log.Warn().Str("record", s).Msg("A waived re-home job's record under _rehome/replaced cannot be used and is left where it is; the Iceberg export's commit of that job's old file is not tied to its new files (#1845)")

@@ -123,6 +123,9 @@ func TestSeedThroughS3(t *testing.T) {
 				if err != nil {
 					t.Fatalf("Seed: %v", err)
 				}
+				if !r.StoreMissing() {
+					t.Fatal("StoreMissing is false after S3 answered NoSuchBucket")
+				}
 				assertSeededEmpty(t, r)
 				return
 			}

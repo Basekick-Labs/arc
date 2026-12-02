@@ -188,9 +188,3 @@ func (r *Registry) seedReplaced(ctx context.Context, key, name string, after map
 	}
 	after[id] = rec
 }
-
-// StoreMissing reports that Seed found no bucket or container and read the
-// journal as empty (#2004), for the caller to log.
-func (r *Registry) StoreMissing() bool {
-	return r != nil && r.storeMissing.Load()
-}
