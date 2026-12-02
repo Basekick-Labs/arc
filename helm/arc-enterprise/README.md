@@ -440,9 +440,9 @@ curl -s -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:8001/api/v1/clu
   | jq '.raft.membership.voting_servers'    # equals writer.replicas
 ```
 
-**Draining the primary writer's node costs an ingest gap** with local storage, or with shared storage and `storage.shared.multiWriter=false`. These figures are worked out from the default health-check timers (5 s × 3 checks, a 60 s failover cooldown), not measured:
+**Draining the primary writer's node costs an ingest gap** with local storage, or with shared storage and `storage.shared.multiWriter=false`. These figures are worked out from the defaults, not measured:
 - a few seconds when the primary is a Raft follower;
-- about 15–20 s when it is also the Raft leader;
+- about 30 s when it is also the Raft leader. Followers ignore a leave sent by the leader, so the cluster detects the primary as lost the slow way: missed heartbeats, then failed health checks, then the failover manager's own confirmation (the "about 30 s at defaults" in `internal/cluster/ingest_fence.go`);
 - up to a minute longer within a minute of a previous failover;
 - without the `writer_failover` licence feature, no automatic replacement at all: ingest stops until the pod returns or someone demotes it.
 
