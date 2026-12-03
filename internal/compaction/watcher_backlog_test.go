@@ -323,7 +323,6 @@ func TestManagerStartsNoStagedJobAtTheBacklogLimit(t *testing.T) {
 	}
 }
 
-
 // endStaged on a job its fresh view shows committed (a caller acting on an
 // older view: Abort answers nil for a committed job) finishes it instead:
 // its observers run, as a commit's do.
