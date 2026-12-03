@@ -423,6 +423,10 @@ type Manager struct {
 	retiredAt     time.Time
 	inputLookup   InputLookup
 	locallyStaged func(path string) bool
+	// stagedBacklog: the watcher's count of local staged manifests
+	// (SetStagedBacklog, #2011); stagedBacklogLogged paces its log line.
+	stagedBacklog       func() int
+	stagedBacklogLogged atomic.Int64
 
 	// outputRetractor un-registers a legacy job's output from the cluster
 	// before crash recovery removes it (#1811); CompletionWatcher.RetractOutput.
@@ -1430,6 +1434,9 @@ func (m *Manager) compactPartition(ctx context.Context, candidate Candidate, att
 	)
 	jobID = boundJobID(jobID)
 	var stagedInputs map[string]StagedInput
+	if m.stagedBacklogFull() {
+		return nil
+	}
 	if staged, files, inputs := m.stagedCandidate(ctx, candidate); staged {
 		// One file is enough only for a settled day's hour-level file (#1774).
 		if len(files) < MinFilesPerBatch && !singleFileJob(candidate, files) {

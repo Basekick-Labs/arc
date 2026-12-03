@@ -2498,6 +2498,7 @@ func main() {
 								watcher.SetStagedSettled(compactionManager.MeasurementCompacted)
 								compactionManager.SetStagedCommit(clusterCoordinator.StagedCompactionMode,
 									clusterCoordinator.CompactionInputLookup, watcher.LocallyStagedInput)
+								compactionManager.SetStagedBacklog(watcher.StagedBacklog)
 								// Crash recovery un-registers an output before
 								// it removes it from storage (#1811).
 								compactionManager.SetOutputRetractor(watcher.RetractOutput)
