@@ -2,6 +2,10 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Fix: DECIMAL values round correctly when converted to float64 ([#2014](https://github.com/Basekick-Labs/arc/issues/2014))
+
+Query responses and Parquet imports now parse the exact decimal representation before converting a `DECIMAL` value to `float64`. This avoids the one-ulp errors caused by multiplying by a floating-point power-of-ten reciprocal.
+
 ## Fix: on a cluster, no node issues a token under a name another node's local token holds ([#1992](https://github.com/Basekick-Labs/arc/issues/1992))
 
 **Who is affected:** clusters where some nodes hold tokens the cluster does not manage (`"node_local": true`), typically nodes that ran standalone before joining.
