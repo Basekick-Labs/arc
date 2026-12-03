@@ -137,6 +137,12 @@ func (w *CompletionWatcher) StagedBacklog() int {
 	return int(w.backlogSize.Load())
 }
 
+// StagedWaiting is the number of staged jobs that waited for a slot in the
+// cluster in the last pass (#2011).
+func (w *CompletionWatcher) StagedWaiting() int {
+	return int(w.backlogWaiting.Load())
+}
+
 // backlogActive reports a job the cluster knows (staged, committed,
 // finalizing) or this node is driving: it is visited every pass.
 func (w *CompletionWatcher) backlogActive(e *backlogEntry) bool {

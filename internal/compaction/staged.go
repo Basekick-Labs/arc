@@ -191,12 +191,14 @@ func (m *Manager) SetStagedCommit(mode func() bool, lookup InputLookup, locallyS
 // Each one is a second copy of its output on this node's disk.
 const stagedBacklogLimit = 2048
 
-// SetStagedBacklog wires the watcher's count of local staged manifests
-// (CompletionWatcher.StagedBacklog, #2011).
-func (m *Manager) SetStagedBacklog(count func() int) {
+// SetStagedBacklog wires the watcher's count of local staged manifests and
+// of those waiting for a slot in the cluster (CompletionWatcher.StagedBacklog
+// and StagedWaiting, #2011): the first holds new jobs back, both are in
+// Stats.
+func (m *Manager) SetStagedBacklog(count, waiting func() int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.stagedBacklog = count
+	m.stagedBacklog, m.stagedWaiting = count, waiting
 }
 
 // stagedBacklogFull reports that a job launched now would be staged and this

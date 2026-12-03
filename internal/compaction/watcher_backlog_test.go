@@ -309,9 +309,12 @@ func TestManagerStartsNoStagedJobAtTheBacklogLimit(t *testing.T) {
 	m := &Manager{logger: zerolog.Nop()}
 	backlog, staged := stagedBacklogLimit, true
 	m.SetStagedCommit(func() bool { return staged }, nil, nil)
-	m.SetStagedBacklog(func() int { return backlog })
+	m.SetStagedBacklog(func() int { return backlog }, func() int { return 7 })
 	if !m.stagedBacklogFull() {
 		t.Fatal("a staged job starts at the backlog limit")
+	}
+	if st := m.Stats(); st["staged_backlog"] != stagedBacklogLimit || st["staged_waiting_slot"] != 7 {
+		t.Fatalf("stats: staged_backlog %v, staged_waiting_slot %v", st["staged_backlog"], st["staged_waiting_slot"])
 	}
 	backlog = stagedBacklogLimit - 1
 	if m.stagedBacklogFull() {
