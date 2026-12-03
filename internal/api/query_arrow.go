@@ -1232,6 +1232,40 @@ func castDecimalBatch(batch arrow.Record, info *decimalCastInfo) (arrow.Record, 
 			cols[i] = batch.Column(i)
 			continue
 		}
+		if target == arrow.PrimitiveTypes.Float64 {
+			switch a := batch.Column(i).(type) {
+			case *array.Decimal128:
+				scale := a.DataType().(*arrow.Decimal128Type).Scale
+				b := array.NewFloat64Builder(memory.DefaultAllocator)
+				for r := 0; r < a.Len(); r++ {
+					if a.IsNull(r) {
+						b.AppendNull()
+					} else {
+						b.Append(decimal128ToFloat64(a.Value(r), scale))
+					}
+				}
+				arr := b.NewFloat64Array()
+				b.Release()
+				cols[i] = arr
+				toRelease = append(toRelease, arr)
+				continue
+			case *array.Decimal256:
+				scale := a.DataType().(*arrow.Decimal256Type).Scale
+				b := array.NewFloat64Builder(memory.DefaultAllocator)
+				for r := 0; r < a.Len(); r++ {
+					if a.IsNull(r) {
+						b.AppendNull()
+					} else {
+						b.Append(decimal256ToFloat64(a.Value(r), scale))
+					}
+				}
+				arr := b.NewFloat64Array()
+				b.Release()
+				cols[i] = arr
+				toRelease = append(toRelease, arr)
+				continue
+			}
+		}
 		casted, err := compute.CastArray(ctx, batch.Column(i), compute.SafeCastOptions(target))
 		if err != nil {
 			// Release any arrays we already allocated
