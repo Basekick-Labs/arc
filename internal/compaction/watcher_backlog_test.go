@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"testing"
@@ -34,6 +35,8 @@ type capCluster struct {
 	commits int
 	// stageHook runs before a Stage applies.
 	stageHook func()
+	// retry: Stage answers not-now (no leader, a timeout).
+	retry bool
 }
 
 func newCapCluster(capacity int) *capCluster {
@@ -45,6 +48,9 @@ func (c *capCluster) Stage(_ context.Context, job StagedJob) (StagedOutcome, err
 		c.stageHook()
 	}
 	c.stages++
+	if c.retry {
+		return StagedRetry, fmt.Errorf("no leader")
+	}
 	if c.committed[job.JobID] {
 		return StagedCommitted, nil
 	}
@@ -362,5 +368,56 @@ func TestApplyOneLeavesStagedManifestsToTheBacklog(t *testing.T) {
 	r.w.applyOne(context.Background(), filepath.Join(r.dir, r.jobs[0].JobID+".json"))
 	if r.c.stages != 0 || r.c.syncs != 0 {
 		t.Fatalf("applyOne drove a staged manifest: %d stages, %d barriers", r.c.stages, r.c.syncs)
+	}
+}
+
+// A pause that starts during the pass: the jobs still waiting are left for
+// it to end, not ended one by one (a barrier each).
+func TestBacklogPauseMidPassLeavesTheRestWaiting(t *testing.T) {
+	r := newBacklogRig(t, 64, 30)
+	r.c.stageHook = func() { r.paused = true }
+	r.poll()
+	if r.c.stages != 1 || r.left() != 30 {
+		t.Fatalf("%d stages, %d manifests left; want 1 and 30", r.c.stages, r.left())
+	}
+	if r.c.syncs != 1 {
+		t.Fatalf("%d barriers; the waiting jobs were ended under the pause", r.c.syncs)
+	}
+	if got := r.w.StagedWaiting(); got != 29 {
+		t.Fatalf("StagedWaiting = %d, want 29", got)
+	}
+}
+
+// A Stage answered not-now (no leader, a timeout) stops further Stage
+// requests for the pass, like a full answer.
+func TestBacklogStopsAskingAfterARetryAnswer(t *testing.T) {
+	r := newBacklogRig(t, 64, 30)
+	r.c.retry = true
+	r.poll()
+	if r.c.stages != 1 {
+		t.Fatalf("%d Stage requests after a not-now answer, want 1", r.c.stages)
+	}
+	if got := r.w.StagedWaiting(); got != 29 {
+		t.Fatalf("StagedWaiting = %d, want 29", got)
+	}
+}
+
+// The waiting count does not outlive the backlog.
+func TestBacklogWaitingResetsWhenTheBacklogEmpties(t *testing.T) {
+	r := newBacklogRig(t, 4, 6)
+	r.c.stolen = 4
+	r.poll()
+	if r.w.StagedWaiting() == 0 {
+		t.Fatal("no job waited")
+	}
+	// The manifests go while their jobs wait (an operator, a restore).
+	for _, j := range r.jobs {
+		if err := os.Remove(filepath.Join(r.dir, j.JobID+".json")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.poll()
+	if got := r.w.StagedWaiting(); got != 0 || r.left() != 0 {
+		t.Fatalf("StagedWaiting = %d with %d manifests left", got, r.left())
 	}
 }

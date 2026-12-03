@@ -128,7 +128,7 @@ func stagedJobOf(m *CompletionManifest) (StagedJob, bool) {
 }
 
 // applyStaged drives one staged manifest one step, and reports how a Stage
-// it sent was answered (StagedRetry when it sent none).
+// it sent was answered (stagedNone when it sent none).
 //
 // The caller has synced the manifest in this poll (applyBacklog's one
 // barrier per pass, #2011): every command this node sent for the job went
@@ -138,13 +138,13 @@ func (w *CompletionWatcher) applyStaged(ctx context.Context, path string, m *Com
 	sc := w.cfg.Staged
 	if sc == nil || w.cfg.Storage == nil {
 		w.logger.Warn().Str("job_id", m.JobID).Msg("A staged compaction manifest with no staged commit wired; leaving it")
-		return StagedRetry
+		return stagedNone
 	}
 	job, ok := stagedJobOf(m)
 	if !ok {
 		w.logger.Error().Str("job_id", m.JobID).Msg("Malformed staged compaction manifest; dropping the job (its inputs were never touched)")
 		w.endStaged(ctx, path, StagedJob{JobID: m.JobID}, "malformed manifest")
-		return StagedRetry
+		return stagedNone
 	}
 	st := w.stagedState(job.JobID)
 	if job.Object {
@@ -153,27 +153,29 @@ func (w *CompletionWatcher) applyStaged(ctx context.Context, path string, m *Com
 	status := sc.Status(job)
 	if status.Committed {
 		w.commitStaged(ctx, path, job, st)
-		return StagedRetry
+		return stagedNone
 	}
 	if w.pausedByGate() {
 		// A restore may replace the manifest: no job stays staged across it.
+		// (applyBacklog brings only cluster-staged jobs here under a pause;
+		// a job the cluster never staged waits for the pause to end, #2011.)
 		if status.Staged {
 			if err := sc.Abort(ctx, job.JobID, "compaction paused"); err != nil {
-				return StagedRetry
+				return stagedNone
 			}
 		}
 		w.endStaged(ctx, path, job, "a compaction pause started")
-		return StagedRetry
+		return stagedNone
 	}
 	now := time.Now()
 	if !status.Staged {
 		if st.staged {
 			w.endStaged(ctx, path, job, "the cluster dropped the staged job")
-			return StagedRetry
+			return stagedNone
 		}
 		if !w.verifyStaged(ctx, job, st) {
 			w.endStaged(ctx, path, job, "the staged output is missing or damaged")
-			return StagedRetry
+			return stagedNone
 		}
 		out, err := sc.Stage(ctx, job)
 		switch out {
@@ -196,18 +198,18 @@ func (w *CompletionWatcher) applyStaged(ctx context.Context, path string, m *Com
 		deadline := stagedHolderWait + time.Duration(job.Output.SizeBytes/stagedHolderRate)*time.Second
 		if now.Sub(st.stagedAt) > deadline {
 			if err := sc.Abort(ctx, job.JobID, "no node pulled the staged output in time"); err != nil {
-				return StagedRetry
+				return stagedNone
 			}
 			w.endStaged(ctx, path, job, "no node pulled the staged output in time")
 		}
-		return StagedRetry
+		return stagedNone
 	}
 	if !w.verifyStaged(ctx, job, st) {
 		if err := sc.Abort(ctx, job.JobID, "staged output missing"); err != nil {
-			return StagedRetry
+			return stagedNone
 		}
 		w.endStaged(ctx, path, job, "the staged output is missing or damaged")
-		return StagedRetry
+		return stagedNone
 	}
 	if !st.observed && w.cfg.BeforeCommit != nil {
 		w.cfg.BeforeCommit(job.Output.Path)
@@ -219,13 +221,13 @@ func (w *CompletionWatcher) applyStaged(ctx context.Context, path string, m *Com
 		w.commitStaged(ctx, path, job, st)
 	case StagedRefused:
 		if aerr := sc.Abort(ctx, job.JobID, "commit refused"); aerr != nil {
-			return StagedRetry
+			return stagedNone
 		}
 		w.endStaged(ctx, path, job, "the cluster refused the commit: "+errText(err))
 	default:
 		w.logger.Debug().Err(err).Str("job_id", job.JobID).Msg("Committing the compaction deferred; retrying")
 	}
-	return StagedRetry
+	return stagedNone
 }
 
 // stagedObjectMaxAge: an object job's staged output older than this when it
@@ -245,42 +247,42 @@ func (w *CompletionWatcher) applyStagedObject(ctx context.Context, path string, 
 	status := sc.Status(job)
 	if status.Finalizing || status.Committed {
 		w.commitStagedObject(ctx, path, job, st, status)
-		return StagedRetry
+		return stagedNone
 	}
 	if st.committed {
 		// Committed here, and the job ended (finished, or its output left
 		// the manifest and the finisher cleaned up).
 		w.dropStagedObjectManifest(path, job, "finished")
-		return StagedRetry
+		return stagedNone
 	}
 	if w.pausedByGate() {
 		// A restore may replace the manifest: no uncommitted job stays
 		// staged across it.
 		if status.Staged {
 			if err := sc.Abort(ctx, job.JobID, "compaction paused"); err != nil {
-				return StagedRetry
+				return stagedNone
 			}
 		}
 		w.endStagedObject(ctx, path, job, "a compaction pause started")
-		return StagedRetry
+		return stagedNone
 	}
 	if !status.Staged {
 		if st.staged {
 			w.endStagedObject(ctx, path, job, "the cluster dropped the staged job")
-			return StagedRetry
+			return stagedNone
 		}
 		if !job.CreatedAt.IsZero() && time.Since(job.CreatedAt) > stagedObjectMaxAge {
 			w.endStagedObject(ctx, path, job, "the staged output is too old to stage")
-			return StagedRetry
+			return stagedNone
 		}
 		ok, err := w.verifyStagedObject(ctx, job)
 		if err != nil {
 			w.logger.Debug().Err(err).Str("job_id", job.JobID).Msg("Checking the staged output failed; retrying")
-			return StagedRetry
+			return stagedNone
 		}
 		if !ok {
 			w.endStagedObject(ctx, path, job, "the staged output is missing or damaged")
-			return StagedRetry
+			return stagedNone
 		}
 		out, err := sc.Stage(ctx, job)
 		switch out {
@@ -288,10 +290,10 @@ func (w *CompletionWatcher) applyStagedObject(ctx context.Context, path string, 
 			st.staged, st.stagedAt = true, time.Now()
 		case StagedCommitted:
 			w.commitStagedObject(ctx, path, job, st, sc.Status(job))
-			return StagedRetry
+			return stagedNone
 		case StagedRefused:
 			w.endStagedObject(ctx, path, job, "the cluster refused to stage it: "+errText(err))
-			return StagedRetry
+			return stagedNone
 		default:
 			w.logger.Debug().Err(err).Str("job_id", job.JobID).Msg("Staging the compaction deferred; retrying")
 			return out
@@ -308,13 +310,13 @@ func (w *CompletionWatcher) applyStagedObject(ctx context.Context, path string, 
 		w.commitStagedObject(ctx, path, job, st, sc.Status(job))
 	case StagedRefused:
 		if aerr := sc.Abort(ctx, job.JobID, "commit refused"); aerr != nil {
-			return StagedRetry
+			return stagedNone
 		}
 		w.endStagedObject(ctx, path, job, "the cluster refused the commit: "+errText(err))
 	default:
 		w.logger.Debug().Err(err).Str("job_id", job.JobID).Msg("Committing the compaction deferred; retrying")
 	}
-	return StagedRetry
+	return stagedNone
 }
 
 // commitStagedObject: the object job is committed. Its observers run once

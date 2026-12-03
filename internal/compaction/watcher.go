@@ -316,18 +316,17 @@ func (w *CompletionWatcher) PendingCommits() (sourcesDeleted int, outputWritten 
 	if err != nil {
 		return 0, nil, err
 	}
+	// A staged manifest counts only in its commit branch (below); a large
+	// backlog is not read again on every quiescer tick (#2011).
 	w.reg.mu.Lock()
-	staged := make(map[string]bool, len(w.reg.paths))
-	for p := range w.reg.paths {
-		staged[p] = true
+	unstaged := paths[:0:0]
+	for _, p := range paths {
+		if !w.reg.paths[p] {
+			unstaged = append(unstaged, p)
+		}
 	}
 	w.reg.mu.Unlock()
-	for _, path := range paths {
-		// A staged manifest counts only in its commit branch (below); a
-		// large backlog is not read again on every quiescer tick (#2011).
-		if staged[path] {
-			continue
-		}
+	for _, path := range unstaged {
 		manifest, rerr := readCompletionManifest(path)
 		if rerr != nil {
 			continue
@@ -341,7 +340,8 @@ func (w *CompletionWatcher) PendingCommits() (sourcesDeleted int, outputWritten 
 	}
 	// A staged job in its commit branch has deleted its inputs from the
 	// manifest and is finishing; the pause waits for it like a phase 2.
-	// Staged jobs before their commit end at the pause on their own.
+	// Jobs the cluster staged and has not committed end at the pause on
+	// their own; jobs it never staged wait for the pause to end (#2011).
 	return sourcesDeleted + w.committingCount(), outputWritten, nil
 }
 
@@ -411,6 +411,7 @@ func (w *CompletionWatcher) poll(ctx context.Context) {
 		if len(w.backlog) > 0 {
 			w.applyBacklog(ctx, paths)
 		} else {
+			w.backlogWaiting.Store(0)
 			w.abortOrphanStaged(ctx)
 		}
 	}

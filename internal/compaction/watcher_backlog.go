@@ -75,13 +75,13 @@ func (w *CompletionWatcher) refreshBacklog(paths []string) []string {
 	if w.backlog == nil {
 		w.backlog = map[string]*backlogEntry{}
 	}
-	listed := make(map[string]struct{}, len(paths))
 	var other []string
 	var added []*backlogEntry
 	var addedPaths []string
+	hits := 0
 	for _, p := range paths {
-		listed[p] = struct{}{}
 		if _, ok := w.backlog[p]; ok {
+			hits++
 			continue
 		}
 		m, err := readCompletionManifest(p)
@@ -96,11 +96,19 @@ func (w *CompletionWatcher) refreshBacklog(paths []string) []string {
 	}
 	var gone []*backlogEntry
 	var gonePaths []string
-	for p, e := range w.backlog {
-		if _, ok := listed[p]; !ok {
-			gone = append(gone, e)
-			gonePaths = append(gonePaths, p)
-			delete(w.backlog, p)
+	if hits < len(w.backlog)-len(added) {
+		// A cached manifest left the listing: find which (only then is the
+		// listing indexed, so a steady backlog costs no map per poll).
+		listed := make(map[string]struct{}, len(paths))
+		for _, p := range paths {
+			listed[p] = struct{}{}
+		}
+		for p, e := range w.backlog {
+			if _, ok := listed[p]; !ok {
+				gone = append(gone, e)
+				gonePaths = append(gonePaths, p)
+				delete(w.backlog, p)
+			}
 		}
 	}
 	if len(added) > 0 || len(gone) > 0 {
@@ -235,9 +243,15 @@ func (w *CompletionWatcher) applyBacklog(ctx context.Context, paths []string) {
 		w.lastBacklogInputCheck = time.Now()
 	}
 	short := 0
-	for _, p := range waiting {
+	for i, p := range waiting {
 		if ctx.Err() != nil {
 			return
+		}
+		// A pause that starts during the pass: the rest wait for it to end
+		// (applyStaged would end each one, with a barrier each).
+		if w.pausedByGate() {
+			short += len(waiting) - i
+			break
 		}
 		e := w.backlog[p]
 		if why := w.backlogDead(e, checkInputs); why != "" {
@@ -255,7 +269,9 @@ func (w *CompletionWatcher) applyBacklog(ctx context.Context, paths []string) {
 		switch w.applyStaged(ctx, p, m) {
 		case StagedOK:
 			free--
-		case StagedFull:
+		case StagedFull, StagedRetry:
+			// Full, or not now (no leader, a timeout, a pause the leader
+			// saw first): no more Stage requests this pass.
 			free = 0
 		}
 		// No memory kept for a job that did not stage: the backlog is
@@ -274,6 +290,9 @@ func (w *CompletionWatcher) applyBacklog(ctx context.Context, paths []string) {
 
 // endBacklogEntry ends a waiting job that can never stage.
 func (w *CompletionWatcher) endBacklogEntry(ctx context.Context, path, why string) {
+	if w.cfg.Storage == nil {
+		return
+	}
 	m, ok := w.readBacklogManifest(path)
 	if !ok || m.State != CompletionStateStaged {
 		return

@@ -69,6 +69,10 @@ const (
 	StagedFull
 )
 
+// stagedNone: the watcher sent no Stage for the job this step (applyStaged's
+// answer when the job was committed, ended, waited for holders, ...).
+const stagedNone StagedOutcome = -1
+
 // StagedStatus is a job's state in the cluster.
 type StagedStatus struct {
 	Staged     bool // staged, not committed
