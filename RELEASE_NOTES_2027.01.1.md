@@ -2,6 +2,10 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Fix: DECIMAL values round correctly when converted to float64 ([#2014](https://github.com/Basekick-Labs/arc/issues/2014))
+
+Query responses and Parquet imports now parse the exact decimal representation before converting a `DECIMAL` value to `float64`. This avoids the one-ulp errors caused by multiplying by a floating-point power-of-ten reciprocal.
+
 ## Fix: Parquet import takes a `DATE` time column and keeps `ingest.decimal_columns` as `DECIMAL` ([#2012](https://github.com/Basekick-Labs/arc/issues/2012), [#2013](https://github.com/Basekick-Labs/arc/issues/2013))
 
 **Who is affected:** Parquet imports (`POST /api/v1/import/parquet`) of files with `DATE` columns, deployments with `ingest.decimal_columns`, and continuous queries over `DECIMAL`, `DATE` or `TIMESTAMP` columns.

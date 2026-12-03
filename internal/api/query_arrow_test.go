@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math/big"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -16,6 +17,85 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/rs/zerolog"
 )
+
+func TestDecimal128Float64ConversionsRoundToNearest(t *testing.T) {
+	tests := []struct {
+		value     string
+		precision int32
+		scale     int32
+	}{
+		{value: "22225.35", precision: 7, scale: 2},
+		{value: "20326.35", precision: 7, scale: 2},
+		{value: "11540.05", precision: 7, scale: 2},
+		{value: "123456789012345678901234567890.12345678", precision: 38, scale: 8},
+		{value: "-99999999999999999999.99", precision: 22, scale: 2},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.value, func(t *testing.T) {
+			num, err := decimal128.FromString(tc.value, tc.precision, tc.scale)
+			if err != nil {
+				t.Fatalf("decimal128.FromString() error = %v", err)
+			}
+
+			rational, ok := new(big.Rat).SetString(tc.value)
+			if !ok {
+				t.Fatalf("could not parse test decimal %q", tc.value)
+			}
+			want, _ := rational.Float64()
+
+			got, err := decimal128ToFloat64(num, tc.scale)
+			if err != nil {
+				t.Fatalf("decimal128ToFloat64() error = %v", err)
+			}
+			if got != want {
+				t.Errorf("decimal128ToFloat64() = %.17g, want correctly rounded %.17g", got, want)
+			}
+
+			decimalType := &arrow.Decimal128Type{Precision: tc.precision, Scale: tc.scale}
+			field := arrow.Field{Name: "value", Type: decimalType, Nullable: true}
+			builder := array.NewDecimal128Builder(memory.DefaultAllocator, decimalType)
+			builder.Append(num)
+			builder.AppendNull()
+			values := builder.NewDecimal128Array()
+			builder.Release()
+			defer values.Release()
+
+			schema := arrow.NewSchema([]arrow.Field{field}, nil)
+			record := array.NewRecord(schema, []arrow.Array{values}, 2)
+			defer record.Release()
+
+			castInfo := normalizeDecimalSchema(schema)
+			casted, err := castDecimalBatch(record, castInfo)
+			if err != nil {
+				t.Fatalf("castDecimalBatch() error = %v", err)
+			}
+			defer casted.Release()
+
+			queryValues := casted.Column(0).(*array.Float64)
+			if got := queryValues.Value(0); got != want {
+				t.Errorf("query conversion = %.17g, want %.17g", got, want)
+			}
+			if !queryValues.IsNull(1) {
+				t.Error("query conversion did not preserve the null value")
+			}
+
+			column := arrow.NewColumnFromArr(field, values)
+			defer column.Release()
+			imported, validity, err := arrowColumnToTyped(&column)
+			if err != nil {
+				t.Fatalf("arrowColumnToTyped() error = %v", err)
+			}
+			importValues := imported.([]float64)
+			if got := importValues[0]; got != want {
+				t.Errorf("import conversion = %.17g, want %.17g", got, want)
+			}
+			if validity[1] {
+				t.Error("import conversion did not preserve the null value")
+			}
+		})
+	}
+}
 
 type errorRecordReader struct {
 	*simpleRecordReader
