@@ -1,10 +1,13 @@
 package main
 
-// A WAL entry holding a value a declared decimal column cannot hold (a NaN a
-// release before #2013 accepted, or a string infinity v26.09.x appended to
-// the WAL before converting) replays with that value as NULL, and every other
-// row of the WAL replays: the entry does not fail, the rows after it in its
-// file and the files after it are not held back, nothing is quarantined.
+// A WAL entry holding a NaN or an infinity in a declared decimal column (a
+// NaN a release before #2013 accepted, or a string infinity v26.09.x appended
+// to the WAL before converting) replays with that value as NULL, and every
+// other row of the WAL replays: the entry does not fail, the rows after it in
+// its file and the files after it are not held back, nothing is quarantined.
+// Any other value the column cannot hold (a non-numeric string, a value past
+// the spec's precision, as a spec added after the entry was written meets
+// them) still fails its entry, which stays in the WAL (#2013 review H1).
 
 import (
 	"context"
@@ -125,6 +128,7 @@ func requireReplayed(t *testing.T, got map[int64]interface{}, walNames []string,
 	require.Equal(t, want, got)
 	for _, n := range walNames {
 		require.False(t, strings.HasSuffix(n, ".failed"), "a WAL file was quarantined: %v", walNames)
+		require.False(t, strings.HasSuffix(n, ".recovery"), "a WAL entry failed its replay: %v", walNames)
 	}
 }
 
@@ -140,4 +144,32 @@ func TestWALReplayDecimalNaNIsNull2013(t *testing.T) {
 func TestWALReplayDecimalStringInfIsNull2013(t *testing.T) {
 	got, names := replayDecimalWAL(t, entry(0, "1.5", "inf", "2.5"), entry(3, "3.5", "4.5"))
 	requireReplayed(t, got, names, map[int64]interface{}{0: "1.50", 1: nil, 2: "2.50", 3: "3.50", 4: "4.50"})
+}
+
+// A float infinity, refused like NaN; and a NULL before a nulled value, where
+// the validity slot of the nulled value must be cleared explicitly (the
+// review's M5: without it the value was stored as a valid 0.00).
+func TestWALReplayDecimalFloatInfAndNullBeforeIsNull2013(t *testing.T) {
+	got, names := replayDecimalWAL(t, entry(0, nil, 1.5, math.NaN(), math.Inf(1)), entry(4, 4.5))
+	requireReplayed(t, got, names, map[int64]interface{}{0: nil, 1: "1.50", 2: nil, 3: nil, 4: "4.50"})
+}
+
+// A value that is not a NaN or an infinity but that the declared spec cannot
+// hold fails its entry, as before #2013: its rows are not written with a
+// NULL, recovery reports the failure, and the WAL file stays (for a retry,
+// then the .wal.failed quarantine with its bytes). One entry per case: a
+// failed file ends the recovery pass (recovery.go), and the source buffer
+// flushes on a type change, which would checkpoint an earlier entry.
+func TestWALReplayDecimalOtherRefusalsFailTheEntry2013(t *testing.T) {
+	for _, bad := range []interface{}{"abc", 12345678901234.0, true} {
+		got, names := replayDecimalWAL(t, entry(0, bad, bad))
+		require.Empty(t, got, "%v: the failing entry's rows were written", bad)
+		marked := false
+		for _, n := range names {
+			if strings.HasSuffix(n, ".wal.recovery") {
+				marked = true // the failure is recorded; the .wal stays beside it
+			}
+		}
+		require.True(t, marked, "%v: no replay failure recorded for the entry's WAL file: %v", bad, names)
+	}
 }
