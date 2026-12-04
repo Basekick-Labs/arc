@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"strings"
 
 	"github.com/basekick-labs/arc/internal/compaction"
 )
@@ -39,6 +40,16 @@ func (c *Coordinator) stagedInputUnlink(ctx context.Context, path string) compac
 	if p := c.rehomeLocalSources.Load(); p != nil && (*p)(path) {
 		return compaction.InputKept
 	}
+	// Another compaction job committed it (#2024): this node's reads count
+	// the input until that job's output is here, and the FSM delete
+	// callback in this process has queued the same unlink with the job's
+	// reason, which waits for this node's staged copy of the output to be
+	// moved into place (waitStagedAdoption). Removing it now would leave
+	// this node reading neither. Once the output is readable here, nothing
+	// is lost, and the job removes it as before.
+	if c.compactionInputAwaitsOutput(ctx, path) {
+		return compaction.InputKept
+	}
 	if c.rewriteUnlinkWaits(ctx, path) && c.deleteWorkersStarted() {
 		// What rederiveRewriteUnlinks does for a copy a restart left
 		// behind: tracked for reads, and queued with the rewrite's reason,
@@ -52,6 +63,41 @@ func (c *Coordinator) stagedInputUnlink(ctx context.Context, path string) compac
 		return compaction.InputQueued
 	}
 	return compaction.InputDeleteHere
+}
+
+// compactionInputAwaitsOutput reports whether path left the manifest in a
+// compaction commit this process applied (its delete callback recorded it
+// for reads with the job's reason and queued its unlink) whose output is not
+// yet readable on this node, by the read exclusion's own rule
+// (localDeleteExcludable). A failed check counts as not readable: the queued
+// unlink, which carries every hold, decides.
+//
+// The trade, the same as for InputQueued: the job's record is removed
+// before the queued unlink runs, so a crash in between leaves the input on
+// disk, unlisted, for the stale-local sweep. Only for a compaction input:
+// for a retention or DELETE removal a leftover copy would bring deleted
+// rows back, and those are removed here at once as before. After a restart
+// the record may be gone, and the input is removed here, as before.
+func (c *Coordinator) compactionInputAwaitsOutput(ctx context.Context, path string) bool {
+	if c.raftNode == nil || c.storage == nil {
+		return false
+	}
+	fsm := c.raftNode.FSM()
+	if fsm == nil {
+		return false
+	}
+	c.open.mu.Lock()
+	var d localDelete
+	cur := c.open.localDeleted[path]
+	if cur != nil {
+		d = *cur
+	}
+	c.open.mu.Unlock()
+	if cur == nil || !strings.HasPrefix(d.reason, "compaction:") {
+		return false
+	}
+	_, readable, err := c.localDeleteExcludable(ctx, fsm, path, d)
+	return err != nil || !readable
 }
 
 // rewriteUnlinkWaits reports whether path is a DELETE rewrite's old file
