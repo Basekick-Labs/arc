@@ -340,25 +340,43 @@ func (w *CompletionWatcher) markObjectCommitted(job StagedJob, st *stagedJobStat
 }
 
 // endCommittedObject ends an object job this node committed that the cluster
-// no longer lists as finalizing or committed. Its observers run first if they
-// have not (they failed, or the job ended before this node saw it
-// finalizing, #2015), unless its inputs are registered again: the finisher
-// reverted it (its output left the manifest), and the inputs were not
-// compacted into anything.
+// no longer lists as finalizing or committed (#2015). The job is over, so it
+// no longer counts as committing (a pause waits on nothing here). Its
+// consumed-inputs observer runs first if it has not (it failed, or the job
+// ended before this node saw it finalizing), unless the finisher reverted it:
+// its inputs are registered again (a Raft command, so the pass barrier's view
+// shows it) and were not compacted into anything. The compacted-into
+// observer does not run here: the output is not registered any more.
 func (w *CompletionWatcher) endCommittedObject(ctx context.Context, path string, job StagedJob, st *stagedJobState) {
-	if !st.consumed {
-		sc := w.cfg.Staged
-		for _, in := range job.Inputs {
-			if sc.Registered(in.Path) || sc.HoldsRegistration(in.Path) {
-				w.logger.Warn().Str("job_id", job.JobID).Str("input", in.Path).
-					Msg("Committed compaction was reverted (its inputs are registered again); its observers do not run")
-				w.dropStagedObjectManifest(path, job, "reverted")
-				return
-			}
-		}
-		w.commitStagedObject(ctx, path, job, st, StagedStatus{})
+	w.setCommitting(job.JobID, false)
+	if st.consumed {
+		w.dropStagedObjectManifest(path, job, "finished")
 		return
 	}
+	sc := w.cfg.Staged
+	for _, in := range job.Inputs {
+		if sc.Registered(in.Path) {
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				w.logger.Warn().Err(err).Str("path", path).Msg("Could not remove the completion manifest; retrying")
+				return
+			}
+			delete(w.stagedJobs, job.JobID)
+			w.logger.Warn().Str("job_id", job.JobID).Str("input", in.Path).
+				Msg("Committed compaction was reverted (its inputs are registered again); nothing was compacted")
+			return
+		}
+	}
+	if w.cfg.OnCommitted != nil {
+		inputs := make([]string, 0, len(job.Inputs))
+		for _, in := range job.Inputs {
+			inputs = append(inputs, in.Path)
+		}
+		if err := w.cfg.OnCommitted(inputs); err != nil {
+			w.logger.Warn().Err(err).Str("job_id", job.JobID).Msg("Compaction committed and ended; its observers failed, retrying")
+			return
+		}
+	}
+	st.consumed = true
 	w.dropStagedObjectManifest(path, job, "finished")
 }
 
@@ -368,6 +386,14 @@ func (w *CompletionWatcher) endCommittedObject(ctx context.Context, path string,
 func (w *CompletionWatcher) commitStagedObject(ctx context.Context, path string, job StagedJob, st *stagedJobState, status StagedStatus) {
 	st.committed = true
 	w.setCommitting(job.JobID, true)
+	// Wake the finisher once this node's view holds the commit: the wake at
+	// the commit itself is lost on a node that is not the Raft leader, whose
+	// finisher reads its local view (#2015). Before the observers, which may
+	// fail and retry.
+	if status.Finalizing && !st.woke {
+		st.woke = true
+		w.cfg.Staged.WakeFinisher()
+	}
 	if !st.consumed && w.cfg.OnCommitted != nil {
 		inputs := make([]string, 0, len(job.Inputs))
 		for _, in := range job.Inputs {
@@ -386,13 +412,6 @@ func (w *CompletionWatcher) commitStagedObject(ctx context.Context, path string,
 	}
 	st.consumed = true
 	if status.Finalizing {
-		// Wake the finisher now that this node's view holds the commit: the
-		// wake at the commit itself is lost on a node that is not the Raft
-		// leader, whose finisher reads its local view (#2015).
-		if !st.woke {
-			st.woke = true
-			w.cfg.Staged.WakeFinisher()
-		}
 		return
 	}
 	w.dropStagedObjectManifest(path, job, "finished")

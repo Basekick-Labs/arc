@@ -530,8 +530,9 @@ func (c *Coordinator) sweepStagedObjects(ctx context.Context) {
 	}
 	// One barrier for the sweep, before the first candidate (#2015): a job
 	// cannot be staged after it for an object this old (the watcher stages
-	// nothing older than stagedObjectMaxAge, far below objectStagedSweepAge),
-	// and a stale view only keeps an object a job already ended.
+	// nothing whose manifest CreatedAt is older than stagedObjectMaxAge, far
+	// below objectStagedSweepAge; this assumes clocks within hours of each
+	// other), and a stale view only keeps an object a job already ended.
 	synced := false
 	for _, o := range objects {
 		rest := strings.TrimPrefix(o.Path, raft.StagedCompactionRoot+"/")

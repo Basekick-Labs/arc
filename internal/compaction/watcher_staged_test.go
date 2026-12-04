@@ -56,7 +56,7 @@ func (f *fakeCommitter) Commit(_ context.Context, job StagedJob) (StagedOutcome,
 		for _, in := range job.Inputs {
 			delete(f.registered, in.Path)
 		}
-		return f.commitOut, errors.New("commit answer")
+		return f.commitOut, nil
 	}
 	if f.commitOut == StagedOK || f.commitOut == StagedCommitted {
 		f.status = StagedStatus{Committed: true, Finalizing: job.Object}

@@ -128,8 +128,45 @@ func TestStagedObjectCommit(t *testing.T) {
 		r3.fc.registered[in.Path] = true
 	}
 	r3.poll()
-	if r3.manifestKept() || len(r3.committed) != 0 {
-		t.Fatalf("reverted job: manifest kept %v, observers %d", r3.manifestKept(), len(r3.committed))
+	if r3.manifestKept() || len(r3.committed) != 0 || r3.finished != 0 {
+		t.Fatalf("reverted job: manifest kept %v, observers %d, finished %d", r3.manifestKept(), len(r3.committed), r3.finished)
+	}
+	// Committed here and ended normally, one input's registration confirmed a
+	// moment ago (the outbox still holds it): not a revert, the observers run.
+	r4 := newObjectStagedRig(t, time.Now())
+	r4.poll()
+	r4.fc.status = StagedStatus{}
+	r4.fc.held[r4.job.Inputs[0].Path] = true
+	r4.poll()
+	if r4.manifestKept() || len(r4.committed) != 1 {
+		t.Fatalf("held input taken for a revert: manifest kept %v, observers %d", r4.manifestKept(), len(r4.committed))
+	}
+	// Committed here, ended, its observer failing: it no longer counts as
+	// committing (a pause would wait on it forever), and retries.
+	r5 := newObjectStagedRig(t, time.Now())
+	r5.poll()
+	r5.fc.status = StagedStatus{}
+	r5.commitErr = errors.New("hub down")
+	r5.poll()
+	if n, _, _ := r5.w.PendingCommits(); n != 0 || !r5.manifestKept() {
+		t.Fatalf("ended job with a failing observer: pending %d, manifest %v", n, r5.manifestKept())
+	}
+	r5.commitErr = nil
+	r5.poll()
+	if r5.manifestKept() || len(r5.committed) != 1 {
+		t.Fatalf("retry: manifest kept %v, observers %d", r5.manifestKept(), len(r5.committed))
+	}
+}
+
+// The finisher is woken once the view shows the job finalizing, even when
+// the observers fail and retry.
+func TestStagedObjectWakesTheFinisherBeforeItsObservers(t *testing.T) {
+	r := newObjectStagedRig(t, time.Now())
+	r.commitErr = errors.New("hub down")
+	r.poll()
+	r.poll()
+	if !strings.Contains(r.calls(), "wake") {
+		t.Fatalf("finisher not woken: %s", r.calls())
 	}
 }
 
