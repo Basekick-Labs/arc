@@ -165,3 +165,25 @@ func dateValueColumnError(sc *arrow.Schema, timeColumn string) *importError {
 	}
 	return nil
 }
+
+// decimalScaleColumnError refuses a DECIMAL column whose scale decimal128
+// cannot handle (outside -38..38). pqarrow reads such a file (it checks a
+// decimal's precision, not its scale), and both the float64 conversion and
+// the ingest.decimal_columns rescale would panic on its values (#2014). It is
+// checked on the schema so the import is refused before anything is written,
+// even when the first batch holds only NULLs.
+func decimalScaleColumnError(sc *arrow.Schema) *importError {
+	for _, f := range sc.Fields() {
+		dt, ok := f.Type.(arrow.DecimalType)
+		if !ok {
+			continue
+		}
+		if err := checkDecimal128Scale(dt.GetScale()); err != nil {
+			return &importError{
+				StatusCode: fiber.StatusUnprocessableEntity,
+				Message:    fmt.Sprintf("unsupported parquet column %q: %v", f.Name, err),
+			}
+		}
+	}
+	return nil
+}

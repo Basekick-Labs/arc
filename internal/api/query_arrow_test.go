@@ -17,6 +17,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/gofiber/fiber/v2"
 	"github.com/rs/zerolog"
 )
 
@@ -179,6 +180,55 @@ func TestDecimal128ToFloat64FastPathDoesNotAllocate(t *testing.T) {
 		t.Fatalf("fast path allocated %.1f times per value, want 0", allocs)
 	}
 	_ = sink
+}
+
+// TestDecimal128ScaleOutOfRangeIsRefused: decimal128 formats scales -38..38
+// and panics past them, and a Parquet file can declare one. The conversion,
+// the import's column conversion (even of an all-NULL batch) and the schema
+// check all refuse it instead (#2014).
+func TestDecimal128ScaleOutOfRangeIsRefused(t *testing.T) {
+	one := decimal128.FromI64(1)
+	for _, scale := range []int32{-38, 38} {
+		if _, err := decimal128ToFloat64(one, scale); err != nil {
+			t.Errorf("scale %d: unexpected error %v", scale, err)
+		}
+	}
+	for _, scale := range []int32{-39, 39, 50} {
+		if _, err := decimal128ToFloat64(one, scale); err == nil {
+			t.Errorf("scale %d: expected an error", scale)
+		}
+	}
+
+	dt := &arrow.Decimal128Type{Precision: 9, Scale: 50}
+	field := arrow.Field{Name: "price", Type: dt, Nullable: true}
+	for _, withValue := range []bool{false, true} {
+		builder := array.NewDecimal128Builder(memory.DefaultAllocator, dt)
+		builder.AppendNull()
+		if withValue {
+			builder.Append(one)
+		}
+		values := builder.NewDecimal128Array()
+		builder.Release()
+		column := arrow.NewColumnFromArr(field, values)
+		values.Release()
+		if _, _, err := arrowColumnToTyped(&column); err == nil {
+			t.Errorf("import conversion (value present: %v): expected an error", withValue)
+		}
+		column.Release()
+	}
+
+	schema := arrow.NewSchema([]arrow.Field{
+		{Name: "time", Type: arrow.FixedWidthTypes.Timestamp_us},
+		field,
+	}, nil)
+	ierr := decimalScaleColumnError(schema)
+	if ierr == nil || ierr.StatusCode != fiber.StatusUnprocessableEntity {
+		t.Fatalf("schema check = %+v, want a 422", ierr)
+	}
+	ok := arrow.NewSchema([]arrow.Field{{Name: "price", Type: &arrow.Decimal128Type{Precision: 38, Scale: 38}}}, nil)
+	if ierr := decimalScaleColumnError(ok); ierr != nil {
+		t.Fatalf("scale 38 refused: %+v", ierr)
+	}
 }
 
 type errorRecordReader struct {

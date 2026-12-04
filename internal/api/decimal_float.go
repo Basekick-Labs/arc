@@ -21,10 +21,15 @@ import (
 // 5M-row result about 2.7x slower than the cast it replaces.
 //
 // Anything else formats the exact decimal text and parses it, which
-// strconv.ParseFloat rounds correctly. That cannot fail for a decimal128 (its
-// magnitude stays far inside the float64 range at every scale arrow allows);
-// the error is returned rather than ignored all the same.
+// strconv.ParseFloat rounds correctly. A scale outside +-38 is refused with an
+// error: decimal128's ToString panics on one, and a Parquet file can declare
+// one (pqarrow checks a decimal's precision, not its scale). Within it the
+// parse cannot fail (the magnitude stays far inside the float64 range); its
+// error is returned rather than ignored all the same.
 func decimal128ToFloat64(value decimal128.Num, scale int32) (float64, error) {
+	if err := checkDecimal128Scale(scale); err != nil {
+		return 0, err
+	}
 	if scale >= -22 && scale <= 22 {
 		abs, neg := value, value.Sign() < 0
 		if neg {
@@ -53,4 +58,13 @@ func decimal128ToFloat64(value decimal128.Num, scale int32) (float64, error) {
 		return 0, fmt.Errorf("convert decimal %q to float64: %w", text, err)
 	}
 	return converted, nil
+}
+
+// checkDecimal128Scale refuses a scale decimal128 cannot format: its
+// ToString, Rescale and scale tables cover -38..38 and panic past it.
+func checkDecimal128Scale(scale int32) error {
+	if scale < -decimal128.MaxScale || scale > decimal128.MaxScale {
+		return fmt.Errorf("decimal scale %d is outside the supported range -%d..%d", scale, decimal128.MaxScale, decimal128.MaxScale)
+	}
+	return nil
 }

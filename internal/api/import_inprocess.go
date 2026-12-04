@@ -611,6 +611,9 @@ func (h *ImportHandler) importParquet(ctx fiberContext, database, measurement st
 	if derr := dateValueColumnError(schema, opts.timeColumn); derr != nil {
 		return nil, derr
 	}
+	if derr := decimalScaleColumnError(schema); derr != nil {
+		return nil, derr
+	}
 	binaryKinds, berr := parquetBinaryKinds(fr, schema, h.arrowBuffer.KnownTextBinaryColumns(database, measurement))
 	if berr != nil {
 		return nil, berr
@@ -1310,9 +1313,9 @@ func arrowColumnToTyped(col *arrow.Column) (interface{}, []bool, error) {
 		}
 		return res, validity, nil
 	case *array.Decimal128:
-		// A column with an ingest.decimal_columns spec is converted to
-		// DECIMAL before this (#2013); every other DECIMAL column is stored
-		// as float64 (DECIMAL -> DOUBLE), the same type CSV infers for decimal
+		// A column with an ingest.decimal_columns spec goes through
+		// decimalColumnToTyped instead (#2013); every other DECIMAL column is
+		// stored as float64 (DECIMAL -> DOUBLE), the same type CSV infers for decimal
 		// values, rounded to the nearest float64 (#2014). Lossy for very
 		// high-precision decimals but matches how imports are queried.
 		res := make([]float64, length)
@@ -1320,6 +1323,9 @@ func arrowColumnToTyped(col *arrow.Column) (interface{}, []bool, error) {
 		for _, chunk := range chunks {
 			a := chunk.(*array.Decimal128)
 			scale := a.DataType().(*arrow.Decimal128Type).Scale
+			if err := checkDecimal128Scale(scale); err != nil {
+				return nil, nil, err
+			}
 			for i := 0; i < a.Len(); i++ {
 				if !a.IsNull(i) {
 					value, err := decimal128ToFloat64(a.Value(i), scale)
