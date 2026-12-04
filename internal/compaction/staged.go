@@ -109,6 +109,8 @@ type StagedCommitter interface {
 	// StagedFree is how many more jobs the cluster would stage, in the local
 	// view (#2011): the watcher asks for no slot the cluster has none of.
 	StagedFree() int
+	// WakeFinisher wakes this node's object-job finisher (#2015).
+	WakeFinisher()
 }
 
 // InputLookup reports how the cluster manifest lists path: its size and

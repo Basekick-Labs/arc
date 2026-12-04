@@ -33,6 +33,10 @@ type fakeCommitter struct {
 	afterStage *StagedStatus
 	// free: StagedFree's answer; nil is plenty.
 	free *int
+	// lagCommit: a commit applies on the leader only; this node's view
+	// takes it at its next SyncManifest (#2015).
+	lagCommit bool
+	lagged    *StagedStatus
 }
 
 func (f *fakeCommitter) Stage(_ context.Context, job StagedJob) (StagedOutcome, error) {
@@ -47,6 +51,13 @@ func (f *fakeCommitter) Stage(_ context.Context, job StagedJob) (StagedOutcome, 
 }
 func (f *fakeCommitter) Commit(_ context.Context, job StagedJob) (StagedOutcome, error) {
 	f.calls = append(f.calls, "commit "+job.JobID)
+	if (f.commitOut == StagedOK || f.commitOut == StagedCommitted) && f.lagCommit {
+		f.lagged = &StagedStatus{Committed: true, Finalizing: job.Object}
+		for _, in := range job.Inputs {
+			delete(f.registered, in.Path)
+		}
+		return f.commitOut, errors.New("commit answer")
+	}
 	if f.commitOut == StagedOK || f.commitOut == StagedCommitted {
 		f.status = StagedStatus{Committed: true, Finalizing: job.Object}
 		for _, in := range job.Inputs {
@@ -60,10 +71,15 @@ func (f *fakeCommitter) Abort(_ context.Context, job, reason string) error {
 	f.status.Staged = false
 	return nil
 }
-func (f *fakeCommitter) Status(StagedJob) StagedStatus      { return f.status }
-func (f *fakeCommitter) SyncManifest(context.Context) error { return f.syncErr }
-func (f *fakeCommitter) Registered(p string) bool           { return f.registered[p] }
-func (f *fakeCommitter) HoldsRegistration(p string) bool    { return f.held[p] }
+func (f *fakeCommitter) Status(StagedJob) StagedStatus { return f.status }
+func (f *fakeCommitter) SyncManifest(context.Context) error {
+	if f.syncErr == nil && f.lagged != nil {
+		f.status, f.lagged = *f.lagged, nil
+	}
+	return f.syncErr
+}
+func (f *fakeCommitter) Registered(p string) bool        { return f.registered[p] }
+func (f *fakeCommitter) HoldsRegistration(p string) bool { return f.held[p] }
 func (f *fakeCommitter) Adopt(ctx context.Context, job StagedJob) error {
 	f.calls = append(f.calls, "adopt "+job.JobID)
 	if f.adoptErr != nil {
@@ -73,6 +89,7 @@ func (f *fakeCommitter) Adopt(ctx context.Context, job StagedJob) error {
 }
 func (f *fakeCommitter) ForcePull(job StagedJob) { f.calls = append(f.calls, "forcepull "+job.JobID) }
 func (f *fakeCommitter) OwnStaged() []string     { return f.own }
+func (f *fakeCommitter) WakeFinisher()           { f.calls = append(f.calls, "wake") }
 func (f *fakeCommitter) StagedFree() int {
 	if f.free == nil {
 		return 1 << 20

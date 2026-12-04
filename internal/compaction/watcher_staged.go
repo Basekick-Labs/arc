@@ -55,6 +55,9 @@ type stagedJobState struct {
 	// observers ran (#1207 d2a2b).
 	committed bool
 	consumed  bool
+	// woke: the finisher was woken once this node's view showed the object
+	// job finalizing (#2015).
+	woke bool
 }
 
 // stagedRegistry is the watcher state other goroutines read: the jobs in
@@ -251,8 +254,8 @@ func (w *CompletionWatcher) applyStagedObject(ctx context.Context, path string, 
 	}
 	if st.committed {
 		// Committed here, and the job ended (finished, or its output left
-		// the manifest and the finisher cleaned up).
-		w.dropStagedObjectManifest(path, job, "finished")
+		// the manifest and the finisher cleaned up, or reverted).
+		w.endCommittedObject(ctx, path, job, st)
 		return stagedNone
 	}
 	if w.pausedByGate() {
@@ -266,6 +269,7 @@ func (w *CompletionWatcher) applyStagedObject(ctx context.Context, path string, 
 		w.endStagedObject(ctx, path, job, "a compaction pause started")
 		return stagedNone
 	}
+	stagedNow := false
 	if !status.Staged {
 		if st.staged {
 			w.endStagedObject(ctx, path, job, "the cluster dropped the staged job")
@@ -288,8 +292,9 @@ func (w *CompletionWatcher) applyStagedObject(ctx context.Context, path string, 
 		switch out {
 		case StagedOK:
 			st.staged, st.stagedAt = true, time.Now()
+			stagedNow = true
 		case StagedCommitted:
-			w.commitStagedObject(ctx, path, job, st, sc.Status(job))
+			w.markObjectCommitted(job, st)
 			return stagedNone
 		case StagedRefused:
 			w.endStagedObject(ctx, path, job, "the cluster refused to stage it: "+errText(err))
@@ -307,7 +312,7 @@ func (w *CompletionWatcher) applyStagedObject(ctx context.Context, path string, 
 	out, err := sc.Commit(ctx, job)
 	switch out {
 	case StagedOK, StagedCommitted:
-		w.commitStagedObject(ctx, path, job, st, sc.Status(job))
+		w.markObjectCommitted(job, st)
 	case StagedRefused:
 		if aerr := sc.Abort(ctx, job.JobID, "commit refused"); aerr != nil {
 			return stagedNone
@@ -316,7 +321,45 @@ func (w *CompletionWatcher) applyStagedObject(ctx context.Context, path string, 
 	default:
 		w.logger.Debug().Err(err).Str("job_id", job.JobID).Msg("Committing the compaction deferred; retrying")
 	}
+	if stagedNow {
+		// The slot it took counts against the backlog pass's free slots.
+		return StagedOK
+	}
 	return stagedNone
+}
+
+// markObjectCommitted records that this node committed an object job (#2015).
+// Nothing reads the job's status in this pass: on a node that is not the Raft
+// leader the commit applied on the leader and may not have applied here yet,
+// and a stale view (still staged, not finalizing) reads as "the job ended".
+// The next pass syncs the manifest first and drives the job from there; the
+// job counts as committing meanwhile, so a pause waits for it.
+func (w *CompletionWatcher) markObjectCommitted(job StagedJob, st *stagedJobState) {
+	st.staged, st.committed = true, true
+	w.setCommitting(job.JobID, true)
+}
+
+// endCommittedObject ends an object job this node committed that the cluster
+// no longer lists as finalizing or committed. Its observers run first if they
+// have not (they failed, or the job ended before this node saw it
+// finalizing, #2015), unless its inputs are registered again: the finisher
+// reverted it (its output left the manifest), and the inputs were not
+// compacted into anything.
+func (w *CompletionWatcher) endCommittedObject(ctx context.Context, path string, job StagedJob, st *stagedJobState) {
+	if !st.consumed {
+		sc := w.cfg.Staged
+		for _, in := range job.Inputs {
+			if sc.Registered(in.Path) || sc.HoldsRegistration(in.Path) {
+				w.logger.Warn().Str("job_id", job.JobID).Str("input", in.Path).
+					Msg("Committed compaction was reverted (its inputs are registered again); its observers do not run")
+				w.dropStagedObjectManifest(path, job, "reverted")
+				return
+			}
+		}
+		w.commitStagedObject(ctx, path, job, st, StagedStatus{})
+		return
+	}
+	w.dropStagedObjectManifest(path, job, "finished")
 }
 
 // commitStagedObject: the object job is committed. Its observers run once
@@ -343,6 +386,13 @@ func (w *CompletionWatcher) commitStagedObject(ctx context.Context, path string,
 	}
 	st.consumed = true
 	if status.Finalizing {
+		// Wake the finisher now that this node's view holds the commit: the
+		// wake at the commit itself is lost on a node that is not the Raft
+		// leader, whose finisher reads its local view (#2015).
+		if !st.woke {
+			st.woke = true
+			w.cfg.Staged.WakeFinisher()
+		}
 		return
 	}
 	w.dropStagedObjectManifest(path, job, "finished")
