@@ -382,6 +382,16 @@ func (f *ClusterFSM) StagedCompactionCount() int {
 	return len(f.staged)
 }
 
+// StagedCompactionFree returns how many more jobs this view of the manifest
+// would stage before refusing with CompactionFull (#2011). Every staged entry
+// counts, finalizing object jobs included, as applyStageCompaction counts
+// them.
+func (f *ClusterFSM) StagedCompactionFree() int {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return maxStagedCompactions - len(f.staged)
+}
+
 // FinalizingObjectUnder reports whether a committed object job's output is
 // under prefix (the read path's check, made on every query: no copies).
 func (f *ClusterFSM) FinalizingObjectUnder(prefix string) bool {

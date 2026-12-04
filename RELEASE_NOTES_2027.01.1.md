@@ -13,6 +13,34 @@
 - **Iceberg export maps `DATE` columns** to Iceberg `date`; a measurement holding one failed the whole export with `unsupported Arrow type for Iceberg export: date32`.
 
 Performance: imports of measurements without configured decimal columns take the same path as before (1M-row Parquet import, median of 5 alternating runs: 1.155 s before, 1.156 s after). With a configured column, the validation pass also reads and converts that column, and `DECIMAL` values take 16 bytes instead of 8: the same import with one configured column took 1.29 s instead of 1.13 s (+12 %) and allocated about 41 % more (848 MB instead of 600 MB per import), the cost of storing the column as `DECIMAL` instead of `DOUBLE`.
+## Fix: a large backlog of staged compactions drains instead of stalling ([#2011](https://github.com/Basekick-Labs/arc/issues/2011))
+
+On a cluster with compaction commit on, the cluster stages at most 1,024 compaction
+jobs at a time. A compactor holding many more staged jobs than that (a historical load
+of small files can make hundreds of thousands) stopped draining them: each poll walked
+every job with a Raft barrier per job and asked the cluster to stage every job that had
+no slot, each refusal (`compaction commit refused: full`) a Raft entry of its own. A
+pass over 412,000 jobs took hours and committed about 1,024, so the backlog would have
+taken about a month to drain, and commits reached the other nodes in bursts hours apart.
+
+Now each poll syncs the manifest once, finishes every job the cluster has staged or
+committed first, and asks for a slot only while the cluster has one free. Staged jobs
+are read from disk once, not on every poll. A waiting job that can no longer stage (an
+input a DELETE or retention removed, an object-store output past its 30-minute limit)
+is dropped while it waits; its inputs were never touched and a later cycle compacts
+them. The compactor starts no new compaction job while it holds 2,048 or more staged
+jobs. Under a cluster compaction pause, only jobs the cluster has staged are ended; the
+others wait for the pause to end. `GET /api/v1/compaction/stats` on the compactor
+gains `staged_backlog` (staged jobs on the node) and `staged_waiting_slot` (those that
+waited for a slot in the last pass).
+
+The change is local to the compactor: nothing replicated changes, and a compactor with
+it runs next to writers and readers without it.
+
+**If a compactor has a large staged backlog today:** setting
+`compaction.hourly_enabled = false` and `compaction.daily_enabled = false` (restart)
+stops new jobs while commits continue; keep `compaction.max_files_per_batch` at its
+default (30) or above, since every job is a staged commit.
 
 ## Fix: on a cluster, no node issues a token under a name another node's local token holds ([#1992](https://github.com/Basekick-Labs/arc/issues/1992))
 

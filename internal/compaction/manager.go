@@ -423,6 +423,11 @@ type Manager struct {
 	retiredAt     time.Time
 	inputLookup   InputLookup
 	locallyStaged func(path string) bool
+	// stagedBacklog: the watcher's count of local staged manifests
+	// (SetStagedBacklog, #2011); stagedBacklogLogged paces its log line.
+	stagedBacklog       func() int
+	stagedWaiting       func() int
+	stagedBacklogLogged atomic.Int64
 
 	// outputRetractor un-registers a legacy job's output from the cluster
 	// before crash recovery removes it (#1811); CompletionWatcher.RetractOutput.
@@ -1430,6 +1435,9 @@ func (m *Manager) compactPartition(ctx context.Context, candidate Candidate, att
 	)
 	jobID = boundJobID(jobID)
 	var stagedInputs map[string]StagedInput
+	if m.stagedBacklogFull() {
+		return nil
+	}
 	if staged, files, inputs := m.stagedCandidate(ctx, candidate); staged {
 		// One file is enough only for a settled day's hour-level file (#1774).
 		if len(files) < MinFilesPerBatch && !singleFileJob(candidate, files) {
@@ -3099,6 +3107,14 @@ func (m *Manager) Stats() map[string]interface{} {
 			"skipped_too_wide":    m.lastCycle.SkippedTooWide,
 		},
 		"partitions_too_wide": m.tooWide.memoized(m.TooWideSettings()),
+	}
+	// The staged backlog (#2011): staged jobs on this node, and those waiting
+	// for a slot in the cluster. Atomic loads in the watcher; no lock there.
+	if m.stagedBacklog != nil {
+		stats["staged_backlog"] = m.stagedBacklog()
+	}
+	if m.stagedWaiting != nil {
+		stats["staged_waiting_slot"] = m.stagedWaiting()
 	}
 
 	// Add recent jobs (last 10). Copied into fresh storage rather than handed
