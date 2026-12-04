@@ -2,6 +2,32 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Fix: on an object store, a compaction is reported finished only once it is ([#2015](https://github.com/Basekick-Labs/arc/issues/2015))
+
+On a cluster whose storage is an object store, a compactor that is not the Raft
+leader commits a compaction on the leader, and its own view of the manifest takes
+the commit a moment later. It read that view straight after the commit, still saw
+the job waiting to commit, and took it for finished: it removed the job's record,
+logged "Compaction committed" and ran the steps meant for the end of the job,
+among them the Iceberg export's catch-up for the measurement (#1722), before the
+finisher had copied the output into place. The Iceberg table then lagged until its
+next periodic reconcile.
+
+Now the compactor reads the job's state on its next pass, once its view holds the
+commit, and runs those steps when the finisher has ended the job. The finisher is
+woken at that point too; before, its wake-up came before the compactor's view held
+the commit, and the job waited for the finisher's next timed pass (up to 15 s). A
+committed job whose post-commit steps had not run when it ended runs them before
+its record is removed, unless the finisher reverted it; a reverted job is logged as
+such, not as committed.
+
+An object-store job's stage now counts against the free staged slots of the
+compactor's pass (#2011), as a local job's does.
+
+The sweep that removes staged objects no job owns now syncs the manifest once per
+sweep (when any object is old enough to be a candidate) rather than once per
+object, and stops if the node is no longer the Raft leader.
+
 ## Fix: a large backlog of staged compactions drains instead of stalling ([#2011](https://github.com/Basekick-Labs/arc/issues/2011))
 
 On a cluster with compaction commit on, the cluster stages at most 1,024 compaction

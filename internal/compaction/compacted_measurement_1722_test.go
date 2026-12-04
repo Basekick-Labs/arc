@@ -71,7 +71,8 @@ func TestObjectStagedJobReportsItsMeasurementWhenFinished(t *testing.T) {
 	r := newObjectStagedRig(t, time.Now())
 	rec := &settledRecorder{}
 	r.w.SetStagedSettled(rec.record)
-	r.poll()
+	r.poll() // staged and committed
+	r.poll() // the view holds the commit: finalizing, observers run
 	if len(r.committed) != 1 || len(rec.got) != 0 {
 		t.Fatalf("committed %d, reported %v: want committed and not yet reported", len(r.committed), rec.got)
 	}

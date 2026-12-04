@@ -94,6 +94,7 @@ func (c *capCluster) OwnStaged() []string {
 	sort.Strings(out)
 	return out
 }
+func (c *capCluster) WakeFinisher()   {}
 func (c *capCluster) StagedFree() int { return c.cap - len(c.staged) - c.stolen }
 
 type backlogRig struct {
