@@ -86,9 +86,12 @@ func TemporalTypeName(t arrow.DataType) string {
 	return t.String()
 }
 
+// fieldTypes is the registrar that knows stored field types, or nil. It
+// answers with query.stable_schema off too: the DATE and TIMESTAMP columns
+// an anchor records keep their types whatever the query side uses.
 func (b *ArrowBuffer) fieldTypes() fieldTypesSource {
 	src, ok := b.fieldSchema.(fieldTypesSource)
-	if !ok || src == nil || !src.Enabled() {
+	if !ok || src == nil {
 		return nil
 	}
 	return src
@@ -214,7 +217,7 @@ var (
 // than being converted. Nothing is published on an error.
 func (b *ArrowBuffer) DeclareNativeColumns(ctx context.Context, database, measurement string, cols map[string]arrow.DataType) error {
 	src := b.fieldTypes()
-	if src == nil {
+	if src == nil || !src.Enabled() {
 		return fmt.Errorf("%w: types=native needs the field schema registry (query.stable_schema)", ErrNativeTypesUnavailable)
 	}
 	if len(cols) == 0 {
@@ -261,7 +264,10 @@ func (b *ArrowBuffer) DeclareNativeColumns(ctx context.Context, database, measur
 	if todo, err = check(true); err != nil || len(todo) == 0 {
 		return err
 	}
-	fields := make([]arrow.Field, 0, len(todo))
+	// time first, as every file has it, so the anchor (and SELECT *) keeps
+	// time as the first column of a measurement this import creates.
+	fields := make([]arrow.Field, 0, len(todo)+1)
+	fields = append(fields, arrow.Field{Name: "time", Type: arrow.FixedWidthTypes.Timestamp_us, Nullable: true})
 	for _, name := range names {
 		if t, ok := todo[name]; ok {
 			fields = append(fields, arrow.Field{Name: name, Type: t, Nullable: true})

@@ -9,9 +9,12 @@ import (
 // KnownFieldTypes is the measurement's registered field types by name
 // (#2013). Same contract as KnownTextBinaryColumns: no I/O, no entry lock,
 // never creates an entry; nil when the anchor is not in memory. The map is
-// shared; callers must not modify it.
+// shared; callers must not modify it. Unlike the query side it answers with
+// the feature off (query.stable_schema=false) too: a stored anchor still
+// records the DATE and TIMESTAMP columns a types=native import made, and
+// ingest must keep writing them with those types.
 func (r *Registry) KnownFieldTypes(database, measurement string) map[string]arrow.DataType {
-	if !r.Enabled() {
+	if r == nil {
 		return nil
 	}
 	r.mu.RLock()
@@ -31,11 +34,11 @@ func (r *Registry) KnownFieldTypes(database, measurement string) map[string]arro
 // must keep. The stored anchor is read (I/O) the first time a process asks
 // for a measurement, the read the flush's own EnsureFile would make; later
 // calls answer from memory without the entry's lock. known is false when
-// the registry is off or the read failed: the caller then has no stored
-// types to go by. The map (nil for a measurement without an anchor) is
-// shared; callers must not modify it.
+// the read failed: the caller then has no stored types to go by. Answers
+// with the feature off too (see KnownFieldTypes). The map (nil for a
+// measurement without an anchor) is shared; callers must not modify it.
 func (r *Registry) FieldTypes(ctx context.Context, database, measurement string) (types map[string]arrow.DataType, known bool) {
-	if !r.Enabled() {
+	if r == nil {
 		return nil, false
 	}
 	r.mu.RLock()
