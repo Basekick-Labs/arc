@@ -28,9 +28,11 @@ func (s stagedCommitter) InputUnlink(ctx context.Context, path string) compactio
 }
 
 func (c *Coordinator) stagedInputUnlink(ctx context.Context, path string) compaction.InputUnlinkDecision {
-	// The job's participant (SweepLocal) or, on a node that does not record
-	// it, rehomeEndedUnlink at the job's end removes it; deferRehomeUnlink
-	// keeps the delete workers off it the same way.
+	// The job's participant (settleEndedLocal) or, on a node that does not
+	// record it, rehomeEndedUnlink at the job's end removes it. Broader than
+	// deferRehomeUnlink, which holds a delete for its rehome: reason or a
+	// path this node records: here any path a live job owns is kept, outputs
+	// too; the manifest delete's own unlink still runs through the workers.
 	if c.rehomeOwnsLocal(path) {
 		return compaction.InputKept
 	}
@@ -41,8 +43,10 @@ func (c *Coordinator) stagedInputUnlink(ctx context.Context, path string) compac
 		// What rederiveRewriteUnlinks does for a copy a restart left
 		// behind: tracked for reads, and queued with the rewrite's reason,
 		// so deferRewriteUnlink parks it until the rewrite lands. A crash
-		// before then is covered by that same rederive: the journal still
-		// records the copy, and the rule below is its rule.
+		// before then is covered by that same rederive, by the rule below,
+		// for a copy the journal records (a registered input this node
+		// held normally is; the delete workers' own wait relies on the
+		// same).
 		c.noteLocalDeleted(path, deleteRewriteReason)
 		c.enqueueLocalDelete(path, deleteRewriteReason)
 		return compaction.InputQueued

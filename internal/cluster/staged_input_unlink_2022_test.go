@@ -2,6 +2,9 @@ package cluster
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -132,5 +135,64 @@ func TestStagedInputUnlinkKeepsARehomeSource2022(t *testing.T) {
 	c.SetRehomeLocalSources(func(p string) bool { return p == other })
 	if got := sc.InputUnlink(ctx, other); got != compaction.InputKept {
 		t.Fatalf("a recorded job's source: %v, want Kept", got)
+	}
+}
+
+// Without the stale-local journal (cluster.replication_catchup_enabled off,
+// or before it opens) a queued unlink could not be found again after a
+// restart, and the delete workers do not hold a rewrite's old file either:
+// the compactor removes it, nothing is queued.
+func TestStagedInputUnlinkNeedsTheJournal2022(t *testing.T) {
+	r := newRewriteUnlinkRig(t)
+	startedDeleteWorkers(r.c)
+	r.c.stale.seen.Store(nil)
+	if got := r.c.StagedCommitter().InputUnlink(context.Background(), r.old); got != compaction.InputDeleteHere {
+		t.Fatalf("no journal: %v, want DeleteHere", got)
+	}
+	if got := r.pending(); len(got) != 0 {
+		t.Fatalf("queued %v", got)
+	}
+}
+
+// The route #2022 names for a DELETE: a local job is staged, a DELETE then
+// rewrites one of its inputs (the FSM fences only re-home and finalizing
+// object jobs' paths), its commit is refused, and the input the watcher
+// would unlink on the abort is held for the rewrite instead.
+func TestStagedJobInputRewrittenByADeleteIsQueued2022(t *testing.T) {
+	r := newRewriteUnlinkRig(t)
+	startedDeleteWorkers(r.c)
+	sc := r.c.StagedCommitter()
+	ctx := context.Background()
+	job := r.job("j1")
+	if out, err := sc.Stage(ctx, job); out != compaction.StagedOK {
+		t.Fatalf("stage: %v %v", out, err)
+	}
+	in := job.Inputs[0]
+	rw := stHour + "j1-a_rewrite_7.parquet"
+	body := "the rows the DELETE kept"
+	sum := sha256.Sum256([]byte(body))
+	reg, _ := json.Marshal(raft.RegisterFilePayload{File: raft.FileEntry{Path: rw, SHA256: hex.EncodeToString(sum[:]),
+		SizeBytes: int64(len(body)), Database: "testdb", Measurement: "cpu", OriginNodeID: "writer-1", Tier: "hot",
+		CreatedAt: time.Now()}, InheritFrom: in.Path, InheritSHA: in.SHA256})
+	del, _ := json.Marshal(raft.DeleteFilePayload{Path: in.Path, Reason: deleteRewriteReason, ExpectSHA: in.SHA256})
+	if err := r.c.BatchFileOpsInManifest([]raft.BatchFileOp{{Type: raft.CommandRegisterFile, Payload: reg},
+		{Type: raft.CommandDeleteFile, Payload: del}}); err != nil {
+		t.Fatalf("the DELETE's manifest batch was refused: %v", err)
+	}
+	r.held("j1", "reader-1", job.Output.SHA256)
+	if out, _ := sc.Commit(ctx, job); out == compaction.StagedOK || out == compaction.StagedCommitted {
+		t.Fatalf("a job whose input a DELETE rewrote committed: %v", out)
+	}
+	if err := sc.Abort(ctx, job.JobID, "commit refused"); err != nil {
+		t.Fatal(err)
+	}
+	if sc.Registered(in.Path) {
+		t.Fatal("the rewritten input is still registered")
+	}
+	if got := sc.InputUnlink(ctx, in.Path); got != compaction.InputQueued {
+		t.Fatalf("%v, want Queued (its rewrite is not on this node)", got)
+	}
+	if !r.exists(in.Path) {
+		t.Fatal("the old file is gone before its rewrite arrived")
 	}
 }

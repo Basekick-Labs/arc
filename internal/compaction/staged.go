@@ -94,7 +94,8 @@ const (
 	// that has not let go of its source here); the watcher leaves it.
 	InputKept
 	// InputQueued: the unlink was handed to the cluster's delete workers,
-	// with the hold its removal needs and a record that survives a restart.
+	// with the hold its removal needs; after a restart the stale-local
+	// journal finds the copy again.
 	InputQueued
 )
 
