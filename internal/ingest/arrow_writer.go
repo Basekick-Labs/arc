@@ -4978,8 +4978,8 @@ func decimalExponentShortcut(v string, scale int32) (handled bool, err error) {
 // digits as an integer, and refuses the value outright outside that range
 // (math/big floatconv.go). bitlen(M) is bounded from the count of
 // significant digits; only an exponent within those few bits of a limit
-// needs the exact bitlen, computed when the mantissa is short enough to be
-// cheap, otherwise the value is left to FromString as before.
+// needs the exact bitlen, from a big.Int (linear in the mantissa's length,
+// far cheaper than FromString's big.Float there).
 func parsedExponentInRange(m, e string) bool {
 	exp, err := strconv.ParseInt(e, 10, 64)
 	if err != nil || exp < -(1<<40) || exp > 1<<40 {
