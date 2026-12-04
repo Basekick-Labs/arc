@@ -2,6 +2,8 @@ package cluster
 
 import (
 	"context"
+	"strings"
+	"time"
 
 	"github.com/basekick-labs/arc/internal/compaction"
 )
@@ -19,6 +21,9 @@ import (
 //     this node reads neither (rewrite_unlink.go). A DELETE can rewrite the
 //     input of a waiting job, and of a staged local job (only re-home and
 //     finalizing object jobs fence a path), whose commit is then refused.
+//   - an input another compaction job committed, kept while this node's
+//     copy of that job's output is not in place yet (#2024; see
+//     compactionInputAwaitsOutput).
 //
 // The watcher still removes everything else itself, before the job's
 // manifest, so a failed removal is retried with the job and a crash does not
@@ -39,6 +44,11 @@ func (c *Coordinator) stagedInputUnlink(ctx context.Context, path string) compac
 	if p := c.rehomeLocalSources.Load(); p != nil && (*p)(path) {
 		return compaction.InputKept
 	}
+	// Another compaction job committed it, and the delete workers still
+	// hold its unlink for that job's output (#2024).
+	if c.compactionInputAwaitsOutput(ctx, path) {
+		return compaction.InputKept
+	}
 	if c.rewriteUnlinkWaits(ctx, path) && c.deleteWorkersStarted() {
 		// What rederiveRewriteUnlinks does for a copy a restart left
 		// behind: tracked for reads, and queued with the rewrite's reason,
@@ -52,6 +62,45 @@ func (c *Coordinator) stagedInputUnlink(ctx context.Context, path string) compac
 		return compaction.InputQueued
 	}
 	return compaction.InputDeleteHere
+}
+
+// compactionInputAwaitsOutput reports whether the delete workers are still
+// holding path's unlink for another compaction job J's output (#2024): this
+// process recorded its manifest delete as J's (the FSM delete callback, which
+// queued the unlink with that reason too), and the worker's own hold,
+// waitStagedAdoption, still applies: this node keeps J's staged directory
+// (its copy of the output, not yet moved into place) and J's wait has not
+// run out. Until the output is here, this node's reads count the input
+// (localDeleteExcludable); unlinking it first would leave them with neither.
+//
+// It asks only what the worker asks, so a hold that has lapsed for the
+// worker (no staged copy here, the wait over, an unlink that failed after
+// it) lapses here too, and the job removes the input itself as before.
+// Like Queued it needs the stale-local journal: the job's record is removed
+// before the worker's unlink, and a crash in between leaves the input on
+// disk, unlisted and read next to J's output, until the stale-local sweep
+// removes it. After a restart the record of the delete may be gone, and the
+// job removes the input, as before.
+func (c *Coordinator) compactionInputAwaitsOutput(ctx context.Context, path string) bool {
+	if c.storage == nil || !c.rewriteJournalRunning() {
+		return false
+	}
+	c.open.mu.Lock()
+	cur := c.open.localDeleted[path]
+	var reason string
+	if cur != nil {
+		reason = cur.reason
+	}
+	c.open.mu.Unlock()
+	job, ok := strings.CutPrefix(reason, "compaction:")
+	if !ok || job == "" {
+		return false
+	}
+	if v, ok := c.staged.waitUntil.Load(job); ok && !time.Now().Before(v.(time.Time)) {
+		return false
+	}
+	held, err := c.storage.Exists(ctx, compaction.StagedJobDir(job))
+	return err == nil && held
 }
 
 // rewriteUnlinkWaits reports whether path is a DELETE rewrite's old file
