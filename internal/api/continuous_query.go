@@ -9,9 +9,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
+
+	duckdb "github.com/duckdb/duckdb-go/v2"
 
 	"github.com/basekick-labs/arc/internal/auth"
 	"github.com/basekick-labs/arc/internal/config"
@@ -2122,7 +2125,7 @@ func scanCQRecords(rows *sql.Rows) ([]map[string]interface{}, error) {
 			if uuidCol[i] {
 				values[i] = cqUUIDText(values[i])
 			}
-			record[col] = values[i]
+			record[col] = cqStorableValue(values[i])
 		}
 		records = append(records, record)
 	}
@@ -2132,4 +2135,31 @@ func scanCQRecords(rows *sql.Rows) ([]map[string]interface{}, error) {
 	}
 
 	return records, nil
+}
+
+// cqStorableValue turns a result value the write pipeline has no column type
+// for into the one it stores for that kind elsewhere: a DECIMAL result
+// (duckdb.Decimal) into a float64 and a DATE or TIMESTAMP result (time.Time)
+// into epoch microseconds, as an imported timestamp is stored (the time
+// column's own conversion then sees an int64). Before, a
+// continuous query aggregating such a column failed to write ("unsupported
+// column type ... duckdb.Decimal" / "time.Time"), e.g. sum() over a column
+// ingest.decimal_columns declares (#2013). The decimal goes through its
+// exact decimal string, which strconv.ParseFloat rounds correctly. Every
+// other value is returned as it is.
+func cqStorableValue(v interface{}) interface{} {
+	switch t := v.(type) {
+	case duckdb.Decimal:
+		if t.Value == nil {
+			return nil
+		}
+		f, err := strconv.ParseFloat(t.String(), 64)
+		if err != nil {
+			return t.Float64()
+		}
+		return f
+	case time.Time:
+		return t.UnixMicro()
+	}
+	return v
 }

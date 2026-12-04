@@ -35,6 +35,7 @@ import (
 //	BINARY (msgpack bin, #440)    -> binary
 //	BOOL                          -> boolean
 //	DECIMAL128(p,s)               -> decimal(p,s)
+//	DATE32                        -> date
 func SchemaFromParquet(localPath string) (ArcSchema, error) {
 	f, err := os.Open(localPath)
 	if err != nil {
@@ -430,6 +431,10 @@ func arrowToIceberg(t arrow.DataType) (iceberg.Type, error) {
 		return iceberg.TimestampType{}, nil
 	case *arrow.Decimal128Type:
 		return iceberg.DecimalTypeOf(int(dt.Precision), int(dt.Scale)), nil
+	case *arrow.Date32Type:
+		// A DATE column (days since the epoch), e.g. from a Parquet file
+		// placed in the measurement; Iceberg's date is the same encoding.
+		return iceberg.DateType{}, nil
 	default:
 		return nil, fmt.Errorf("unsupported Arrow type for Iceberg export: %s", t)
 	}

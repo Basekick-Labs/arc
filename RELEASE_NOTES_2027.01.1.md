@@ -2,6 +2,18 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Fix: Parquet import takes a `DATE` time column and keeps `ingest.decimal_columns` as `DECIMAL` ([#2012](https://github.com/Basekick-Labs/arc/issues/2012), [#2013](https://github.com/Basekick-Labs/arc/issues/2013))
+
+**Who is affected:** Parquet imports (`POST /api/v1/import/parquet`) of files with `DATE` columns, deployments with `ingest.decimal_columns`, and continuous queries over `DECIMAL`, `DATE` or `TIMESTAMP` columns.
+
+- **A `DATE` time column imports.** `time_column` may now name a `DATE` (Parquet `DATE`, Arrow `date32`/`date64`) column; each row is stored at midnight UTC of its day. Before, the file was refused with `unsupported time column arrow type date32`.
+- **A `DATE` value column is still refused**, now with an error that says so: `422 unsupported parquet column "shipdate": DATE columns cannot be imported yet, except as the time column`. Storing `DATE` values (and keeping `TIMESTAMP` and `DECIMAL` value columns as those types) is planned for a later release.
+- **`ingest.decimal_columns` is honoured by the Parquet import.** A column the configuration declares as `DECIMAL(p,s)` for the measurement is stored as `DECIMAL(p,s)`, as line protocol and MessagePack store it: a `DECIMAL` of another scale is rescaled without loss, integers, floats and decimal strings convert as line protocol converts them. Before, the import wrote that column as `DOUBLE`, and because a column that is `DECIMAL` in some files and `DOUBLE` in others reads as `DOUBLE`, every row of the column, the ones line protocol wrote included, read as `DOUBLE` from then on; compaction then made it permanent. A value the spec cannot hold (more decimal places or digits than the spec, a string that is not a number, a column of another type such as a timestamp) refuses the import with `400` naming the column and row, before anything is written. Columns without a spec import as before (`DECIMAL` as `DOUBLE`).
+- **Continuous queries over `DECIMAL`, `DATE` and `TIMESTAMP` columns write their results.** A `DECIMAL` result is written as `DOUBLE` (the correctly rounded value) and a `DATE` or `TIMESTAMP` result as `BIGINT` epoch microseconds. Before, the run failed with `unsupported column type for '<column>': duckdb.Decimal` (or `time.Time`), for example `sum()` over a column `ingest.decimal_columns` declares.
+- **Iceberg export maps `DATE` columns** to Iceberg `date`; a measurement holding one failed the whole export with `unsupported Arrow type for Iceberg export: date32`.
+
+Performance: the import's validation pass also reads the columns `ingest.decimal_columns` declares, to refuse a value before anything is written; imports without such columns read and convert as before.
+
 ## Fix: on a cluster, no node issues a token under a name another node's local token holds ([#1992](https://github.com/Basekick-Labs/arc/issues/1992))
 
 **Who is affected:** clusters where some nodes hold tokens the cluster does not manage (`"node_local": true`), typically nodes that ran standalone before joining.

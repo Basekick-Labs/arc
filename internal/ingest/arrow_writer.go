@@ -2193,6 +2193,14 @@ func (b *ArrowBuffer) getDecimalColumns(measurement string) map[string]config.De
 	return b.defaultDecimalConfig
 }
 
+// DecimalColumns is the measurement's configured decimal columns
+// (ingest.decimal_columns, else the defaults), nil when none. The map is
+// shared and parsed once in NewArrowBuffer; callers must not modify it. The
+// Parquet import uses it to store those columns at their spec (#2013).
+func (b *ArrowBuffer) DecimalColumns(measurement string) map[string]config.DecimalSpec {
+	return b.getDecimalColumns(measurement)
+}
+
 // HasDecimalColumns reports whether ANY measurement has decimal columns
 // configured. The typed msgpack decode path is disabled entirely on such
 // deployments: decimal conversion is config-driven and happens inside

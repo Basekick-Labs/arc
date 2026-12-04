@@ -607,10 +607,16 @@ func (h *ImportHandler) importParquet(ctx fiberContext, database, measurement st
 	if herr != nil {
 		return nil, herr
 	}
+	if derr := dateValueColumnError(schema, opts.timeColumn); derr != nil {
+		return nil, derr
+	}
 	binaryKinds, berr := parquetBinaryKinds(fr, schema, h.arrowBuffer.KnownTextBinaryColumns(database, measurement))
 	if berr != nil {
 		return nil, berr
 	}
+	// Columns ingest.decimal_columns declares are stored at their spec, as
+	// line protocol stores them (#2013); checked in the validation pass.
+	decimalSpecs := importDecimalSpecs(schema, opts.timeColumn, h.arrowBuffer.DecimalColumns(measurement))
 	var undecided []string
 	for name, kind := range binaryKinds {
 		if kind == binaryUndecided {
@@ -644,6 +650,16 @@ func (h *ImportHandler) importParquet(ctx fiberContext, database, measurement st
 				break
 			}
 		}
+		for name := range decimalSpecs {
+			if readCols == nil {
+				break
+			}
+			if l := md.Schema.ColumnIndexByName(name); l >= 0 {
+				readCols = append(readCols, l)
+			} else {
+				readCols = nil // read everything
+			}
+		}
 	}
 	nonText := map[string]bool{}
 	var stats importStats
@@ -657,6 +673,18 @@ func (h *ImportHandler) importParquet(ctx fiberContext, database, measurement st
 			return &importError{StatusCode: fiber.StatusBadRequest, Message: fmt.Sprintf("failed to parse time column %q", opts.timeColumn), Err: err}
 		}
 		stats.add(tm)
+		for name, spec := range decimalSpecs {
+			ci := rec.Schema().FieldIndices(name)
+			if len(ci) == 0 {
+				continue
+			}
+			col := arrow.NewColumnFromArr(rec.Schema().Field(ci[0]), rec.Column(ci[0]))
+			_, _, err := decimalColumnToTyped(&col, spec)
+			col.Release()
+			if err != nil {
+				return decimalImportError(name, spec, fmt.Errorf("in the %d rows from row %d (row numbers below count from there): %w", rec.NumRows(), firstRow+1, err))
+			}
+		}
 		for _, name := range undecided {
 			if nonText[name] {
 				continue
@@ -706,7 +734,9 @@ func (h *ImportHandler) importParquet(ctx fiberContext, database, measurement st
 			var vals interface{}
 			var valid []bool
 			var conv error
-			if kind, ok := binaryKinds[name]; ok {
+			if spec, ok := decimalSpecs[name]; ok {
+				vals, valid, conv = decimalColumnToTyped(&col, spec) // checked by the validation pass
+			} else if kind, ok := binaryKinds[name]; ok {
 				vals, valid, conv = binaryColumnToTyped(&col, kind)
 			} else {
 				vals, valid, conv = arrowColumnToTyped(&col)
@@ -1329,6 +1359,31 @@ func parquetColumnToTimeMicros(col *arrow.Column, timeFormat string) ([]int64, e
 				}
 				out = append(out, arrowTimestampToMicros(int64(a.Value(i)), unit))
 			}
+		case *array.Date32:
+			// A DATE time column (#2012): midnight UTC of the day, whatever
+			// time_format says (the type states the unit).
+			for i := 0; i < a.Len(); i++ {
+				if a.IsNull(i) {
+					return nil, fmt.Errorf("null value in time column at row %d", len(out)+1)
+				}
+				d := int64(a.Value(i))
+				if d > maxDateDays || d < -maxDateDays {
+					return nil, fmt.Errorf("time value out of range at row %d", len(out)+1)
+				}
+				out = append(out, d*microsPerDay)
+			}
+		case *array.Date64:
+			// Milliseconds since the epoch, a whole day by the Arrow spec.
+			for i := 0; i < a.Len(); i++ {
+				if a.IsNull(i) {
+					return nil, fmt.Errorf("null value in time column at row %d", len(out)+1)
+				}
+				ms := int64(a.Value(i))
+				if ms > math.MaxInt64/1_000 || ms < math.MinInt64/1_000 {
+					return nil, fmt.Errorf("time value out of range at row %d", len(out)+1)
+				}
+				out = append(out, ms*1_000)
+			}
 		case *array.Int64:
 			for i := 0; i < a.Len(); i++ {
 				if a.IsNull(i) {
@@ -1476,6 +1531,12 @@ func floatTimeToMicros(f float64, timeFormat string) int64 {
 	}
 	return epochToMicros(f, timeFormat)
 }
+
+// microsPerDay converts a DATE (days since the epoch) to epoch microseconds.
+const microsPerDay = 86_400 * 1_000_000
+
+// maxDateDays is the largest day count whose microseconds fit an int64.
+const maxDateDays = math.MaxInt64 / microsPerDay
 
 func arrowTimestampToMicros(v int64, unit arrow.TimeUnit) int64 {
 	switch unit {
