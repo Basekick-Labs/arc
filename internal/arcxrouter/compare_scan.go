@@ -19,6 +19,7 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	duckdb "github.com/duckdb/duckdb-go/v2"
 )
 
 // scanRow is one result row rendered as name=value cells, sorted by column name so
@@ -140,6 +141,15 @@ func arcxCell(col arrow.Array, row int) (string, error) {
 	case *array.Timestamp:
 		// µs epoch → canonical integer (the DuckDB side normalizes time.Time to µs).
 		return fmt.Sprintf("%d", int64(a.Value(row))), nil
+	case *array.Date32:
+		// Days → µs epoch of midnight UTC: the DuckDB side scans a DATE as a
+		// time.Time at midnight and renders it in µs, as for timestamps.
+		return fmt.Sprintf("%d", int64(a.Value(row))*86_400_000_000), nil
+	case *array.Decimal128:
+		// The DuckDB side scans a DECIMAL as duckdb.Decimal and renders it
+		// with its String form (trailing zeros trimmed); render ours the same.
+		dt := a.DataType().(*arrow.Decimal128Type)
+		return duckdb.Decimal{Width: uint8(dt.Precision), Scale: uint8(dt.Scale), Value: a.Value(row).BigInt()}.String(), nil
 	default:
 		return "", fmt.Errorf("unhandled arcx column type %T", col)
 	}

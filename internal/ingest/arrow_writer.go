@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"slices"
 	"sort"
 	"strconv"
@@ -2193,6 +2194,14 @@ func (b *ArrowBuffer) getDecimalColumns(measurement string) map[string]config.De
 	return b.defaultDecimalConfig
 }
 
+// DecimalColumns is the measurement's configured decimal columns
+// (ingest.decimal_columns, else the defaults), nil when none. The map is
+// shared and parsed once in NewArrowBuffer; callers must not modify it. The
+// Parquet import uses it to store those columns at their spec (#2013).
+func (b *ArrowBuffer) DecimalColumns(measurement string) map[string]config.DecimalSpec {
+	return b.getDecimalColumns(measurement)
+}
+
 // HasDecimalColumns reports whether ANY measurement has decimal columns
 // configured. The typed msgpack decode path is disabled entirely on such
 // deployments: decimal conversion is config-driven and happens inside
@@ -3787,7 +3796,24 @@ func (b *ArrowBuffer) writeColumnarInternalWithWALCopy(ctx context.Context, data
 	// fast paths). Before the WAL append, not after it: a value the
 	// conversion refuses (a column of mixed types) refuses the write, and an
 	// entry appended first would be replayed at the next start (#1438).
-	typedColumns, numRecords, err := b.convertColumnsToTyped(record.Measurement, record.Columns)
+	// A replayed entry (skipWAL; WriteColumnarDirectNoWAL also passes it but
+	// has no production caller) was accepted where it was written: a NaN or
+	// an infinity in a declared decimal column is stored as NULL instead of
+	// failing the entry and the rows after it (#2013); a live write is
+	// refused for it. Any other value the column cannot hold still fails the
+	// entry, as before.
+	var typedColumns *TypedColumnBatch
+	var numRecords int
+	var err error
+	if skipWAL {
+		var nulled map[string]int
+		typedColumns, numRecords, nulled, err = b.convertColumnsToTypedReplay(record.Measurement, record.Columns)
+		if err == nil && len(nulled) > 0 {
+			b.logReplayDecimalNulls(database, record.Measurement, nulled)
+		}
+	} else {
+		typedColumns, numRecords, err = b.convertColumnsToTyped(record.Measurement, record.Columns)
+	}
 	if err != nil {
 		return fmt.Errorf("%w: measurement %q: %v", ErrUnstorableColumnValue, record.Measurement, err)
 	}
@@ -4556,6 +4582,33 @@ func encodeTypedWALRows(database, measurement string, batch *TypedColumnBatch, n
 // Columns with no nil values have no entry in Validity (all valid).
 // ZERO-COPY OPTIMIZATION: Try bulk type assertion first before element-by-element conversion
 func (b *ArrowBuffer) convertColumnsToTyped(measurement string, columns map[string][]interface{}) (*TypedColumnBatch, int, error) {
+	batch, n, _, err := b.convertColumnsToTypedMode(measurement, columns, false)
+	return batch, n, err
+}
+
+// convertColumnsToTypedReplay is convertColumnsToTyped for a replayed entry
+// (WAL recovery, a claimed or republished stream record): a NaN or an infinity in a column ingest.decimal_columns
+// declares is stored as NULL instead of failing the entry, and nulled maps
+// each such column to the number of values nulled. Such a value is one no
+// DECIMAL can hold: a NaN a release before #2013 accepted, or a string
+// infinity v26.09.x appended to the WAL before converting, must not stop the
+// replay of the rows after it (#2013). Unlike the #440/#1509 replay
+// exemptions, which keep the data, this changes it; like the #1342 replay
+// column drop, it is logged at Error. Every other refusal (a value the spec
+// cannot hold, a non-numeric string, a spec added after the entry was
+// written) fails the entry as before, so its bytes stay in the WAL for a
+// retry or the .wal.failed quarantine; a stream record that fails stays
+// unreplayable: left to its origin by a claimant (claimant.go), its rows
+// parked by a republish (republish.go). A stream record holding a
+// NaN, which main converted and published as a meaningless decimal, is
+// published with NULL; its log line, like the #1342 one beside it, counts
+// every row of the record, before Keep.
+func (b *ArrowBuffer) convertColumnsToTypedReplay(measurement string, columns map[string][]interface{}) (*TypedColumnBatch, int, map[string]int, error) {
+	return b.convertColumnsToTypedMode(measurement, columns, true)
+}
+
+func (b *ArrowBuffer) convertColumnsToTypedMode(measurement string, columns map[string][]interface{}, replay bool) (*TypedColumnBatch, int, map[string]int, error) {
+	var nulled map[string]int
 	typed := make(map[string]interface{})
 	validity := make(map[string][]bool)
 	var numRecords int
@@ -4576,9 +4629,15 @@ func (b *ArrowBuffer) convertColumnsToTyped(measurement string, columns map[stri
 		// Check if this column is declared as decimal — override normal type inference
 		if decimalCols != nil {
 			if spec, isDecimal := decimalCols[name]; isDecimal {
-				arr, valid, err := convertToDecimal128Slice(col, spec.Precision, spec.Scale)
+				arr, valid, n, err := convertToDecimal128Slice(col, spec.Precision, spec.Scale, replay)
 				if err != nil {
-					return nil, 0, fmt.Errorf("decimal conversion error in column '%s': %w", name, err)
+					return nil, 0, nil, fmt.Errorf("decimal conversion error in column '%s': %w", name, err)
+				}
+				if n > 0 {
+					if nulled == nil {
+						nulled = make(map[string]int)
+					}
+					nulled[name] = n
 				}
 				typed[name] = arr
 				if valid != nil {
@@ -4611,7 +4670,7 @@ func (b *ArrowBuffer) convertColumnsToTyped(measurement string, columns map[stri
 			// function is the chokepoint every typed write passes through, so
 			// the guard belongs here too.
 			if name == "time" {
-				return nil, 0, fmt.Errorf("time column contains only null values in measurement '%s' (writer must send an integer/float timestamp)", measurement)
+				return nil, 0, nil, fmt.Errorf("time column contains only null values in measurement '%s' (writer must send an integer/float timestamp)", measurement)
 			}
 
 			arr := make([]string, len(col))
@@ -4632,7 +4691,7 @@ func (b *ArrowBuffer) convertColumnsToTyped(measurement string, columns map[stri
 		// non-numeric time so the bad writer is surfaced loudly at ingest.
 		if name == "time" {
 			if _, ok := firstVal.(string); ok {
-				return nil, 0, fmt.Errorf("time column must be numeric epoch, got string in measurement '%s' (writer must send an integer/float timestamp, not a string)", measurement)
+				return nil, 0, nil, fmt.Errorf("time column must be numeric epoch, got string in measurement '%s' (writer must send an integer/float timestamp, not a string)", measurement)
 			}
 			arr := make([]int64, len(col))
 			for i, v := range col {
@@ -4648,11 +4707,11 @@ func (b *ArrowBuffer) convertColumnsToTyped(measurement string, columns map[stri
 				// (no validity check), so a nil would become 0 and silently
 				// route the record to the 1970-01-01 partition.
 				if v == nil {
-					return nil, 0, fmt.Errorf("time column cannot contain null values in measurement '%s'", measurement)
+					return nil, 0, nil, fmt.Errorf("time column cannot contain null values in measurement '%s'", measurement)
 				}
 				ts, ok := toInt64(v)
 				if !ok {
-					return nil, 0, fmt.Errorf("time column value %T not convertible to int64 in measurement '%s'", v, measurement)
+					return nil, 0, nil, fmt.Errorf("time column value %T not convertible to int64 in measurement '%s'", v, measurement)
 				}
 				arr[i] = ts
 			}
@@ -4680,7 +4739,7 @@ func (b *ArrowBuffer) convertColumnsToTyped(measurement string, columns map[stri
 				valid[i] = true
 				val, ok := toInt64(v)
 				if !ok {
-					return nil, 0, fmt.Errorf("cannot convert %T to int64 in column '%s'", v, name)
+					return nil, 0, nil, fmt.Errorf("cannot convert %T to int64 in column '%s'", v, name)
 				}
 				arr[i] = val
 			}
@@ -4705,7 +4764,7 @@ func (b *ArrowBuffer) convertColumnsToTyped(measurement string, columns map[stri
 				valid[i] = true
 				val, ok := toFloat64(v)
 				if !ok {
-					return nil, 0, fmt.Errorf("cannot convert %T to float64 in column '%s'", v, name)
+					return nil, 0, nil, fmt.Errorf("cannot convert %T to float64 in column '%s'", v, name)
 				}
 				arr[i] = val
 			}
@@ -4733,7 +4792,7 @@ func (b *ArrowBuffer) convertColumnsToTyped(measurement string, columns map[stri
 
 				value, ok := v.([]byte)
 				if !ok {
-					return nil, 0, fmt.Errorf(
+					return nil, 0, nil, fmt.Errorf(
 						"unexpected type in binary column '%s': %T",
 						name, v,
 					)
@@ -4766,7 +4825,7 @@ func (b *ArrowBuffer) convertColumnsToTyped(measurement string, columns map[stri
 				valid[i] = true
 				str, ok := v.(string)
 				if !ok {
-					return nil, 0, fmt.Errorf("unexpected type in string column '%s': %T", name, v)
+					return nil, 0, nil, fmt.Errorf("unexpected type in string column '%s': %T", name, v)
 				}
 				arr[i] = str
 			}
@@ -4791,7 +4850,7 @@ func (b *ArrowBuffer) convertColumnsToTyped(measurement string, columns map[stri
 				valid[i] = true
 				bval, ok := v.(bool)
 				if !ok {
-					return nil, 0, fmt.Errorf("unexpected type in bool column '%s': %T", name, v)
+					return nil, 0, nil, fmt.Errorf("unexpected type in bool column '%s': %T", name, v)
 				}
 				arr[i] = bval
 			}
@@ -4801,20 +4860,282 @@ func (b *ArrowBuffer) convertColumnsToTyped(measurement string, columns map[stri
 			}
 
 		default:
-			return nil, 0, fmt.Errorf("unsupported column type for '%s': %T", name, firstVal)
+			return nil, 0, nil, fmt.Errorf("unsupported column type for '%s': %T", name, firstVal)
 		}
 	}
 
 	batch := &TypedColumnBatch{Data: typed, Validity: validity, Signature: getColumnSignature(typed)}
-	return batch, numRecords, nil
+	return batch, numRecords, nulled, nil
+}
+
+// nonFiniteDecimalError is the refusal of a NaN or an infinity: a value no
+// DECIMAL of any precision can hold, whatever the column's spec. It is the
+// only refusal a replayed entry turns into NULL (#2013); every other one
+// (a value the spec cannot hold, a non-numeric string, an unsupported type)
+// still fails the entry, which keeps its bytes for a retry or the .wal.failed
+// quarantine. Its text is the text the value was refused with before.
+type nonFiniteDecimalError struct{ msg string }
+
+func (e *nonFiniteDecimalError) Error() string { return e.msg }
+
+func isNonFiniteDecimal(err error) bool {
+	var nf *nonFiniteDecimalError
+	return errors.As(err, &nf)
+}
+
+// DecimalFromFloat is decimal128.FromFloat64, which returns a garbage value
+// and no error for NaN; NaN is refused like a value that does not fit (#2013).
+// NaN and ±Inf are refused as non-finite (see nonFiniteDecimalError).
+func DecimalFromFloat(f float64, precision, scale int32) (decimal128.Num, error) {
+	if math.IsNaN(f) {
+		return decimal128.Num{}, &nonFiniteDecimalError{"NaN cannot be stored as a decimal"}
+	}
+	num, err := decimal128.FromFloat64(f, precision, scale)
+	if err != nil && math.IsInf(f, 0) {
+		return decimal128.Num{}, &nonFiniteDecimalError{err.Error()}
+	}
+	return num, err
+}
+
+// decimalExponentShortcut settles, without decimal128.FromString, a string
+// whose exponent is so large that FromString's big.Float parse costs memory
+// in proportion to it (#2013 review: "1e100000000" allocated ~120 MB and
+// "1e-100000000" ~80 MB per value; "1e700000000" panicked). It only gives
+// the answer FromString gives: a non-zero mantissa with a huge positive
+// exponent does not fit any decimal128 (FromString refused it or panicked),
+// and one with a huge negative exponent rounds to 0 at any scale (FromString
+// stored 0). The slack of 80 digits beyond the mantissa's length keeps both
+// verdicts certain; values nearer the boundary go to FromString as before,
+// and so does an exponent big.ParseFloat refuses before computing
+// (parsedExponentInRange), where FromString is cheap. A
+// zero mantissa is cheap for FromString and left to it. 'p'/'P' (a binary
+// exponent, which big.ParseFloat accepts) is scaled to decimal digits
+// conservatively.
+func decimalExponentShortcut(v string, scale int32) (handled bool, err error) {
+	// A byte loop, not strings.LastIndexAny: this runs for every string value
+	// of a declared decimal column, and LastIndexAny decodes runes and calls
+	// IndexByte per byte (+15% on the string conversion, measured in a benchmark).
+	i := len(v) - 1
+	for ; i >= 0; i-- {
+		if c := v[i]; c == 'e' || c == 'E' || c == 'p' || c == 'P' {
+			break
+		}
+	}
+	if i <= 0 || i == len(v)-1 {
+		return false, nil
+	}
+	mant, exp := v[:i], v[i+1:]
+	neg := false
+	switch exp[0] {
+	case '-':
+		neg = true
+		exp = exp[1:]
+	case '+':
+		exp = exp[1:]
+	}
+	if exp == "" {
+		return false, nil
+	}
+	const capMag = int64(1) << 40
+	var mag int64
+	for j := 0; j < len(exp); j++ {
+		c := exp[j]
+		if c < '0' || c > '9' {
+			return false, nil // malformed: FromString reports it cheaply
+		}
+		if mag < capMag {
+			mag = mag*10 + int64(c-'0')
+		}
+	}
+	if v[i] == 'p' || v[i] == 'P' {
+		mag = mag * 30103 / 100000 // 2^mag ≥ 10^(mag·log10 2), rounded down
+	}
+	// The exponent is checked before the mantissa is read: an ordinary
+	// exponent (below 80 digits) returns here without scanning it.
+	slack := int64(len(mant)) + 80
+	if neg && mag <= slack+int64(scale) || !neg && mag <= slack+38 {
+		return false, nil
+	}
+	if !plainNonZeroMantissa(mant) {
+		return false, nil // zero, or not a plain number: FromString decides
+	}
+	if !parsedExponentInRange(mant, v[i+1:]) {
+		// big.ParseFloat refuses it before computing anything ("exponent
+		// overflow", or an exponent past int64): cheap, and its answer.
+		return false, nil
+	}
+	if neg {
+		return true, nil // rounds to 0, as FromString stored it
+	}
+	// FromString's own refusal text for a value past 127 bits.
+	return true, errors.New("bitlen too large for decimal128")
+}
+
+// parsedExponentInRange reports whether big.ParseFloat, given the plain
+// mantissa m (validated by plainNonZeroMantissa) and the exponent text e,
+// gets a binary exponent within [big.MinExp, big.MaxExp]: it computes
+// bitlen(M) - (digits after the point) + exponent, M being the mantissa's
+// digits as an integer, and refuses the value outright outside that range
+// (math/big floatconv.go). bitlen(M) is bounded from the count of
+// significant digits; only an exponent within those few bits of a limit
+// needs the exact bitlen, from a big.Int (linear in the mantissa's length,
+// far cheaper than FromString's big.Float there).
+func parsedExponentInRange(m, e string) bool {
+	exp, err := strconv.ParseInt(e, 10, 64)
+	if err != nil || exp < -(1<<40) || exp > 1<<40 {
+		// big.ParseFloat refuses an exponent past int64 too, and one this
+		// far past the int32 range whatever the mantissa; bounding it here
+		// also keeps the arithmetic below from wrapping.
+		return false
+	}
+	if m != "" && (m[0] == '+' || m[0] == '-') {
+		m = m[1:]
+	}
+	var sig, frac int64
+	dot, started := false, false
+	for j := 0; j < len(m); j++ {
+		switch c := m[j]; {
+		case c == '.':
+			dot = true
+			continue
+		case c != '0':
+			started = true
+		}
+		if dot {
+			frac++
+		}
+		if started {
+			sig++
+		}
+	}
+	const log2of10 = 3.321928094887362
+	lo := int64(float64(sig-1)*log2of10) - 1 // bitlen(M) ≥ bitlen(10^(sig-1))
+	hi := int64(float64(sig)*log2of10) + 2   // bitlen(M) ≤ bitlen(10^sig)
+	e2lo, e2hi := lo-frac+exp, hi-frac+exp
+	if e2lo >= big.MinExp && e2hi <= big.MaxExp {
+		return true
+	}
+	if e2hi < big.MinExp || e2lo > big.MaxExp {
+		return false
+	}
+	digits := make([]byte, 0, sig)
+	for j := 0; j < len(m); j++ {
+		if m[j] != '.' {
+			digits = append(digits, m[j])
+		}
+	}
+	n, ok := new(big.Int).SetString(string(digits), 10)
+	if !ok {
+		return false
+	}
+	e2 := int64(n.BitLen()) - frac + exp
+	return e2 >= big.MinExp && e2 <= big.MaxExp
+}
+
+// DecimalFromString is decimal128.FromString, which panics on "inf", "+inf",
+// "-inf", "Inf", "+Inf" and "-Inf" (big.Float parses them as an infinity and the nil
+// Int it yields is dereferenced): one such value in a write took the process
+// down where nothing recovers it, such as an MQTT message (#2013). Other
+// spellings ("Infinity", "INF", "NaN", "nan") were already refused with an
+// error. Every infinity and NaN spelling is refused here with the same error,
+// as non-finite (nonFiniteDecimalError). A huge exponent is settled by
+// decimalExponentShortcut before FromString: "1e700000000" panicked there
+// too. The recover is a backstop, so a library panic on a value is that
+// value's refusal (an ordinary one, never non-finite: an unknown panic fails
+// a replayed entry rather than nulling its value).
+func DecimalFromString(v string, precision, scale int32) (num decimal128.Num, err error) {
+	if maybeInfOrNaN(v) {
+		if f, perr := strconv.ParseFloat(strings.TrimSpace(v), 64); perr == nil && (math.IsInf(f, 0) || math.IsNaN(f)) {
+			// The refusal keeps the text FromString gave the spellings it
+			// already refused ("number has no digits" for "Infinity",
+			// "INF", "NaN", ...); only those it panicked on get a new one.
+			msg := fmt.Sprintf("%q cannot be stored as a decimal", v)
+			func() {
+				defer func() { _ = recover() }()
+				if _, ferr := decimal128.FromString(v, precision, scale); ferr != nil {
+					msg = ferr.Error()
+				}
+			}()
+			return decimal128.Num{}, &nonFiniteDecimalError{msg}
+		}
+	}
+	if handled, serr := decimalExponentShortcut(v, scale); handled {
+		return decimal128.Num{}, serr
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			num, err = decimal128.Num{}, fmt.Errorf("%q cannot be stored as a decimal", v)
+		}
+	}()
+	return decimal128.FromString(v, precision, scale)
+}
+
+// plainNonZeroMantissa reports whether m is an optional sign, then digits with
+// at most one '.', with at least one non-zero digit: the only mantissas
+// decimalExponentShortcut answers for. Anything else (spaces, underscores,
+// letters, a second exponent) is left to FromString, which refuses it.
+func plainNonZeroMantissa(m string) bool {
+	if m != "" && (m[0] == '+' || m[0] == '-') {
+		m = m[1:]
+	}
+	dot, nonZero := false, false
+	for j := 0; j < len(m); j++ {
+		switch c := m[j]; {
+		case c == '.':
+			if dot {
+				return false
+			}
+			dot = true
+		case c >= '1' && c <= '9':
+			nonZero = true
+		case c == '0':
+		default:
+			return false
+		}
+	}
+	return nonZero
+}
+
+// logReplayDecimalNulls logs, once per replayed batch, the NaN and infinity
+// values of declared decimal columns stored as NULL (written before #2013
+// refused them). At Error, like the #1342 replay column drop: the replay
+// changed acknowledged data, and this line is the only record of it.
+func (b *ArrowBuffer) logReplayDecimalNulls(database, measurement string, nulled map[string]int) {
+	ev := b.logger.Error().Str("database", database).Str("measurement", measurement)
+	for col, n := range nulled {
+		ev = ev.Int("nulled_"+col, n)
+	}
+	ev.Msg("Replayed entry: NaN or infinity values in decimal columns (ingest.decimal_columns) cannot be stored as DECIMAL and were stored as NULL; the rest of the entry is replayed")
+}
+
+// maybeInfOrNaN reports whether v, after spaces and a sign, starts like an
+// infinity or NaN spelling (i, I, n, N), so the ParseFloat check runs only
+// for those.
+func maybeInfOrNaN(v string) bool {
+	// A byte loop rather than strings.TrimLeft with a cutset: this runs for
+	// every string value of a declared decimal column.
+	for i := 0; i < len(v); i++ {
+		switch v[i] {
+		case ' ', '\t', '\n', '\r', '+', '-':
+			continue
+		case 'i', 'I', 'n', 'N':
+			return true
+		}
+		return false
+	}
+	return false
 }
 
 // convertToDecimal128Slice converts a []interface{} column to []decimal128.Num.
 // Accepts float64, float32, int64, int*, uint*, and string values.
-// Returns the typed array, optional validity bitmap (nil if no nulls), and error.
-func convertToDecimal128Slice(col []interface{}, precision, scale int32) ([]decimal128.Num, []bool, error) {
+// Returns the typed array, optional validity bitmap (nil if no nulls), the
+// number of NaN or infinity values stored as NULL (lenient only: a replayed
+// WAL entry or stream record, #2013; a live write is refused, and so is every other value in
+// either mode), and error.
+func convertToDecimal128Slice(col []interface{}, precision, scale int32, lenient bool) ([]decimal128.Num, []bool, int, error) {
 	arr := make([]decimal128.Num, len(col))
 	var valid []bool
+	nulled := 0
 
 	for i, v := range col {
 		if v == nil {
@@ -4835,9 +5156,9 @@ func convertToDecimal128Slice(col []interface{}, precision, scale int32) ([]deci
 
 		switch val := v.(type) {
 		case float64:
-			num, err = decimal128.FromFloat64(val, precision, scale)
+			num, err = DecimalFromFloat(val, precision, scale)
 		case float32:
-			num, err = decimal128.FromFloat64(float64(val), precision, scale)
+			num, err = DecimalFromFloat(float64(val), precision, scale)
 		case int64:
 			num, err = decimal128.FromString(strconv.FormatInt(val, 10), precision, scale)
 		case int:
@@ -4859,18 +5180,31 @@ func convertToDecimal128Slice(col []interface{}, precision, scale int32) ([]deci
 		case uint8:
 			num, err = decimal128.FromString(strconv.FormatUint(uint64(val), 10), precision, scale)
 		case string:
-			num, err = decimal128.FromString(val, precision, scale)
+			num, err = DecimalFromString(val, precision, scale)
 		default:
-			return nil, nil, fmt.Errorf("cannot convert %T to decimal128 at row %d", v, i)
+			return nil, nil, 0, fmt.Errorf("cannot convert %T to decimal128 at row %d", v, i)
 		}
 
 		if err != nil {
-			return nil, nil, fmt.Errorf("row %d: %w", i, err)
+			// Only a NaN or an infinity is nulled on replay; any other
+			// refusal fails the entry, live or replayed (#2013 review H1).
+			if !lenient || !isNonFiniteDecimal(err) {
+				return nil, nil, 0, fmt.Errorf("row %d: %w", i, err)
+			}
+			if valid == nil {
+				valid = make([]bool, len(col))
+				for j := 0; j < i; j++ {
+					valid[j] = true
+				}
+			}
+			valid[i] = false
+			nulled++
+			continue
 		}
 		arr[i] = num
 	}
 
-	return arr, valid, nil
+	return arr, valid, nulled, nil
 }
 
 // ZERO-COPY HELPERS: Try bulk type assertion for homogeneous arrays
