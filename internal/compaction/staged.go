@@ -84,6 +84,21 @@ type StagedStatus struct {
 	Finalizing bool
 }
 
+// InputUnlinkDecision is StagedCommitter.InputUnlink's answer.
+type InputUnlinkDecision int
+
+const (
+	// InputDeleteHere: nothing else holds the copy; the watcher removes it.
+	InputDeleteHere InputUnlinkDecision = iota
+	// InputKept: another part of the cluster owns the unlink (a re-home job
+	// that has not let go of its source here); the watcher leaves it.
+	InputKept
+	// InputQueued: the unlink was handed to the cluster's delete workers,
+	// with the hold its removal needs; after a restart the stale-local
+	// journal finds the copy again.
+	InputQueued
+)
+
 // StagedCommitter is the cluster side of the staged commit.
 type StagedCommitter interface {
 	Stage(ctx context.Context, job StagedJob) (StagedOutcome, error)
@@ -97,6 +112,13 @@ type StagedCommitter interface {
 	// HoldsRegistration reports whether this node's registration outbox
 	// still owns path (pending, parked, or just confirmed).
 	HoldsRegistration(path string) bool
+	// InputUnlink says who removes this node's copy of an input of a job
+	// that ended without a commit, once the manifest no longer lists it
+	// (#2022): the watcher (DeleteHere), a re-home job that holds it until
+	// this node's reads from before its latch end (Kept), or the cluster's
+	// delete workers, which keep a DELETE rewrite's old file until its
+	// rewrite is on this node (Queued).
+	InputUnlink(ctx context.Context, path string) InputUnlinkDecision
 	// Adopt moves this node's staged copy of a committed job's output into
 	// place, through the same path a peer uses; it returns once the output
 	// is at its final path, or with an error.

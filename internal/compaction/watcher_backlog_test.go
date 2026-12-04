@@ -37,6 +37,10 @@ type capCluster struct {
 	stageHook func()
 	// retry: Stage answers not-now (no leader, a timeout).
 	retry bool
+	// unlink: InputUnlink's answer per path (absent: DeleteHere); every
+	// question is recorded in asked.
+	unlink map[string]InputUnlinkDecision
+	asked  []string
 }
 
 func newCapCluster(capacity int) *capCluster {
@@ -82,6 +86,10 @@ func (c *capCluster) Status(job StagedJob) StagedStatus {
 func (c *capCluster) SyncManifest(context.Context) error { c.syncs++; return nil }
 func (c *capCluster) Registered(p string) bool           { return c.registered[p] }
 func (c *capCluster) HoldsRegistration(string) bool      { return false }
+func (c *capCluster) InputUnlink(_ context.Context, p string) InputUnlinkDecision {
+	c.asked = append(c.asked, p)
+	return c.unlink[p]
+}
 func (c *capCluster) Adopt(context.Context, StagedJob) error {
 	return fmt.Errorf("no adopt in this fake")
 }

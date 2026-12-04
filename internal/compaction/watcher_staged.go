@@ -569,9 +569,14 @@ func (w *CompletionWatcher) commitStaged(ctx context.Context, path string, job S
 
 // endStaged drops a job that did not commit: its staged copy and manifest.
 // An input the manifest no longer lists (and this node's outbox does not
-// own) was removed by someone else (a DELETE, retention, a commit of this
-// job before a crash); its local copy goes too, as its delete callback, lost
-// with the crash, would have done.
+// own) was removed by someone else (a DELETE, retention, a re-home, a commit
+// of this job before a crash); its local copy goes too, as its delete
+// callback, lost with the crash, would have done. Not always here and now:
+// a re-home job's source is unlinked by the job once this node's reads from
+// before its latch end, and a DELETE rewrite's old file by the delete
+// workers once the rewrite is on this node; InputUnlink says which (#2022).
+// The rest are removed before the job's manifest, so a failed removal is
+// retried with the job.
 //
 // A job the fresh view shows committed is not ended: it is finished instead
 // (#2011). Abort answers nil for a committed job, so a caller acting on an
@@ -607,6 +612,12 @@ func (w *CompletionWatcher) endStagedAs(ctx context.Context, path string, sj Sta
 		}
 		for _, in := range inputs {
 			if sc.Registered(in.Path) || sc.HoldsRegistration(in.Path) {
+				continue
+			}
+			// Asked, not assumed: the input may have left the manifest
+			// for a re-home job or a DELETE rewrite whose own unlink waits
+			// for this node's reads (#2022).
+			if sc.InputUnlink(ctx, in.Path) != InputDeleteHere {
 				continue
 			}
 			if err := w.cfg.Storage.Delete(ctx, in.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
