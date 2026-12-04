@@ -1352,10 +1352,6 @@ type ArrowBuffer struct {
 	// query path binds fields independently of the selected time range.
 	fieldSchema FieldSchemaRegistrar
 
-	// native holds the column types types=native Parquet imports declared
-	// for columns their measurement does not hold yet (#2013, column_types.go).
-	native nativeColumns
-
 	// Optional file registrar for cluster-wide file manifest (Enterprise peer replication)
 	// Set by cmd/arc/main.go when clustering + peer replication is enabled.
 	// Called after each flush. Atomic because it is set while flush workers

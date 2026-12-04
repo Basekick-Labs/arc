@@ -6,6 +6,7 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/basekick-labs/arc/internal/config"
+	"github.com/basekick-labs/arc/internal/storage"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 )
@@ -17,6 +18,20 @@ type fieldTypesFake struct {
 	complete bool
 	noFiles  bool
 	reads    int
+	ensured  *arrow.Schema
+}
+
+func (f *fieldTypesFake) Ensure(_ context.Context, _, _ string, schema *arrow.Schema, _ []string) error {
+	f.ensured = schema
+	merged := map[string]arrow.DataType{}
+	for k, v := range f.stored {
+		merged[k] = v
+	}
+	for _, fld := range schema.Fields() {
+		merged[fld.Name] = fld.Type
+	}
+	f.stored, f.exists = merged, true
+	return nil
 }
 
 func (f *fieldTypesFake) EnsureFile(context.Context, string, string, *arrow.Schema, []string, string) error {
@@ -40,15 +55,15 @@ func TestFlushColumnTypesStoredWins2013(t *testing.T) {
 		"d": arrow.FixedWidthTypes.Date32,
 		"n": &arrow.TimestampType{Unit: arrow.Nanosecond, TimeZone: "UTC"},
 	}}
+	fake.stored["x"] = ts
 	b := &ArrowBuffer{fieldSchema: fake}
-	b.native.set("db/m", map[string]arrow.DataType{"a": ts, "x": ts})
 	data := map[string]interface{}{"time": []int64{1}, "a": []int64{1}, "d": []int64{1}, "n": []int64{1}, "x": []int64{1}, "k": []int64{1}}
 	got := b.flushColumnTypes(context.Background(), "db", "m", data)
 	require.Len(t, got, 3)
-	require.Nil(t, got["a"], "a stored BIGINT beats the declaration")
+	require.Nil(t, got["a"], "stored BIGINT stays BIGINT")
 	require.Equal(t, arrow.FixedWidthTypes.Date32, got["d"])
 	require.Equal(t, &arrow.TimestampType{Unit: arrow.Microsecond, TimeZone: "UTC"}, got["n"], "written at microseconds, zone kept")
-	require.Equal(t, ts, got["x"], "declared")
+	require.Equal(t, ts, got["x"])
 	require.Nil(t, got["time"])
 
 	// Nothing stored or declared: nil, so the schema cache key is unchanged.
@@ -114,29 +129,40 @@ func TestDeclareNativeColumns2013(t *testing.T) {
 	ts := &arrow.TimestampType{Unit: arrow.Microsecond}
 	cols := map[string]arrow.DataType{"ts": ts}
 	ctx := context.Background()
+	newBuf := func(f *fieldTypesFake) *ArrowBuffer {
+		backend, err := storage.NewLocalBackend(t.TempDir(), zerolog.Nop())
+		require.NoError(t, err)
+		b := NewArrowBuffer(&config.IngestConfig{MaxBufferSize: 1000, MaxBufferAgeMS: 600000, Compression: "snappy",
+			FlushWorkers: 1, FlushQueueSize: 4, ShardCount: 1, DataPageVersion: "2.0"}, backend, zerolog.Nop())
+		t.Cleanup(func() { b.Close() })
+		if f != nil {
+			b.SetFieldSchema(f)
+		}
+		return b
+	}
 
-	b := &ArrowBuffer{fieldSchema: &fieldTypesFake{noFiles: true}}
-	require.NoError(t, b.DeclareNativeColumns(ctx, "db", "m", cols))
-	require.Equal(t, ts, b.ColumnTypes("db", "m")["ts"])
+	f := &fieldTypesFake{noFiles: true}
+	require.NoError(t, newBuf(f).DeclareNativeColumns(ctx, "db", "m", cols))
+	require.NotNil(t, f.ensured, "published into the anchor")
+	require.Equal(t, ts, f.stored["ts"])
 
-	b = &ArrowBuffer{fieldSchema: &fieldTypesFake{exists: true, complete: true, stored: map[string]arrow.DataType{"ts": arrow.PrimitiveTypes.Int64}}}
-	require.ErrorIs(t, b.DeclareNativeColumns(ctx, "db", "m", cols), ErrNativeTypesConflict)
-	require.Nil(t, b.native.get("db/m"))
+	f = &fieldTypesFake{exists: true, complete: true, stored: map[string]arrow.DataType{"ts": arrow.PrimitiveTypes.Int64}}
+	require.ErrorIs(t, newBuf(f).DeclareNativeColumns(ctx, "db", "m", cols), ErrNativeTypesConflict)
+	require.Nil(t, f.ensured)
 
-	b = &ArrowBuffer{fieldSchema: &fieldTypesFake{exists: true, complete: false}}
-	require.ErrorIs(t, b.DeclareNativeColumns(ctx, "db", "m", cols), ErrNativeTypesUnknown)
-	b = &ArrowBuffer{fieldSchema: &fieldTypesFake{exists: false, noFiles: false}}
-	require.ErrorIs(t, b.DeclareNativeColumns(ctx, "db", "m", cols), ErrNativeTypesUnknown)
-	require.Nil(t, b.native.get("db/m"))
+	f = &fieldTypesFake{exists: true, complete: false}
+	require.ErrorIs(t, newBuf(f).DeclareNativeColumns(ctx, "db", "m", cols), ErrNativeTypesUnknown)
+	require.Nil(t, f.ensured)
+	f = &fieldTypesFake{exists: false, noFiles: false}
+	require.ErrorIs(t, newBuf(f).DeclareNativeColumns(ctx, "db", "m", cols), ErrNativeTypesUnknown)
+	require.Nil(t, f.ensured)
 
-	// Stored temporal: nothing to declare (the stored type wins).
-	f := &fieldTypesFake{exists: true, complete: true, stored: map[string]arrow.DataType{"ts": arrow.FixedWidthTypes.Date32}}
-	b = &ArrowBuffer{fieldSchema: f}
-	require.NoError(t, b.DeclareNativeColumns(ctx, "db", "m", cols))
-	require.Nil(t, b.native.get("db/m"))
+	// Stored temporal: nothing to publish (the stored type wins).
+	f = &fieldTypesFake{exists: true, complete: true, stored: map[string]arrow.DataType{"ts": arrow.FixedWidthTypes.Date32}}
+	require.NoError(t, newBuf(f).DeclareNativeColumns(ctx, "db", "m", cols))
+	require.Nil(t, f.ensured)
 
-	b = &ArrowBuffer{}
-	require.ErrorIs(t, b.DeclareNativeColumns(ctx, "db", "m", cols), ErrNativeTypesUnavailable)
+	require.ErrorIs(t, newBuf(nil).DeclareNativeColumns(ctx, "db", "m", cols), ErrNativeTypesUnavailable)
 }
 
 func TestTemporalWriteChecks2013(t *testing.T) {

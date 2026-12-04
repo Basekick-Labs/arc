@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
-	"sync"
 
 	"github.com/apache/arrow-go/v18/arrow"
 )
@@ -23,9 +22,11 @@ import (
 //     the type the files already hold wins, so a column never gets a second
 //     type DuckDB cannot read beside the first (BIGINT next to TIMESTAMP
 //     fails every read, compaction and predicate DELETE of the partition);
-//  2. else the type a Parquet import with types=native declared for it
-//     (DeclareNativeColumns);
-//  3. else BIGINT, as before.
+//  2. else BIGINT, as before.
+//
+// A Parquet import with types=native (DeclareNativeColumns) publishes its
+// DATE and TIMESTAMP columns into the anchor before it writes a row, so the
+// anchor answers for them from then on, across restarts and WAL replay.
 
 // fieldTypesSource is implemented by a registrar that knows a measurement's
 // stored field types (*fieldschema.Registry).
@@ -34,57 +35,8 @@ type fieldTypesSource interface {
 	FieldTypes(ctx context.Context, database, measurement string) (map[string]arrow.DataType, bool)
 	StoredFieldTypes(ctx context.Context, database, measurement string) (map[string]arrow.DataType, bool, bool, error)
 	HasNoFiles(ctx context.Context, database, measurement string) bool
+	Ensure(ctx context.Context, database, measurement string, schema *arrow.Schema, tagColumns []string) error
 	Enabled() bool
-}
-
-// nativeColumns holds the declarations of types=native imports: buffer key
-// (database/measurement) → column → Arrow type. Each map is replaced, never
-// modified, so a reader holds it without the lock.
-type nativeColumns struct {
-	mu sync.Mutex
-	m  map[string]map[string]arrow.DataType
-}
-
-func (n *nativeColumns) get(key string) map[string]arrow.DataType {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.m[key]
-}
-
-func (n *nativeColumns) set(key string, cols map[string]arrow.DataType) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	next := make(map[string]arrow.DataType, len(n.m[key])+len(cols))
-	for c, t := range n.m[key] {
-		next[c] = t
-	}
-	for c, t := range cols {
-		next[c] = t
-	}
-	if n.m == nil {
-		n.m = make(map[string]map[string]arrow.DataType)
-	}
-	n.m[key] = next
-}
-
-func (n *nativeColumns) unset(key string, cols map[string]arrow.DataType) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	cur := n.m[key]
-	if cur == nil {
-		return
-	}
-	next := make(map[string]arrow.DataType, len(cur))
-	for c, t := range cur {
-		if _, drop := cols[c]; !drop {
-			next[c] = t
-		}
-	}
-	if len(next) == 0 {
-		delete(n.m, key)
-		return
-	}
-	n.m[key] = next
 }
 
 // IsTemporalType reports whether t is a DATE or TIMESTAMP type, the types a
@@ -147,12 +99,12 @@ func (b *ArrowBuffer) fieldTypes() fieldTypesSource {
 // at the top of this file); nil when none has. The stored types are read
 // once per measurement and process (FieldTypes), then from memory.
 func (b *ArrowBuffer) flushColumnTypes(ctx context.Context, database, measurement string, data map[string]interface{}) map[string]arrow.DataType {
-	declared := b.native.get(database + "/" + measurement)
-	var stored map[string]arrow.DataType
-	if src := b.fieldTypes(); src != nil {
-		stored, _ = src.FieldTypes(ctx, database, measurement)
+	src := b.fieldTypes()
+	if src == nil {
+		return nil
 	}
-	if len(stored) == 0 && len(declared) == 0 {
+	stored, _ := src.FieldTypes(ctx, database, measurement)
+	if len(stored) == 0 {
 		return nil
 	}
 	var out map[string]arrow.DataType
@@ -160,12 +112,7 @@ func (b *ArrowBuffer) flushColumnTypes(ctx context.Context, database, measuremen
 		if name == "time" || unstoredColumn(name) {
 			continue
 		}
-		var t arrow.DataType
-		if st, ok := stored[name]; ok {
-			t = epochWriteType(st) // nil for a non-temporal stored type: as today
-		} else if dt, ok := declared[name]; ok {
-			t = epochWriteType(dt)
-		}
+		t := epochWriteType(stored[name]) // nil unless stored DATE/TIMESTAMP: as today
 		if t == nil {
 			continue
 		}
@@ -254,15 +201,17 @@ var (
 )
 
 // DeclareNativeColumns admits a types=native import of cols (column →
-// DATE32 or TIMESTAMP) into database/measurement and declares the columns
-// the measurement does not hold yet, so their flushes write those types. A
-// column already stored with a temporal type needs no declaration (the
-// stored type wins); one stored with any other type refuses the import, and
-// so does a column the stored anchor cannot vouch for (an incomplete anchor,
-// or no anchor while the measurement has files or a cold tier could hold
-// some). The anchor is re-read after the flushes already under way for the
-// measurement finish, since one of them may give a declared column another
-// type before its file is registered. Nothing is declared on an error.
+// DATE32 or TIMESTAMP) into database/measurement, and publishes the columns
+// the measurement does not hold yet into its field schema anchor, before the
+// import writes a row: every flush of the measurement then writes them with
+// those types, after a restart and in a WAL replay too. A column already
+// stored with a temporal type needs nothing (the stored type wins); one
+// stored with any other type refuses the import, and so does a column the
+// anchor cannot vouch for (an incomplete anchor, or no anchor while the
+// measurement has files, or a cold tier that could hold some). The
+// measurement's buffered rows are flushed first, so rows written before the
+// import land with their own types (and refuse it if they disagree) rather
+// than being converted. Nothing is published on an error.
 func (b *ArrowBuffer) DeclareNativeColumns(ctx context.Context, database, measurement string, cols map[string]arrow.DataType) error {
 	src := b.fieldTypes()
 	if src == nil {
@@ -271,28 +220,27 @@ func (b *ArrowBuffer) DeclareNativeColumns(ctx context.Context, database, measur
 	if len(cols) == 0 {
 		return nil
 	}
-	check := func() (map[string]arrow.DataType, error) {
+	names := make([]string, 0, len(cols))
+	for name := range cols {
+		names = append(names, name)
+	}
+	sort.Strings(names) // the first conflict in name order: a stable answer
+	check := func(publishing bool) (map[string]arrow.DataType, error) {
 		stored, exists, complete, err := src.StoredFieldTypes(ctx, database, measurement)
 		if err != nil {
 			return nil, fmt.Errorf("%w: reading the stored field schema of measurement %q: %v", ErrNativeTypesUnknown, measurement, err)
 		}
 		todo := make(map[string]arrow.DataType)
-		names := make([]string, 0, len(cols))
-		for name := range cols {
-			names = append(names, name)
-		}
-		sort.Strings(names) // the first conflict in name order: a stable answer
 		for _, name := range names {
-			t := cols[name]
 			if st, ok := stored[name]; ok {
 				if !IsTemporalType(st) {
 					return nil, fmt.Errorf("%w: measurement %q column %s is stored as %s; import it without types=native", ErrNativeTypesConflict, measurement, strconv.Quote(name), duckDBName(st))
 				}
 				continue
 			}
-			todo[name] = t
+			todo[name] = cols[name]
 		}
-		if len(todo) == 0 {
+		if len(todo) == 0 || !publishing {
 			return todo, nil
 		}
 		switch {
@@ -303,63 +251,43 @@ func (b *ArrowBuffer) DeclareNativeColumns(ctx context.Context, database, measur
 		}
 		return todo, nil
 	}
-	todo, err := check()
+	todo, err := check(true)
 	if err != nil || len(todo) == 0 {
 		return err
 	}
-	key := database + "/" + measurement
-	fence := b.asyncFlushFence()
-	b.native.set(key, todo)
-	if err := b.waitForFlushesThrough(ctx, fence, key); err != nil {
-		b.native.unset(key, todo)
-		return fmt.Errorf("%w: waiting for the flushes of measurement %q: %v", ErrNativeTypesUnknown, measurement, err)
+	if err := b.FlushMeasurements(ctx, database, []string{measurement}); err != nil {
+		return fmt.Errorf("%w: flushing measurement %q before declaring its column types: %v", ErrNativeTypesUnknown, measurement, err)
 	}
-	if _, err := check(); err != nil {
-		b.native.unset(key, todo)
+	if todo, err = check(true); err != nil || len(todo) == 0 {
+		return err
+	}
+	fields := make([]arrow.Field, 0, len(todo))
+	for _, name := range names {
+		if t, ok := todo[name]; ok {
+			fields = append(fields, arrow.Field{Name: name, Type: t, Nullable: true})
+		}
+	}
+	if err := src.Ensure(ctx, database, measurement, arrow.NewSchema(fields, nil), nil); err != nil {
+		return fmt.Errorf("%w: recording the column types of measurement %q: %v", ErrNativeTypesUnknown, measurement, err)
+	}
+	// A flush that registered one of the columns with another type between
+	// the check and the write leaves the anchor at a conflict (not temporal).
+	if _, err := check(false); err != nil {
 		return err
 	}
 	return nil
 }
 
-// waitForFlushesThrough waits for the flush tasks of key registered at or
-// before fence.
-func (b *ArrowBuffer) waitForFlushesThrough(ctx context.Context, fence uint64, key string) error {
-	for {
-		pending, changed := b.asyncFlushState(fence, func(k string) bool { return k == key })
-		if !pending {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-changed:
-		}
-	}
-}
-
 // ColumnTypes is, for a write to database/measurement, the stored type of
-// each column the measurement holds, overlaid on the types=native
-// declarations; nil when neither is known. No I/O.
+// each column the measurement holds; nil when unknown. No I/O.
 func (b *ArrowBuffer) ColumnTypes(database, measurement string) map[string]arrow.DataType {
 	if b == nil {
 		return nil
 	}
-	declared := b.native.get(database + "/" + measurement)
-	var stored map[string]arrow.DataType
 	if src := b.fieldTypes(); src != nil {
-		stored = src.KnownFieldTypes(database, measurement)
+		return src.KnownFieldTypes(database, measurement)
 	}
-	if len(declared) == 0 {
-		return stored
-	}
-	out := make(map[string]arrow.DataType, len(stored)+len(declared))
-	for c, t := range declared {
-		out[c] = t
-	}
-	for c, t := range stored {
-		out[c] = t
-	}
-	return out
+	return nil
 }
 
 func duckDBName(t arrow.DataType) string {
@@ -482,7 +410,8 @@ func (b *ArrowBuffer) StoredColumnTypes(ctx context.Context, database, measureme
 		return nil
 	}
 	if src := b.fieldTypes(); src != nil {
-		src.FieldTypes(ctx, database, measurement)
+		types, _ := src.FieldTypes(ctx, database, measurement)
+		return types
 	}
-	return b.ColumnTypes(database, measurement)
+	return nil
 }

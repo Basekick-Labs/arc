@@ -626,6 +626,14 @@ func (h *ImportHandler) importParquet(ctx fiberContext, database, measurement st
 		return nil, serr
 	}
 	dayColumns := midnightColumns(fileTemporal, stored)
+	// Read again by the validation pass: DATE columns (each day must fit
+	// epoch microseconds) and timestamps into a DATE column (midnight only).
+	checkTemporal := map[string]bool{}
+	for name, t := range fileTemporal {
+		if t.ID() == arrow.DATE32 || dayColumns[name] {
+			checkTemporal[name] = true
+		}
+	}
 	if derr := decimalScaleColumnError(schema); derr != nil {
 		return nil, derr
 	}
@@ -680,7 +688,7 @@ func (h *ImportHandler) importParquet(ctx fiberContext, database, measurement st
 				readCols = nil // read everything
 			}
 		}
-		for name := range fileTemporal {
+		for name := range checkTemporal {
 			if readCols == nil {
 				break
 			}
@@ -717,7 +725,7 @@ func (h *ImportHandler) importParquet(ctx fiberContext, database, measurement st
 		}
 		// DATE and TIMESTAMP columns: every value fits epoch microseconds,
 		// and a column stored as DATE gets whole days only (#2013).
-		for name := range fileTemporal {
+		for name := range checkTemporal {
 			ci := rec.Schema().FieldIndices(name)
 			if len(ci) == 0 {
 				continue

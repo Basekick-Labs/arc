@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
@@ -98,6 +99,22 @@ func TestParquetImportLegacyTypesStayDefault2013(t *testing.T) {
 	status, body = ci.post(t, "/api/v1/import/parquet?db=d&measurement=m&types=native", duckdbParquet(t, nativeFileSQL, ""))
 	require.Equal(t, http.StatusConflict, status, body)
 	require.Contains(t, body["error"], `column "shipdate" is stored as BIGINT`)
+}
+
+// A types=native import records its column types before it writes a row:
+// a restart before any of its rows is flushed (a crash, then WAL replay or
+// another import) still writes the column as DATE, never as BIGINT beside it.
+func TestNativeDeclarationIsDurable2013(t *testing.T) {
+	ci := newNativeImport(t, "")
+	require.NoError(t, ci.buf.DeclareNativeColumns(context.Background(), "d", "m", parquetTemporalColumns(
+		mustParquetSchema(t, duckdbParquet(t, "SELECT TIMESTAMP '2026-01-01' AS time, DATE '1998-09-02' AS shipdate", "")), "time")))
+	ci.buf.Close()
+	ci2 := newNativeImport(t, ci.dir)
+	status, body := ci2.post(t, "/api/v1/import/parquet?db=d&measurement=m", duckdbParquet(t, "SELECT TIMESTAMP '2026-01-01' AS time, DATE '1998-09-02' AS shipdate", ""))
+	require.Equal(t, http.StatusOK, status, body)
+	for _, f := range ci2.storedFiles(t) {
+		require.Equal(t, "date32", parquetFieldTypes(t, ci2.dir, f)["shipdate"], f)
+	}
 }
 
 func TestParquetImportNativeTypesRefusals2013(t *testing.T) {
@@ -204,4 +221,15 @@ func parquetFieldTypes(t *testing.T, dir, rel string) map[string]string {
 		out[fld.Name] = fld.Type.String()
 	}
 	return out
+}
+
+// mustParquetSchema is the Arrow schema of Parquet bytes.
+func mustParquetSchema(t *testing.T, data []byte) *arrow.Schema {
+	t.Helper()
+	fr, ierr := openImportParquet(data)
+	require.Nil(t, ierr)
+	defer fr.ParquetReader().Close()
+	sc, err := fr.Schema()
+	require.NoError(t, err)
+	return sc
 }
