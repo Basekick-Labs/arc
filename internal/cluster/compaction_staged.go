@@ -273,8 +273,8 @@ func (s stagedCommitter) Status(job compaction.StagedJob) compaction.StagedStatu
 func (s stagedCommitter) SyncManifest(ctx context.Context) error { return s.c.SyncManifest(ctx) }
 
 func (s stagedCommitter) Registered(path string) bool {
-	_, ok := s.c.raftNode.FSM().GetFile(path)
-	return ok
+	// HasFile: no entry copy (the backlog checks every waiting job's inputs).
+	return s.c.raftNode.FSM().HasFile(path)
 }
 
 func (s stagedCommitter) HoldsRegistration(path string) bool {

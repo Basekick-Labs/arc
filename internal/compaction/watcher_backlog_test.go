@@ -494,3 +494,28 @@ func TestBacklogDeadDropStopsAtAPause(t *testing.T) {
 		t.Fatal("an input removed under a pause")
 	}
 }
+
+// Dead jobs met between the minute's input checks: the first one's Stage is
+// refused (its input changed); the pass then checks the rest on its own view
+// and drops them within the budget, instead of a Stage and a barrier each.
+func TestBacklogRefusedStageSwitchesTheRestToTheDropPath(t *testing.T) {
+	r := newBacklogRig(t, 64, 30)
+	for _, j := range r.jobs {
+		delete(r.c.registered, j.Inputs[0].Path)
+	}
+	r.w.lastBacklogInputCheck = time.Now() // the minute's check just ran
+	r.poll()
+	if r.left() != 0 {
+		t.Fatalf("%d manifests left", r.left())
+	}
+	if r.c.stages != 1 {
+		t.Fatalf("%d Stage requests for 30 dead jobs, want 1", r.c.stages)
+	}
+	// The pass's barrier and the refused job's own.
+	if r.c.syncs != 2 {
+		t.Fatalf("%d barriers, want 2", r.c.syncs)
+	}
+	if got := r.w.StagedDeadDropped(); got != 29 {
+		t.Fatalf("StagedDeadDropped = %d, want 29", got)
+	}
+}

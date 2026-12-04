@@ -76,9 +76,7 @@ waited for a slot in the last pass) and `staged_dead_dropped` (waiting jobs drop
 because they could never stage, since start).
 
 The change is local to the compactor: nothing replicated changes, so a compactor with
-it runs next to writers and readers without it. (A node built from a later main joins
-a cluster on an earlier main build only if that build accepts its capability list:
-builds before #1914 accept 16, later ones list 18, so upgrade the writers first.)
+it runs next to writers and readers without it.
 
 **If a compactor has a large staged backlog today:** setting
 `compaction.hourly_enabled = false` and `compaction.daily_enabled = false` (restart)

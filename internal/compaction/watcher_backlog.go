@@ -249,11 +249,27 @@ func (w *CompletionWatcher) applyBacklog(ctx context.Context, paths []string) {
 		w.lastBacklogInputCheck = time.Now()
 	}
 	w.backlogDropsPending = false
-	dropUntil := time.Now().Add(backlogDropBudget)
-	dropped, dropBudgetHit := 0, false
+	var dropUntil time.Time // set at the first drop: the budget is for drops
+	dropped, failed, dropBudgetHit := 0, 0, false
 	dropReasons := map[string]int{}
 	var dropSample []string
 	short := 0
+	// The pass's drop accounting, on every exit (a cancelled context too).
+	defer func() {
+		w.backlogDropsPending = dropBudgetHit
+		if dropped > 0 {
+			w.backlogDeadDropped.Add(int64(dropped))
+		}
+		if dropped > 0 || failed > 0 {
+			ev := w.logger.Info()
+			if failed > 0 {
+				ev = w.logger.Warn()
+			}
+			ev.Int("dropped", dropped).Int("failed", failed).Interface("reasons", dropReasons).
+				Strs("sample_job_ids", dropSample).Bool("more_pending", dropBudgetHit).
+				Msg("Dropped staged compactions that could never stage (failed ones are retried next pass); their inputs that left the cluster manifest are gone, the others stay for a later cycle")
+		}
+	}()
 	for i, p := range waiting {
 		if ctx.Err() != nil {
 			return
@@ -271,12 +287,17 @@ func (w *CompletionWatcher) applyBacklog(ctx context.Context, paths []string) {
 			if dropBudgetHit {
 				continue
 			}
+			if dropUntil.IsZero() {
+				dropUntil = time.Now().Add(backlogDropBudget)
+			}
 			if w.endBacklogEntry(ctx, p, why) {
 				dropped++
 				dropReasons[why]++
 				if len(dropSample) < 3 {
 					dropSample = append(dropSample, e.jobID)
 				}
+			} else {
+				failed++
 			}
 			if time.Now().After(dropUntil) {
 				dropBudgetHit = true
@@ -298,6 +319,15 @@ func (w *CompletionWatcher) applyBacklog(ctx context.Context, paths []string) {
 			// Full, or not now (no leader, a timeout, a pause the leader
 			// saw first): no more Stage requests this pass.
 			free = 0
+		case StagedRefused:
+			// Refused (an input changed: a DELETE, retention) between the
+			// minute's input checks: the jobs after it are likely dead too.
+			// Check them on this pass's view, so they drop within the budget
+			// rather than each through a Stage and a barrier of its own.
+			if !checkInputs {
+				checkInputs = true
+				w.lastBacklogInputCheck = time.Now()
+			}
 		}
 		// No memory kept for a job that did not stage: the backlog is
 		// large, and its state is in the cluster and the manifest.
@@ -306,13 +336,6 @@ func (w *CompletionWatcher) applyBacklog(ctx context.Context, paths []string) {
 		}
 	}
 	w.backlogWaiting.Store(int64(short))
-	w.backlogDropsPending = dropBudgetHit
-	if dropped > 0 {
-		w.backlogDeadDropped.Add(int64(dropped))
-		w.logger.Info().Int("dropped", dropped).Interface("reasons", dropReasons).Strs("sample_job_ids", dropSample).
-			Bool("more_pending", dropBudgetHit).
-			Msg("Dropped staged compactions that can never stage; local copies of inputs that left the cluster manifest were removed, and a later cycle compacts the rest")
-	}
 	if short > 0 && time.Since(w.lastBacklogWaitLog) >= backlogWaitLogEvery {
 		w.lastBacklogWaitLog = time.Now()
 		w.logger.Info().Int("waiting", short).Int("backlog", len(w.backlog)).
