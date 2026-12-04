@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"sync"
+	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
 )
@@ -97,6 +99,54 @@ func (b *ArrowBuffer) fieldTypes() fieldTypesSource {
 	return src
 }
 
+// temporalSeen is the DATE and TIMESTAMP columns this process has seen in
+// database/measurement's anchor (key), with their write types; nil if none.
+func (b *ArrowBuffer) temporalSeen(key string) map[string]arrow.DataType {
+	if v, ok := b.temporalCols.Load(key); ok {
+		return v.(map[string]arrow.DataType)
+	}
+	return nil
+}
+
+// rememberTemporal adds stored's DATE and TIMESTAMP columns to what this
+// process has seen for key. The record outlives the registry's entries
+// (eviction) and its failed reads; it is dropped only with the process.
+func (b *ArrowBuffer) rememberTemporal(key string, stored map[string]arrow.DataType) {
+	prev := b.temporalSeen(key)
+	var next map[string]arrow.DataType
+	for name, t := range stored {
+		wt := epochWriteType(t)
+		if wt == nil {
+			continue
+		}
+		if pt, ok := prev[name]; ok && arrow.TypeEqual(pt, wt) {
+			continue
+		}
+		if next == nil {
+			next = make(map[string]arrow.DataType, len(prev)+1)
+			for c, pt := range prev {
+				next[c] = pt
+			}
+		}
+		next[name] = wt
+	}
+	if next != nil {
+		b.temporalCols.Store(key, next)
+	}
+}
+
+// typeLock is the lock that orders a measurement's flushes (read side, from
+// the column type decision through the file's field schema registration)
+// against a types=native admission (write side), so no flush can decide
+// BIGINT for a column while an admission declares it DATE or TIMESTAMP.
+func (b *ArrowBuffer) typeLock(key string) *sync.RWMutex {
+	if v, ok := b.typeLocks.Load(key); ok {
+		return v.(*sync.RWMutex)
+	}
+	v, _ := b.typeLocks.LoadOrStore(key, new(sync.RWMutex))
+	return v.(*sync.RWMutex)
+}
+
 // flushColumnTypes is, for the columns of a flush of database/measurement,
 // the temporal type each one that has one is written with (see the comment
 // at the top of this file); nil when none has. The stored types are read
@@ -106,8 +156,13 @@ func (b *ArrowBuffer) flushColumnTypes(ctx context.Context, database, measuremen
 	if src == nil {
 		return nil
 	}
-	stored, _ := src.FieldTypes(ctx, database, measurement)
-	if len(stored) == 0 {
+	key := database + "/" + measurement
+	stored, known := src.FieldTypes(ctx, database, measurement)
+	seen := b.temporalSeen(key)
+	if known {
+		b.rememberTemporal(key, stored)
+	}
+	if len(stored) == 0 && len(seen) == 0 {
 		return nil
 	}
 	var out map[string]arrow.DataType
@@ -115,7 +170,15 @@ func (b *ArrowBuffer) flushColumnTypes(ctx context.Context, database, measuremen
 		if name == "time" || unstoredColumn(name) {
 			continue
 		}
-		t := epochWriteType(stored[name]) // nil unless stored DATE/TIMESTAMP: as today
+		st, inStored := stored[name]
+		t := epochWriteType(st) // nil unless stored DATE/TIMESTAMP: as today
+		if t == nil && (!known || (inStored && st.ID() == arrow.BOOL)) {
+			// The anchor could not be read, or records a conflict (its
+			// bottom type, BOOLEAN): a column this process has seen
+			// stored as DATE or TIMESTAMP keeps that type rather than
+			// getting BIGINT beside it.
+			t = seen[name]
+		}
 		if t == nil {
 			continue
 		}
@@ -220,6 +283,11 @@ func (b *ArrowBuffer) DeclareNativeColumns(ctx context.Context, database, measur
 	if src == nil || !src.Enabled() {
 		return fmt.Errorf("%w: types=native needs the field schema registry (query.stable_schema)", ErrNativeTypesUnavailable)
 	}
+	if b.tieringManager != nil {
+		// The field schema anchor is built from the hot tier: it cannot
+		// vouch for the column types of cold files.
+		return fmt.Errorf("%w: types=native is not available with tiered storage in this release", ErrNativeTypesUnavailable)
+	}
 	if len(cols) == 0 {
 		return nil
 	}
@@ -248,7 +316,7 @@ func (b *ArrowBuffer) DeclareNativeColumns(ctx context.Context, database, measur
 		}
 		switch {
 		case exists && complete:
-		case !exists && b.tieringManager == nil && src.HasNoFiles(ctx, database, measurement):
+		case !exists && src.HasNoFiles(ctx, database, measurement):
 		default:
 			return nil, fmt.Errorf("%w: measurement %q has files whose column types its field schema does not record; rebuild its field schema, or import without types=native", ErrNativeTypesUnknown, measurement)
 		}
@@ -261,6 +329,12 @@ func (b *ArrowBuffer) DeclareNativeColumns(ctx context.Context, database, measur
 	if err := b.FlushMeasurements(ctx, database, []string{measurement}); err != nil {
 		return fmt.Errorf("%w: flushing measurement %q before declaring its column types: %v", ErrNativeTypesUnknown, measurement, err)
 	}
+	// From here to the anchor write no flush of the measurement decides
+	// its column types: one already deciding finishes (and registers its
+	// file) first.
+	lock := b.typeLock(database + "/" + measurement)
+	lock.Lock()
+	defer lock.Unlock()
 	if todo, err = check(true); err != nil || len(todo) == 0 {
 		return err
 	}
@@ -281,6 +355,8 @@ func (b *ArrowBuffer) DeclareNativeColumns(ctx context.Context, database, measur
 	if _, err := check(false); err != nil {
 		return err
 	}
+	stored, _, _, _ := src.StoredFieldTypes(ctx, database, measurement)
+	b.rememberTemporal(database+"/"+measurement, stored)
 	return nil
 }
 
@@ -290,10 +366,50 @@ func (b *ArrowBuffer) ColumnTypes(database, measurement string) map[string]arrow
 	if b == nil {
 		return nil
 	}
-	if src := b.fieldTypes(); src != nil {
-		return src.KnownFieldTypes(database, measurement)
+	src := b.fieldTypes()
+	if src == nil {
+		return nil
 	}
-	return nil
+	types := src.KnownFieldTypes(database, measurement)
+	if types == nil {
+		b.warmFieldTypes(src, database, measurement)
+	}
+	return types
+}
+
+// maxWarmedKeys bounds warmFieldTypes' record against clients naming
+// measurements that do not exist.
+const maxWarmedKeys = 10000
+
+// warmFieldTypes reads database/measurement's stored anchor in the
+// background, once per process, the first time a write finds its field
+// types not in memory (after a restart, or a measurement new to the
+// process): the write is not held up, and the writes after it are checked
+// against the stored DATE and TIMESTAMP columns instead of being nulled at
+// their flush.
+func (b *ArrowBuffer) warmFieldTypes(src fieldTypesSource, database, measurement string) {
+	key := database + "/" + measurement
+	if _, ok := b.warmed.Load(key); ok {
+		return
+	}
+	if b.warmedCount.Load() >= maxWarmedKeys {
+		return
+	}
+	if _, loaded := b.warmed.LoadOrStore(key, struct{}{}); loaded {
+		return
+	}
+	b.warmedCount.Add(1)
+	parent := b.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+		defer cancel()
+		if types, known := src.FieldTypes(ctx, database, measurement); known {
+			b.rememberTemporal(key, types)
+		}
+	}()
 }
 
 func duckDBName(t arrow.DataType) string {
@@ -349,11 +465,19 @@ func checkColumnsTemporal(types map[string]arrow.DataType, measurement string, c
 		if !ok || !IsTemporalType(t) {
 			continue
 		}
+		isDate := t.ID() == arrow.DATE32 || t.ID() == arrow.DATE64
 		for _, v := range col {
-			if v == nil || isIntegerValue(v) {
+			if v == nil {
 				continue
 			}
-			return temporalTypeChangeError(measurement, name, t, fmt.Sprintf("%T", v))
+			if !isIntegerValue(v) {
+				return temporalTypeChangeError(measurement, name, t, fmt.Sprintf("%T", v))
+			}
+			if isDate {
+				if us, ok := toInt64(v); !ok || us%epochMicrosPerDay != 0 {
+					return notMidnightDateError(measurement, name)
+				}
+			}
 		}
 	}
 	return nil
@@ -374,7 +498,15 @@ func checkTypedTemporal(types map[string]arrow.DataType, measurement string, bat
 		if !ok || !IsTemporalType(t) {
 			continue
 		}
-		if _, isInt := col.([]int64); isInt {
+		if ints, isInt := col.([]int64); isInt {
+			if t.ID() == arrow.DATE32 || t.ID() == arrow.DATE64 {
+				valid := batch.Validity[name]
+				for i, us := range ints {
+					if (valid == nil || valid[i]) && us%epochMicrosPerDay != 0 {
+						return notMidnightDateError(measurement, name)
+					}
+				}
+			}
 			continue
 		}
 		valid, hasValidity := batch.Validity[name]
@@ -391,6 +523,13 @@ func checkTypedTemporal(types map[string]arrow.DataType, measurement string, bat
 		}
 	}
 	return nil
+}
+
+// notMidnightDateError refuses an integer into a DATE column that is not
+// midnight UTC in epoch microseconds: it would be truncated to its day.
+func notMidnightDateError(measurement, name string) error {
+	return fmt.Errorf("%w: measurement %q column %s is stored as DATE; an integer written to it must be epoch microseconds at midnight UTC",
+		ErrColumnTypeChange, measurement, strconv.Quote(name))
 }
 
 func typedValueName(col interface{}) string {

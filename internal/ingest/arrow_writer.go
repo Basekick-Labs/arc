@@ -1352,6 +1352,16 @@ type ArrowBuffer struct {
 	// query path binds fields independently of the selected time range.
 	fieldSchema FieldSchemaRegistrar
 
+	// Column types of DATE/TIMESTAMP columns (#2013, column_types.go):
+	// typeLocks orders flushes against types=native admissions per
+	// measurement; temporalCols remembers the temporal columns this process
+	// has seen stored; warmed records the measurements whose anchor a write
+	// has started reading (warmedCount bounds it).
+	typeLocks    sync.Map // "db/measurement" → *sync.RWMutex
+	temporalCols sync.Map // "db/measurement" → map[string]arrow.DataType
+	warmed       sync.Map // "db/measurement" → struct{}
+	warmedCount  atomic.Int64
+
 	// Optional file registrar for cluster-wide file manifest (Enterprise peer replication)
 	// Set by cmd/arc/main.go when clustering + peer replication is enabled.
 	// Called after each flush. Atomic because it is set while flush workers
@@ -6016,7 +6026,11 @@ func (b *ArrowBuffer) flushPartitionedData(ctx context.Context, bufferKey, datab
 	}
 
 	// The DATE/TIMESTAMP type of each epoch-microsecond column the
-	// measurement stores or a types=native import declared (#2013).
+	// measurement stores (#2013). Held from the decision through the
+	// files' field schema registration, against a types=native admission.
+	typeLock := b.typeLock(database + "/" + measurement)
+	typeLock.RLock()
+	defer typeLock.RUnlock()
 	columnTypes := b.flushColumnTypes(ctx, database, measurement, merged.Data)
 	b.coerceTemporalColumns(database, measurement, merged, columnTypes)
 

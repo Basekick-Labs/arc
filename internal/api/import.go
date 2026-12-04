@@ -65,6 +65,9 @@ type ImportHandler struct {
 	authManager *auth.AuthManager
 	rbacManager RBACChecker
 	router      *cluster.Router
+	// clusterMode is cluster.enabled: types=native is refused on a cluster
+	// (#2013), also on a node whose coordinator did not start (no router).
+	clusterMode bool
 
 	// Stats
 	totalRequests atomic.Int64
@@ -93,6 +96,11 @@ func (h *ImportHandler) SetAuthAndRBAC(authManager *auth.AuthManager, rbacManage
 }
 
 // SetRouter configures cluster write forwarding for import requests.
+// SetClusterMode records cluster.enabled (#2013).
+func (h *ImportHandler) SetClusterMode(enabled bool) {
+	h.clusterMode = enabled
+}
+
 func (h *ImportHandler) SetRouter(router *cluster.Router) {
 	h.router = router
 }

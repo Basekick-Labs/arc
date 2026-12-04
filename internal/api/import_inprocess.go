@@ -296,6 +296,10 @@ func (h *ImportHandler) importCSV(c *fiber.Ctx, database, measurement string, up
 	if err != nil {
 		return nil, err
 	}
+	// Read the measurement's stored column types if this process has not
+	// (#2013): a CSV value a DATE or TIMESTAMP column cannot take is then
+	// refused by the write, not written as NULL by the flush.
+	h.arrowBuffer.StoredColumnTypes(writeCtx, database, measurement)
 	defer release()
 
 	// Validation pass.
@@ -398,7 +402,7 @@ func (h *ImportHandler) handleParquetImport(c *fiber.Ctx) error {
 		return err
 	}
 	nativeTypes, terr := parseImportTypes(c.Query("types", ""))
-	if terr == nil && nativeTypes && h.router != nil {
+	if terr == nil && nativeTypes && (h.router != nil || h.clusterMode) {
 		terr = &importError{StatusCode: fiber.StatusBadRequest, Message: "types=native is not available on a cluster in this release"}
 	}
 	if terr != nil {

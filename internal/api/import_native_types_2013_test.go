@@ -24,7 +24,7 @@ import (
 // newNativeImport is newChunkedImport with the field schema registry that
 // types=native needs (#2013), over storage root dir ("" for a new one): a
 // second call on the same dir is a restart, with nothing in memory.
-func newNativeImport(t *testing.T, dir string) *chunkedImport {
+func newNativeImport(t *testing.T, dir string, opts ...func(*ImportHandler)) *chunkedImport {
 	t.Helper()
 	setVar(t, &importGroupBudgetOverride, 0)
 	if dir == "" {
@@ -41,6 +41,9 @@ func newNativeImport(t *testing.T, dir string) *chunkedImport {
 	t.Cleanup(func() { buf.Close() })
 	h := NewImportHandler(zerolog.Nop())
 	h.SetArrowBuffer(buf)
+	for _, o := range opts {
+		o(h)
+	}
 	return &chunkedImport{app: importApp(t, h), buf: buf, dir: dir}
 }
 
@@ -122,6 +125,12 @@ func TestParquetImportNativeTypesRefusals2013(t *testing.T) {
 		ci := newNativeImport(t, "")
 		status, body := ci.post(t, "/api/v1/import/parquet?db=d&measurement=m&types=nativ", duckdbParquet(t, nativeFileSQL, ""))
 		require.Equal(t, http.StatusBadRequest, status, body)
+	})
+	t.Run("cluster mode", func(t *testing.T) {
+		ci := newNativeImport(t, "", func(h *ImportHandler) { h.SetClusterMode(true) })
+		status, body := ci.post(t, "/api/v1/import/parquet?db=d&measurement=m&types=native", duckdbParquet(t, nativeFileSQL, ""))
+		require.Equal(t, http.StatusBadRequest, status, body)
+		require.Contains(t, body["error"], "not available on a cluster")
 	})
 	t.Run("no field schema registry", func(t *testing.T) {
 		ci := newChunkedImport(t, 1000)
@@ -232,4 +241,21 @@ func mustParquetSchema(t *testing.T, data []byte) *arrow.Schema {
 	sc, err := fr.Schema()
 	require.NoError(t, err)
 	return sc
+}
+
+// After a restart, a CSV import reads the stored column types before it
+// writes: a date string into a DATE column is refused (400), not written as
+// NULL by the flush.
+func TestCSVImportIntoNativeColumnAfterRestart2013(t *testing.T) {
+	ci := newNativeImport(t, "")
+	status, body := ci.post(t, "/api/v1/import/parquet?db=d&measurement=m&types=native", duckdbParquet(t, "SELECT TIMESTAMP '2026-01-01' AS time, DATE '1998-09-02' AS shipdate", ""))
+	require.Equal(t, http.StatusOK, status, body)
+	require.NoError(t, ci.buf.FlushAllAndWait(context.Background()))
+	ci.buf.Close()
+	ci2 := newNativeImport(t, ci.dir)
+	n := len(ci2.storedFiles(t))
+	status, body = ci2.post(t, "/api/v1/import/csv?db=d&measurement=m", []byte("time,shipdate\n2026-01-01T01:00:00Z,1998-09-03\n"))
+	require.Equal(t, http.StatusBadRequest, status, body)
+	require.Contains(t, body["error"], "stored as DATE")
+	require.Len(t, ci2.storedFiles(t), n, "nothing written")
 }

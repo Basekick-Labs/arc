@@ -3,6 +3,7 @@ package ingest
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/basekick-labs/arc/internal/config"
@@ -19,6 +20,7 @@ type fieldTypesFake struct {
 	noFiles  bool
 	reads    int
 	ensured  *arrow.Schema
+	unknown  bool
 }
 
 func (f *fieldTypesFake) Ensure(_ context.Context, _, _ string, schema *arrow.Schema, _ []string) error {
@@ -39,6 +41,9 @@ func (f *fieldTypesFake) EnsureFile(context.Context, string, string, *arrow.Sche
 }
 func (f *fieldTypesFake) KnownFieldTypes(string, string) map[string]arrow.DataType { return f.stored }
 func (f *fieldTypesFake) FieldTypes(context.Context, string, string) (map[string]arrow.DataType, bool) {
+	if f.unknown {
+		return nil, false
+	}
 	return f.stored, true
 }
 func (f *fieldTypesFake) StoredFieldTypes(context.Context, string, string) (map[string]arrow.DataType, bool, bool, error) {
@@ -167,11 +172,58 @@ func TestDeclareNativeColumns2013(t *testing.T) {
 
 func TestTemporalWriteChecks2013(t *testing.T) {
 	types := map[string]arrow.DataType{"d": arrow.FixedWidthTypes.Date32, "s": arrow.BinaryTypes.String}
-	require.NoError(t, checkColumnsTemporal(types, "m", map[string][]interface{}{"d": {nil, int64(5), uint32(3)}, "s": {1.5}}))
+	require.NoError(t, checkColumnsTemporal(types, "m", map[string][]interface{}{"d": {nil, int64(2 * epochMicrosPerDay), uint64(epochMicrosPerDay)}, "s": {1.5}}))
+	require.ErrorIs(t, checkColumnsTemporal(types, "m", map[string][]interface{}{"d": {int64(5)}}), ErrColumnTypeChange, "not midnight")
+	require.ErrorIs(t, checkTypedTemporal(types, "m", &TypedColumnBatch{Data: map[string]interface{}{"d": []int64{epochMicrosPerDay, 5}}}), ErrColumnTypeChange, "not midnight")
+	require.NoError(t, checkTypedTemporal(types, "m", &TypedColumnBatch{Data: map[string]interface{}{"d": []int64{epochMicrosPerDay, 5}}, Validity: map[string][]bool{"d": {true, false}}}), "NULL row not checked")
+	ts := map[string]arrow.DataType{"t": &arrow.TimestampType{Unit: arrow.Microsecond}}
+	require.NoError(t, checkColumnsTemporal(ts, "m", map[string][]interface{}{"t": {int64(5)}}), "any integer into TIMESTAMP")
 	require.ErrorIs(t, checkColumnsTemporal(types, "m", map[string][]interface{}{"d": {nil, 1.5}}), ErrColumnTypeChange)
 	require.ErrorIs(t, checkColumnsTemporal(types, "m", map[string][]interface{}{"d": {"1998-09-02"}}), ErrColumnTypeChange)
-	require.NoError(t, checkTypedTemporal(types, "m", &TypedColumnBatch{Data: map[string]interface{}{"d": []int64{1}}}))
+	require.NoError(t, checkTypedTemporal(types, "m", &TypedColumnBatch{Data: map[string]interface{}{"d": []int64{epochMicrosPerDay}}}))
 	require.NoError(t, checkTypedTemporal(types, "m", &TypedColumnBatch{Data: map[string]interface{}{"d": []string{""}}, Validity: map[string][]bool{"d": {false}}}))
 	require.ErrorIs(t, checkTypedTemporal(types, "m", &TypedColumnBatch{Data: map[string]interface{}{"d": []float64{1}}}), ErrColumnTypeChange)
 	require.ErrorIs(t, checkTypedTemporal(types, "m", &TypedColumnBatch{Data: map[string]interface{}{"d": []bool{true, false}}, Validity: map[string][]bool{"d": {false, true}}}), ErrColumnTypeChange)
+}
+
+// A types=native admission waits for a flush of the measurement that is
+// deciding its column types (holding the read side of the type lock), so
+// that flush cannot write BIGINT after the declaration.
+func TestDeclareWaitsForDecidingFlush2013(t *testing.T) {
+	backend, err := storage.NewLocalBackend(t.TempDir(), zerolog.Nop())
+	require.NoError(t, err)
+	b := NewArrowBuffer(&config.IngestConfig{MaxBufferSize: 1000, MaxBufferAgeMS: 600000, Compression: "snappy",
+		FlushWorkers: 1, FlushQueueSize: 4, ShardCount: 1, DataPageVersion: "2.0"}, backend, zerolog.Nop())
+	t.Cleanup(func() { b.Close() })
+	b.SetFieldSchema(&fieldTypesFake{noFiles: true})
+	lock := b.typeLock("db/m")
+	lock.RLock()
+	done := make(chan error, 1)
+	go func() {
+		done <- b.DeclareNativeColumns(context.Background(), "db", "m", map[string]arrow.DataType{"d": arrow.FixedWidthTypes.Date32})
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("declared while a flush was deciding: %v", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+	lock.RUnlock()
+	require.NoError(t, <-done)
+}
+
+// When the anchor cannot be read, a column this process has seen stored as
+// DATE keeps DATE (no BIGINT file beside it); so does one the anchor now
+// records at its conflict (bottom) type.
+func TestFlushColumnTypesRemembersTemporal2013(t *testing.T) {
+	f := &fieldTypesFake{stored: map[string]arrow.DataType{"d": arrow.FixedWidthTypes.Date32}}
+	b := &ArrowBuffer{fieldSchema: f}
+	data := map[string]interface{}{"time": []int64{1}, "d": []int64{1}}
+	require.Equal(t, arrow.FixedWidthTypes.Date32, b.flushColumnTypes(context.Background(), "db", "m", data)["d"])
+	f.unknown = true
+	require.Equal(t, arrow.FixedWidthTypes.Date32, b.flushColumnTypes(context.Background(), "db", "m", data)["d"])
+	f.unknown = false
+	f.stored = map[string]arrow.DataType{"d": arrow.FixedWidthTypes.Boolean}
+	require.Equal(t, arrow.FixedWidthTypes.Date32, b.flushColumnTypes(context.Background(), "db", "m", data)["d"])
+	f.stored = map[string]arrow.DataType{}
+	require.Nil(t, b.flushColumnTypes(context.Background(), "db", "m", data)["d"], "an anchor without the column (database deleted) wins")
 }

@@ -2,9 +2,14 @@ package fieldschema
 
 import (
 	"context"
+	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
 )
+
+// fieldTypesRetryDelay is how long FieldTypes waits before its one retry of
+// a failed anchor read. A var for tests.
+var fieldTypesRetryDelay = 200 * time.Millisecond
 
 // KnownFieldTypes is the measurement's registered field types by name
 // (#2013). Same contract as KnownTextBinaryColumns: no I/O, no entry lock,
@@ -48,16 +53,28 @@ func (r *Registry) FieldTypes(ctx context.Context, database, measurement string)
 		e = r.entry(database, measurement)
 		e.mu.Lock()
 		if !e.read.Load() {
-			if r.now().Before(e.retryAfter) {
+			// Not gated by retryAfter: a flush must not go without the
+			// stored types for NegativeTTL after one failed read. One retry.
+			err := r.loadStored(ctx, e)
+			if err != nil && ctx.Err() == nil {
 				e.mu.Unlock()
-				return nil, false
+				select {
+				case <-ctx.Done():
+				case <-time.After(fieldTypesRetryDelay):
+				}
+				e.mu.Lock()
+				if !e.read.Load() {
+					err = r.loadStored(ctx, e)
+				} else {
+					err = nil
+				}
 			}
-			if err := r.loadStored(ctx, e); err != nil {
+			if err != nil {
 				e.mu.Unlock()
 				r.logger.Warn().Err(err).
 					Str("database", database).
 					Str("measurement", measurement).
-					Msg("Field schema anchor unavailable; this flush writes integer columns as BIGINT")
+					Msg("Field schema anchor unavailable; its stored column types are not known to this write")
 				return nil, false
 			}
 		}
@@ -84,11 +101,26 @@ func (r *Registry) StoredFieldTypes(ctx context.Context, database, measurement s
 	if err := r.loadStored(ctx, e); err != nil {
 		return nil, false, false, err
 	}
+	types = map[string]arrow.DataType{}
+	// A file whose registration failed is in pending: its types are in
+	// storage even though the anchor does not record them yet.
+	if e.pending != nil {
+		for _, f := range e.pending.Fields() {
+			types[f.Name] = f.Type
+		}
+	}
 	if e.absent || e.schema == nil {
+		if len(types) > 0 {
+			return types, false, false, nil
+		}
 		return nil, false, false, nil
 	}
-	types = make(map[string]arrow.DataType, e.schema.NumFields())
 	for _, f := range e.schema.Fields() {
+		if _, ok := types[f.Name]; ok {
+			// Keep the pending (written, unregistered) type, so a caller
+			// that compares types sees a file that disagrees.
+			continue
+		}
 		types[f.Name] = f.Type
 	}
 	return types, true, e.complete, nil
