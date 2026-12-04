@@ -140,11 +140,14 @@ func (c *Coordinator) stagedObject() bool {
 }
 
 // CompactionInputLookup describes path as the cluster manifest lists it, for
-// a staged job: false unless it is a hot registered file no staged job owns.
+// a staged job: false unless it is a hot registered file no staged job or
+// re-home job owns. The FSM refuses to stage a job over a re-home job's path
+// anyway; refusing it here keeps such a job from being written at all
+// (#2022).
 func (c *Coordinator) CompactionInputLookup(path string) (int64, string, bool) {
 	fsm := c.raftNode.FSM()
 	e, ok := fsm.GetFile(path)
-	if !ok || (e.Tier != "" && e.Tier != "hot") || fsm.StagedCompactionOwns(path) {
+	if !ok || (e.Tier != "" && e.Tier != "hot") || fsm.StagedCompactionOwns(path) || fsm.RehomeOwns(path) {
 		return 0, "", false
 	}
 	return e.SizeBytes, e.SHA256, true

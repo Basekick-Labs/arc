@@ -267,7 +267,7 @@ func (w *CompletionWatcher) applyBacklog(ctx context.Context, paths []string) {
 			}
 			ev.Int("dropped", dropped).Int("failed", failed).Interface("reasons", dropReasons).
 				Strs("sample_job_ids", dropSample).Bool("more_pending", dropBudgetHit).
-				Msg("Dropped staged compactions that could never stage (failed ones are retried next pass); their inputs that left the cluster manifest are gone, the others stay for a later cycle")
+				Msg("Dropped staged compactions that could never stage (failed ones are retried next pass); their inputs that left the cluster manifest are removed here (or by the re-home job or DELETE that took them, once this node's reads allow), the others stay for a later cycle")
 		}
 	}()
 	for i, p := range waiting {

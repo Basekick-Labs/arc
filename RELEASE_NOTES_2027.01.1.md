@@ -2,6 +2,17 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Fix: a staged compaction that ends without a commit leaves a re-home source and a DELETE's old file to the jobs that hold them ([#2022](https://github.com/Basekick-Labs/arc/issues/2022))
+
+**Who is affected:** clusters on local storage with replication, once compaction commit is on (the cluster turns it on when every node supports it), with file re-home in use or row `DELETE`s running while compaction jobs wait or are refused.
+
+A compaction job that ends without a commit removes this node's copy of each input the cluster manifest no longer lists. It removed it at once, past two holds the cluster keeps on exactly such files:
+
+- **A re-home job's source.** A job waiting for a staging slot (#2011) can list a file a re-home job then takes (re-home refuses only files the cluster has staged). At the latch the waiting job can no longer stage, and dropping it unlinked the source while queries that started before the latch could still be reading it, and while the reads of a node that records the job still counted it. With the default `compaction.refuse_misfiled_inputs = true` this takes a daily job over a file filed in another hour of its day, or a file with no usable time.
+- **A `DELETE` rewrite's old file.** A row `DELETE` replaces a file by a rewrite of it; this node keeps the old file until the rewrite has reached it, or its reads miss every row the `DELETE` kept. A compaction job over that file (waiting, or staged, whose commit the rewrite then refused) unlinked it at once when it ended, and until the rewrite arrived this node's queries returned none of those rows.
+
+Now the job leaves a re-home job's source to the job, which unlinks it once this node's reads from before its latch end, and hands a `DELETE` rewrite's old file to the delete workers, which keep it until the rewrite lands (a restart re-derives that wait from the stale-local journal, as it already did). Every other input is removed by the job as before, before its record, so a failed removal is still retried. A compaction job is also no longer written over a file a re-home job owns; the cluster refused to stage one already. The `DELETE` case needs `cluster.replication_catchup_enabled` (the stale-local journal), as the `DELETE` wait itself does.
+
 ## Fix: DECIMAL values round correctly when converted to float64 ([#2014](https://github.com/Basekick-Labs/arc/issues/2014))
 
 A `DECIMAL` value with a fractional part is returned as the `float64` nearest to it. Before, some values came back one unit in the last place off: `SELECT 22225.35::DECIMAL(38,2)` answered `22225.350000000002` on `/api/v1/query`, `/api/v1/query/arrow`, `/api/v1/query/msgpack` and Flight SQL, and the Parquet import stored a `DECIMAL` column without an `ingest.decimal_columns` spec the same way. The conversion multiplied the unscaled value by a floating-point power-of-ten reciprocal, which is not correctly rounded; it now divides by the exact power of ten when the unscaled value's magnitude is below 2^53 and the scale at most 22, and otherwise parses the exact decimal text. `DECIMAL` columns of scale 0 are still returned as integers, and continuous queries already wrote the correctly rounded value (#2013).
