@@ -211,6 +211,15 @@ type CompletionWatcher struct {
 	reg             stagedRegistry
 	lastOrphanSweep time.Time
 
+	// The staged backlog (#2011, watcher_backlog.go): the local staged
+	// manifests, read once (loop goroutine only), and its size and the jobs
+	// waiting for a slot (atomic, read by the manager and Stats).
+	backlog               map[string]*backlogEntry
+	lastBacklogInputCheck time.Time
+	lastBacklogWaitLog    time.Time
+	backlogSize           atomic.Int64
+	backlogWaiting        atomic.Int64
+
 	// Metrics (atomic for lock-free observability via Stats)
 	pollsTotal         atomic.Int64 // total scan cycles attempted
 	manifestsSeen      atomic.Int64 // manifests observed across all polls
@@ -307,7 +316,17 @@ func (w *CompletionWatcher) PendingCommits() (sourcesDeleted int, outputWritten 
 	if err != nil {
 		return 0, nil, err
 	}
-	for _, path := range paths {
+	// A staged manifest counts only in its commit branch (below); a large
+	// backlog is not read again on every quiescer tick (#2011).
+	w.reg.mu.Lock()
+	unstaged := paths[:0:0]
+	for _, p := range paths {
+		if !w.reg.paths[p] {
+			unstaged = append(unstaged, p)
+		}
+	}
+	w.reg.mu.Unlock()
+	for _, path := range unstaged {
 		manifest, rerr := readCompletionManifest(path)
 		if rerr != nil {
 			continue
@@ -321,7 +340,8 @@ func (w *CompletionWatcher) PendingCommits() (sourcesDeleted int, outputWritten 
 	}
 	// A staged job in its commit branch has deleted its inputs from the
 	// manifest and is finishing; the pause waits for it like a phase 2.
-	// Staged jobs before their commit end at the pause on their own.
+	// Jobs the cluster staged and has not committed end at the pause on
+	// their own; jobs it never staged wait for the pause to end (#2011).
 	return sourcesDeleted + w.committingCount(), outputWritten, nil
 }
 
@@ -339,6 +359,8 @@ func (w *CompletionWatcher) Stats() map[string]int64 {
 		"delete_calls":         w.deleteCalls.Load(),
 		"batch_calls":          w.batchCalls.Load(),
 		"last_poll_at":         w.lastPollAt.Load(),
+		"staged_backlog":       w.backlogSize.Load(),
+		"staged_waiting_slot":  w.backlogWaiting.Load(),
 	}
 }
 
@@ -383,15 +405,21 @@ func (w *CompletionWatcher) poll(ctx context.Context) {
 		w.logger.Warn().Err(err).Str("dir", w.cfg.Dir).Msg("Failed to list pending completion manifests")
 		return
 	}
+	other := paths
 	if w.cfg.Staged != nil {
-		w.refreshStagedInputs(paths)
-		w.abortOrphanStaged(ctx)
+		other = w.refreshBacklog(paths)
+		if len(w.backlog) > 0 {
+			w.applyBacklog(ctx, paths)
+		} else {
+			w.backlogWaiting.Store(0)
+			w.abortOrphanStaged(ctx)
+		}
 	}
-	if len(paths) == 0 {
+	if len(other) == 0 {
 		return
 	}
 
-	for _, path := range paths {
+	for _, path := range other {
 		// Check ctx between manifests so shutdown is responsive even on a
 		// large backlog. We don't check mid-apply because a single apply
 		// is bounded by ApplyTimeout and is expected to be sub-second.
@@ -512,7 +540,12 @@ func (w *CompletionWatcher) applyOne(ctx context.Context, path string) {
 	// parent drops a finished job's record once its subprocess exited
 	// (#1343), and Manager.CleanupOrphanedCompletionManifests at startup.
 	if manifest.State == CompletionStateStaged {
-		w.applyStaged(ctx, path, manifest)
+		// With a staged commit wired, staged manifests are the backlog's
+		// (applyBacklog, after its barrier): one that became staged since
+		// this poll's listing is picked up by the next.
+		if w.cfg.Staged == nil {
+			w.applyStaged(ctx, path, manifest)
+		}
 		return
 	}
 	if manifest.State == CompletionStateWritingOutput {

@@ -163,7 +163,9 @@ func (s stagedCommitter) outcome(err error) (compaction.StagedOutcome, error) {
 	switch raft.CompactionConflictReason(err) {
 	case raft.CompactionCommitted:
 		return compaction.StagedCommitted, err
-	case raft.CompactionPaused, raft.CompactionFull, raft.CompactionHolders:
+	case raft.CompactionFull:
+		return compaction.StagedFull, err
+	case raft.CompactionPaused, raft.CompactionHolders:
 		return compaction.StagedRetry, err
 	case "":
 		// Not a conflict: the FSM refused the command outright (a job id or
@@ -303,6 +305,12 @@ func (s stagedCommitter) ForcePull(job compaction.StagedJob) {
 	if e, ok := s.c.raftNode.FSM().GetFile(job.Output.Path); ok && s.c.puller != nil {
 		s.c.puller.PullOwn(e)
 	}
+}
+
+func (s stagedCommitter) WakeFinisher() { s.c.wakeFinisher() }
+
+func (s stagedCommitter) StagedFree() int {
+	return s.c.raftNode.FSM().StagedCompactionFree()
 }
 
 func (s stagedCommitter) OwnStaged() []string {
