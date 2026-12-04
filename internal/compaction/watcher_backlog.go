@@ -36,6 +36,12 @@ const backlogInputCheckEvery = time.Minute
 // backlogWaitLogEvery paces the log line for jobs waiting for a slot.
 const backlogWaitLogEvery = time.Minute
 
+// backlogDropBudget bounds the time a pass spends ending waiting jobs that
+// can never stage. Those ends use the pass's manifest view (no barrier each),
+// so the pass must stay short; the rest are ended by the following passes,
+// which check inputs again at once instead of waiting backlogInputCheckEvery.
+var backlogDropBudget = 2 * time.Second
+
 // backlogEntry is what the watcher keeps of one staged manifest between
 // polls: enough to ask the cluster about the job and to check that it can
 // still stage, not the manifest itself.
@@ -238,10 +244,15 @@ func (w *CompletionWatcher) applyBacklog(ctx context.Context, paths []string) {
 	}
 
 	free := sc.StagedFree()
-	checkInputs := time.Since(w.lastBacklogInputCheck) >= backlogInputCheckEvery
+	checkInputs := w.backlogDropsPending || time.Since(w.lastBacklogInputCheck) >= backlogInputCheckEvery
 	if checkInputs {
 		w.lastBacklogInputCheck = time.Now()
 	}
+	w.backlogDropsPending = false
+	dropUntil := time.Now().Add(backlogDropBudget)
+	dropped, dropBudgetHit := 0, false
+	dropReasons := map[string]int{}
+	var dropSample []string
 	short := 0
 	for i, p := range waiting {
 		if ctx.Err() != nil {
@@ -255,7 +266,21 @@ func (w *CompletionWatcher) applyBacklog(ctx context.Context, paths []string) {
 		}
 		e := w.backlog[p]
 		if why := w.backlogDead(e, checkInputs); why != "" {
-			w.endBacklogEntry(ctx, p, why)
+			// Past the budget, dead jobs wait for the next pass; the loop
+			// goes on for the jobs that can still stage.
+			if dropBudgetHit {
+				continue
+			}
+			if w.endBacklogEntry(ctx, p, why) {
+				dropped++
+				dropReasons[why]++
+				if len(dropSample) < 3 {
+					dropSample = append(dropSample, e.jobID)
+				}
+			}
+			if time.Now().After(dropUntil) {
+				dropBudgetHit = true
+			}
 			continue
 		}
 		if free <= 0 {
@@ -281,6 +306,13 @@ func (w *CompletionWatcher) applyBacklog(ctx context.Context, paths []string) {
 		}
 	}
 	w.backlogWaiting.Store(int64(short))
+	w.backlogDropsPending = dropBudgetHit
+	if dropped > 0 {
+		w.backlogDeadDropped.Add(int64(dropped))
+		w.logger.Info().Int("dropped", dropped).Interface("reasons", dropReasons).Strs("sample_job_ids", dropSample).
+			Bool("more_pending", dropBudgetHit).
+			Msg("Dropped staged compactions that can never stage; local copies of inputs that left the cluster manifest were removed, and a later cycle compacts the rest")
+	}
 	if short > 0 && time.Since(w.lastBacklogWaitLog) >= backlogWaitLogEvery {
 		w.lastBacklogWaitLog = time.Now()
 		w.logger.Info().Int("waiting", short).Int("backlog", len(w.backlog)).
@@ -288,23 +320,29 @@ func (w *CompletionWatcher) applyBacklog(ctx context.Context, paths []string) {
 	}
 }
 
-// endBacklogEntry ends a waiting job that can never stage.
-func (w *CompletionWatcher) endBacklogEntry(ctx context.Context, path, why string) {
+// endBacklogEntry ends a waiting job that can never stage, on the pass's
+// manifest view, and reports whether it ended.
+func (w *CompletionWatcher) endBacklogEntry(ctx context.Context, path, why string) bool {
 	if w.cfg.Storage == nil {
-		return
+		return false
 	}
 	m, ok := w.readBacklogManifest(path)
 	if !ok || m.State != CompletionStateStaged {
-		return
+		return false
 	}
 	job, ok := stagedJobOf(m)
 	if !ok {
 		w.applyStaged(ctx, path, m) // ends a malformed manifest
-		return
+		return false
 	}
 	if job.Object {
-		w.endStagedObject(ctx, path, job, why)
-		return
+		return w.endStagedObjectAs(ctx, path, job, why, true)
 	}
-	w.endStaged(ctx, path, job, why)
+	return w.endStagedAs(ctx, path, job, why, true)
+}
+
+// StagedDeadDropped is the number of waiting staged jobs dropped because they
+// could never stage, since start.
+func (w *CompletionWatcher) StagedDeadDropped() int {
+	return int(w.backlogDeadDropped.Load())
 }

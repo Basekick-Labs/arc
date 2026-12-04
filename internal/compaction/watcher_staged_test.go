@@ -435,10 +435,14 @@ func TestStagedEndRemovesInputsOthersRemoved(t *testing.T) {
 	if r.exists(r.job.Inputs[0].Path) || !r.exists(r.job.Inputs[1].Path) || r.manifestKept() {
 		t.Fatalf("input a %v, b %v, manifest %v", r.exists(r.job.Inputs[0].Path), r.exists(r.job.Inputs[1].Path), r.manifestKept())
 	}
-	// Not caught up with the manifest: nothing removed, retried.
+	// Not caught up with the manifest: nothing removed, retried. (The
+	// backlog's dead-job check is held off, so the job reaches the refused
+	// stage and endStaged's own barrier; a job the pass finds dead ends on
+	// the pass's barrier instead, TestBacklogDropsDeadJobsOnThePassBarrier.)
 	r2 := newStagedRig(t)
 	delete(r2.fc.registered, r2.job.Inputs[0].Path)
 	r2.fc.stageOut = StagedRefused
+	r2.w.lastBacklogInputCheck = time.Now()
 	calls := 0
 	r2.fc.syncErr = nil
 	r2.w.cfg.Staged = &syncFailsAfter{fakeCommitter: r2.fc, n: 1, calls: &calls}

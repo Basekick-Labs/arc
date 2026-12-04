@@ -422,3 +422,75 @@ func TestBacklogWaitingResetsWhenTheBacklogEmpties(t *testing.T) {
 		t.Fatalf("StagedWaiting = %d with %d manifests left", got, r.left())
 	}
 }
+
+// Waiting jobs whose inputs left the manifest are dropped on the pass's
+// barrier, not one barrier each.
+func TestBacklogDropsDeadJobsOnThePassBarrier(t *testing.T) {
+	r := newBacklogRig(t, 4, 30)
+	for _, j := range r.jobs {
+		delete(r.c.registered, j.Inputs[0].Path)
+	}
+	r.poll()
+	if r.left() != 0 {
+		t.Fatalf("%d manifests left", r.left())
+	}
+	if r.c.syncs != 1 {
+		t.Fatalf("%d barriers for 30 dead jobs, want 1 (the pass's)", r.c.syncs)
+	}
+	if got := r.w.StagedDeadDropped(); got != 30 {
+		t.Fatalf("StagedDeadDropped = %d, want 30", got)
+	}
+	for _, j := range r.jobs {
+		if ok, _ := r.backend.Exists(context.Background(), j.Inputs[0].Path); ok {
+			t.Fatalf("local copy of a removed input kept: %s", j.Inputs[0].Path)
+		}
+	}
+}
+
+// The drop budget bounds a pass: past it, dead jobs wait for the next pass,
+// which checks inputs again at once; a job after them that can stage still
+// stages in the first pass.
+func TestBacklogDropBudgetSpreadsDropsAcrossPasses(t *testing.T) {
+	old := backlogDropBudget
+	backlogDropBudget = time.Nanosecond // one drop per pass
+	t.Cleanup(func() { backlogDropBudget = old })
+	r := newBacklogRig(t, 64, 6)
+	for _, j := range r.jobs[:5] {
+		delete(r.c.registered, j.Inputs[0].Path)
+	}
+	live := r.jobs[5]
+	r.poll()
+	if !r.c.staged[live.JobID] {
+		t.Fatal("a job after the dead ones did not stage in the pass that hit the budget")
+	}
+	if got := r.w.StagedDeadDropped(); got != 1 {
+		t.Fatalf("dropped %d in the first pass, want 1", got)
+	}
+	for i := 2; i <= 5; i++ {
+		r.poll()
+		if got := r.w.StagedDeadDropped(); got != i {
+			t.Fatalf("after pass %d: dropped %d; the next pass did not continue", i, got)
+		}
+	}
+}
+
+// A pause that starts after the pass looked: a dead job is not ended on the
+// pass's view (a restore could put its inputs back).
+func TestBacklogDeadDropStopsAtAPause(t *testing.T) {
+	r := newBacklogRig(t, 4, 3)
+	for _, j := range r.jobs {
+		delete(r.c.registered, j.Inputs[0].Path)
+	}
+	m, err := readCompletionManifest(filepath.Join(r.dir, r.jobs[0].JobID+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, _ := stagedJobOf(m)
+	r.paused = true
+	if r.w.endStagedAs(context.Background(), filepath.Join(r.dir, job.JobID+".json"), job, "test", true) {
+		t.Fatal("ended under a pause")
+	}
+	if ok, _ := r.backend.Exists(context.Background(), job.Inputs[0].Path); !ok {
+		t.Fatal("an input removed under a pause")
+	}
+}

@@ -219,6 +219,10 @@ type CompletionWatcher struct {
 	lastBacklogWaitLog    time.Time
 	backlogSize           atomic.Int64
 	backlogWaiting        atomic.Int64
+	backlogDeadDropped    atomic.Int64
+	// backlogDropsPending: the last pass ran out of its drop budget with
+	// dead jobs left; the next checks inputs at once (loop goroutine only).
+	backlogDropsPending bool
 
 	// Metrics (atomic for lock-free observability via Stats)
 	pollsTotal         atomic.Int64 // total scan cycles attempted
@@ -361,6 +365,7 @@ func (w *CompletionWatcher) Stats() map[string]int64 {
 		"last_poll_at":         w.lastPollAt.Load(),
 		"staged_backlog":       w.backlogSize.Load(),
 		"staged_waiting_slot":  w.backlogWaiting.Load(),
+		"staged_dead_dropped":  w.backlogDeadDropped.Load(),
 	}
 }
 
