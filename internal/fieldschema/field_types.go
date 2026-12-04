@@ -31,8 +31,15 @@ func (r *Registry) KnownFieldTypes(database, measurement string) map[string]arro
 	if m := e.fieldTypes.Load(); m != nil {
 		return *m
 	}
+	if e.read.Load() {
+		return noFieldTypes // read: the measurement has no anchor
+	}
 	return nil
 }
+
+// noFieldTypes answers for a measurement whose anchor was read and is
+// absent: known, and empty. Never modified.
+var noFieldTypes = map[string]arrow.DataType{}
 
 // FieldTypes is the measurement's registered field types for a flush
 // (#2013): the column types the files already written hold, which a flush
@@ -124,6 +131,39 @@ func (r *Registry) StoredFieldTypes(ctx context.Context, database, measurement s
 		types[f.Name] = f.Type
 	}
 	return types, true, e.complete, nil
+}
+
+// Declare records schema's fields in the measurement's stored anchor (#2013,
+// a types=native import's columns, written before any of its rows). Unlike
+// Ensure, nothing of schema stays behind when it fails: not in the
+// published view (a flush would write the columns with these types while
+// the caller refused the import) and not in pending (a later read would
+// report them as stored). The anchor is created complete when the
+// measurement has no files.
+func (r *Registry) Declare(ctx context.Context, database, measurement string, schema *arrow.Schema) error {
+	if !r.Enabled() {
+		return nil
+	}
+	incoming := Normalize(schema, nil)
+	if incoming == nil || incoming.NumFields() == 0 {
+		return nil
+	}
+	e := r.entry(database, measurement)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	saved := struct {
+		schema, pending         *arrow.Schema
+		complete, absent, dirty bool
+	}{e.schema, e.pending, e.complete, e.absent, e.dirty}
+	err := r.publishLocked(ctx, e, incoming, nil)
+	if err != nil {
+		e.schema, e.pending = saved.schema, saved.pending
+		e.complete, e.absent, e.dirty = saved.complete, saved.absent, saved.dirty
+		e.loaded = false // re-read before the next registration
+		e.verifiedAt = time.Time{}
+		e.publishFolds()
+	}
+	return err
 }
 
 // HasNoFiles reports whether the measurement has no files in the storage

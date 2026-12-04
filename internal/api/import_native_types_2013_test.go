@@ -259,3 +259,66 @@ func TestCSVImportIntoNativeColumnAfterRestart2013(t *testing.T) {
 	require.Contains(t, body["error"], "stored as DATE")
 	require.Len(t, ci2.storedFiles(t), n, "nothing written")
 }
+
+// A database deleted and recreated in the same process: a BOOLEAN column
+// with the name of a column the old database held as DATE stays BOOLEAN
+// (deep review B1: the remembered DATE type was applied to it, nulling the
+// booleans and making the partition unreadable).
+func TestDeletedDatabaseForgetsTemporalColumns2013(t *testing.T) {
+	setVar(t, &importGroupBudgetOverride, 0)
+	dir := t.TempDir()
+	backend, err := storage.NewLocalBackend(dir, zerolog.Nop())
+	require.NoError(t, err)
+	buf := ingest.NewArrowBuffer(&config.IngestConfig{
+		MaxBufferSize: 1000, MaxBufferAgeMS: 600000, Compression: "snappy",
+		FlushWorkers: 2, FlushQueueSize: 8, ShardCount: 2, DataPageVersion: "2.0",
+	}, backend, zerolog.Nop())
+	reg := fieldschema.New(backend, nil, fieldschema.Options{Enabled: true}, zerolog.Nop())
+	buf.SetFieldSchema(reg)
+	t.Cleanup(func() { buf.Close() })
+	h := NewImportHandler(zerolog.Nop())
+	h.SetArrowBuffer(buf)
+	ci := &chunkedImport{app: importApp(t, h), buf: buf, dir: dir}
+
+	status, body := ci.post(t, "/api/v1/import/parquet?db=d&measurement=m&types=native", duckdbParquet(t, "SELECT TIMESTAMP '2026-01-01' AS time, DATE '1998-09-02' AS flag", ""))
+	require.Equal(t, http.StatusOK, status, body)
+	require.NotEmpty(t, ci.storedFiles(t))
+
+	require.NoError(t, os.RemoveAll(filepath.Join(dir, "d")))
+	require.NoError(t, reg.DeleteDatabase(context.Background(), "d"))
+
+	ctx := context.Background()
+	require.NoError(t, buf.WriteColumnarDirect(ctx, "d", "m", map[string][]interface{}{"time": {int64(1767225600000000)}, "flag": {true}}))
+	require.NoError(t, buf.FlushAllAndWait(ctx))
+	require.NoError(t, buf.WriteColumnarDirect(ctx, "d", "m", map[string][]interface{}{"time": {int64(1767225600000001)}, "flag": {true}}))
+	typ, vals := ci.storedValues(t, "flag")
+	require.Equal(t, "BOOLEAN", typ)
+	require.Equal(t, []string{"true", "true"}, vals)
+}
+
+// A '_'-prefixed DATE/TIMESTAMP file column (ingest never writes those) is
+// not declared into the anchor (deep review M2: a phantom always-NULL
+// column in SELECT *).
+func TestUnderscoreColumnNotDeclared2013(t *testing.T) {
+	ci := newNativeImport(t, "")
+	status, body := ci.post(t, "/api/v1/import/parquet?db=d&measurement=m&types=native", duckdbParquet(t, "SELECT TIMESTAMP '2026-01-01' AS time, TIMESTAMPTZ '2026-01-01 00:00:00+00' AS _loaded_at, DATE '1998-09-02' AS shipdate", ""))
+	require.Equal(t, http.StatusOK, status, body)
+	ci.storedFiles(t)
+	anchor := ci.anchorFieldNames(t)
+	require.NotContains(t, anchor, "_loaded_at")
+	require.Contains(t, anchor, "shipdate")
+}
+
+// anchorFieldNames reads the measurement d/m's stored field schema anchor.
+func (ci *chunkedImport) anchorFieldNames(t *testing.T) []string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(ci.dir, fieldschema.AnchorKey("d", "m")))
+	require.NoError(t, err)
+	sc, err := fieldschema.DecodeAnchor(data)
+	require.NoError(t, err)
+	var names []string
+	for _, f := range sc.Fields() {
+		names = append(names, f.Name)
+	}
+	return names
+}

@@ -2,12 +2,16 @@ package ingest
 
 import (
 	"context"
+	"errors"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/basekick-labs/arc/internal/config"
 	"github.com/basekick-labs/arc/internal/storage"
+	"github.com/basekick-labs/arc/internal/tiering"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 )
@@ -21,9 +25,13 @@ type fieldTypesFake struct {
 	reads    int
 	ensured  *arrow.Schema
 	unknown  bool
+	failErr  error
 }
 
-func (f *fieldTypesFake) Ensure(_ context.Context, _, _ string, schema *arrow.Schema, _ []string) error {
+func (f *fieldTypesFake) Declare(_ context.Context, _, _ string, schema *arrow.Schema) error {
+	if f.failErr != nil {
+		return f.failErr
+	}
 	f.ensured = schema
 	merged := map[string]arrow.DataType{}
 	for k, v := range f.stored {
@@ -168,6 +176,23 @@ func TestDeclareNativeColumns2013(t *testing.T) {
 	require.Nil(t, f.ensured)
 
 	require.ErrorIs(t, newBuf(nil).DeclareNativeColumns(ctx, "db", "m", cols), ErrNativeTypesUnavailable)
+
+	// A failed anchor write is retryable (503), and declares nothing.
+	f = &fieldTypesFake{noFiles: true, failErr: errors.New("store down")}
+	err := newBuf(f).DeclareNativeColumns(ctx, "db", "m", cols)
+	require.ErrorIs(t, err, ErrNativeTypesRetry)
+	require.Contains(t, err.Error(), "store down")
+	require.Nil(t, f.stored)
+
+	// Columns ingest never writes ('_'-prefixed) are not declared.
+	f = &fieldTypesFake{noFiles: true}
+	require.NoError(t, newBuf(f).DeclareNativeColumns(ctx, "db", "m", map[string]arrow.DataType{"_loaded_at": ts}))
+	require.Nil(t, f.ensured)
+
+	// Tiered storage refuses before anything else.
+	b := newBuf(&fieldTypesFake{noFiles: true})
+	b.tieringManager = &tiering.Manager{}
+	require.ErrorIs(t, b.DeclareNativeColumns(ctx, "db", "m", cols), ErrNativeTypesUnavailable)
 }
 
 func TestTemporalWriteChecks2013(t *testing.T) {
@@ -224,6 +249,43 @@ func TestFlushColumnTypesRemembersTemporal2013(t *testing.T) {
 	f.unknown = false
 	f.stored = map[string]arrow.DataType{"d": arrow.FixedWidthTypes.Boolean}
 	require.Equal(t, arrow.FixedWidthTypes.Date32, b.flushColumnTypes(context.Background(), "db", "m", data)["d"])
+	bools := map[string]interface{}{"time": []int64{1}, "d": []bool{true}}
+	require.Nil(t, b.flushColumnTypes(context.Background(), "db", "m", bools)["d"], "a real BOOLEAN column keeps BOOLEAN")
 	f.stored = map[string]arrow.DataType{}
 	require.Nil(t, b.flushColumnTypes(context.Background(), "db", "m", data)["d"], "an anchor without the column (database deleted) wins")
+	require.Nil(t, b.temporalSeen("db/m"), "and is forgotten")
+	f.unknown = true
+	require.Nil(t, b.flushColumnTypes(context.Background(), "db", "m", data)["d"], "not remembered once forgotten")
+}
+
+// A flush logs, rather than silently truncating, values that are not
+// midnight written to a DATE column.
+func TestCoerceLogsTruncatedDates2013(t *testing.T) {
+	var logs strings.Builder
+	b := &ArrowBuffer{logger: zerolog.New(&logs)}
+	batch := &TypedColumnBatch{Data: map[string]interface{}{"time": []int64{1, 2}, "d": []int64{epochMicrosPerDay, 5}}}
+	b.coerceTemporalColumns("db", "m", batch, map[string]arrow.DataType{"d": arrow.FixedWidthTypes.Date32})
+	require.Contains(t, logs.String(), `"values_truncated":1`)
+}
+
+// The admission does not queue on the type lock: a long flush holding it
+// makes the admission give up with a retryable error, without holding back
+// other flushes meanwhile.
+func TestAdmissionLockDoesNotQueue2013(t *testing.T) {
+	old := admissionLockWait
+	admissionLockWait = 50 * time.Millisecond
+	t.Cleanup(func() { admissionLockWait = old })
+	var mu sync.RWMutex
+	mu.RLock()
+	require.Error(t, lockTypesForAdmission(context.Background(), &mu))
+	ok := make(chan struct{})
+	go func() { mu.RLock(); mu.RUnlock(); close(ok) }()
+	select {
+	case <-ok:
+	case <-time.After(time.Second):
+		t.Fatal("a reader was held back")
+	}
+	mu.RUnlock()
+	require.NoError(t, lockTypesForAdmission(context.Background(), &mu))
+	mu.Unlock()
 }

@@ -1357,10 +1357,12 @@ type ArrowBuffer struct {
 	// measurement; temporalCols remembers the temporal columns this process
 	// has seen stored; warmed records the measurements whose anchor a write
 	// has started reading (warmedCount bounds it).
-	typeLocks    sync.Map // "db/measurement" → *sync.RWMutex
-	temporalCols sync.Map // "db/measurement" → map[string]arrow.DataType
-	warmed       sync.Map // "db/measurement" → struct{}
+	typeLocks    [256]sync.RWMutex // striped by a hash of "db/measurement"
+	temporalMu   sync.Mutex        // serializes temporalCols updates
+	temporalCols sync.Map          // "db/measurement" → map[string]arrow.DataType
+	warmed       sync.Map          // "db/measurement" → struct{}
 	warmedCount  atomic.Int64
+	warmWG       sync.WaitGroup // warmFieldTypes reads, waited for by Close
 
 	// Optional file registrar for cluster-wide file manifest (Enterprise peer replication)
 	// Set by cmd/arc/main.go when clustering + peer replication is enabled.
@@ -8175,6 +8177,9 @@ func (b *ArrowBuffer) Close() error {
 
 	// Stop periodic flush
 	b.cancel()
+	// The background anchor reads (warmFieldTypes) derive from b.ctx: they
+	// end now.
+	b.warmWG.Wait()
 	b.flushTimer.Stop()
 
 	// Wait for the workers and the aged sweep to finish, bounded by the budget.

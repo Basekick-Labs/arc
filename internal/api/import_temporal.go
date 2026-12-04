@@ -134,7 +134,7 @@ func (h *ImportHandler) declareNativeColumns(ctx context.Context, database, meas
 		return nil
 	}
 	status := fiber.StatusConflict
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, ingest.ErrNativeTypesRetry) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		status = fiber.StatusServiceUnavailable
 	}
 	return &importError{StatusCode: status, Message: err.Error()}
