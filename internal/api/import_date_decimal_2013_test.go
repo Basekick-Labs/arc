@@ -182,12 +182,16 @@ func TestParquetImportDecimalColumnsFromOtherTypes2013(t *testing.T) {
 func TestParquetImportDecimalColumnsRefusesValuesThatDoNotFit2013(t *testing.T) {
 	setVar(t, &parquetBatchRows, 2)
 	for name, sel := range map[string]string{
-		"lost decimal places": "CASE WHEN i = 4 THEN 1.2345 ELSE 1.25 END::DECIMAL(10,4)",
-		"too many digits":     "CASE WHEN i = 4 THEN 12345678901234.00 ELSE 1.00 END::DECIMAL(18,2)",
-		"not a number":        "CASE WHEN i = 4 THEN 'x' ELSE '1.5' END",
-		"a timestamp":         "TIMESTAMP '2020-01-01'",
-		"NaN":                 "CASE WHEN i = 4 THEN 'NaN'::DOUBLE ELSE 1.5 END",
-		"infinity":            "CASE WHEN i = 4 THEN 'inf'::DOUBLE ELSE 1.5 END",
+		"lost decimal places":        "CASE WHEN i = 4 THEN 1.2345 ELSE 1.25 END::DECIMAL(10,4)",
+		"too many digits":            "CASE WHEN i = 4 THEN 12345678901234.00 ELSE 1.00 END::DECIMAL(18,2)",
+		"not a number":               "CASE WHEN i = 4 THEN 'x' ELSE '1.5' END",
+		"a timestamp":                "TIMESTAMP '2020-01-01'",
+		"NaN":                        "CASE WHEN i = 4 THEN 'NaN'::DOUBLE ELSE 1.5 END",
+		"infinity":                   "CASE WHEN i = 4 THEN 'inf'::DOUBLE ELSE 1.5 END",
+		"string inf":                 "CASE WHEN i = 4 THEN 'inf' ELSE '1.5' END",
+		"string -Infinity":           "CASE WHEN i = 4 THEN '-Infinity' ELSE '1.5' END",
+		"string NaN":                 "CASE WHEN i = 4 THEN 'NaN' ELSE '1.5' END",
+		"scale raised past 127 bits": "CASE WHEN i = 4 THEN 90000000000000000000000000000000000000 ELSE 1 END::DECIMAL(38,0)",
 	} {
 		t.Run(name, func(t *testing.T) {
 			ci := newDecimalImport(t, "m:price=15,2")
@@ -222,6 +226,19 @@ func TestParquetImportHonoursDefaultDecimalColumns2013(t *testing.T) {
 	typ, vals := ci.storedValues(t, "price")
 	require.Equal(t, "DECIMAL(15,2)", typ)
 	require.Equal(t, []string{"12.50"}, vals)
+}
+
+// A spec naming the time column does not apply to it: the time column is
+// always stored as the timestamp.
+func TestParquetImportDecimalSpecSkipsTimeColumn2013(t *testing.T) {
+	ci := newDecimalImport(t, "m:ts=15,2;price=15,2")
+	data := duckdbParquet(t, "SELECT TIMESTAMP '2026-01-01' AS ts, 1.5::DOUBLE AS price", "")
+	status, body := ci.post(t, "/api/v1/import/parquet?db=d&measurement=m&time_column=ts", data)
+	require.Equal(t, http.StatusOK, status, body)
+	typ, _ := ci.storedValues(t, "time")
+	require.Equal(t, "TIMESTAMP WITH TIME ZONE", typ)
+	typ, _ = ci.storedValues(t, "price")
+	require.Equal(t, "DECIMAL(15,2)", typ)
 }
 
 // arrowParquet writes rec with pqarrow (with its ARROW:schema).

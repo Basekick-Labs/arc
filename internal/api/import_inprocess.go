@@ -581,8 +581,9 @@ func readParquetBatches(rr parquetBatchReader, fn func(rec arrow.RecordBatch, fi
 }
 
 // importParquet imports Parquet bytes in two passes over row batches. The
-// validation pass reads only the time column and checks it; nothing is
-// written if it fails. The write pass converts each batch and writes it,
+// validation pass reads the time column, the binary columns whose kind only
+// their values tell, and the columns ingest.decimal_columns declares, and
+// checks them; nothing is written if it fails. The write pass converts each batch and writes it,
 // paced to the flushes, so memory does not grow with the file (#1070
 // follow-up). Column types come from the schema, so the first batch fails on
 // an unsupported one before anything is written. An error is an
@@ -634,9 +635,10 @@ func (h *ImportHandler) importParquet(ctx fiberContext, database, measurement st
 		return tm, nil
 	}
 
-	// Validation pass: the time column, and the binary columns whose kind
-	// only their values can tell (#440), so a column is text or binary for
-	// the whole file before anything is written: the leaf columns of a flat
+	// Validation pass: the time column, the columns ingest.decimal_columns
+	// declares (every value must fit the spec, #2013), and the binary columns
+	// whose kind only their values can tell (#440), so a column is text or
+	// binary for the whole file before anything is written: the leaf columns of a flat
 	// schema, every column when they cannot be told apart.
 	var readCols []int
 	md := fr.ParquetReader().MetaData()

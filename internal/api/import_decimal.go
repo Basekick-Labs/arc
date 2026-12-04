@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -63,7 +64,9 @@ func decimalImportError(name string, spec config.DecimalSpec, err error) *import
 // decimalColumnToTyped converts a column configured as DECIMAL(p,s) to
 // decimal128 values at that spec. A DECIMAL column is rescaled without loss
 // or refused; integers, floats and decimal strings convert as line protocol
-// converts them (convertToDecimal128Slice). Any other type is refused: it
+// converts them (convertToDecimal128Slice), rounding to the scale as it
+// does; NaN, infinities and values over the precision are refused. Any other
+// type is refused: it
 // would put a second, unrelated type in the column.
 func decimalColumnToTyped(col *arrow.Column, spec config.DecimalSpec) ([]decimal128.Num, []bool, error) {
 	if col == nil || col.Data() == nil {
@@ -92,6 +95,13 @@ func decimalColumnToTyped(col *arrow.Column, spec config.DecimalSpec) ([]decimal
 			switch a := chunk.(type) {
 			case *array.Decimal128:
 				from := a.DataType().(*arrow.Decimal128Type).Scale
+				// Raising the scale must fit before Rescale is called: Rescale
+				// panics, rather than erroring, when the scaled value needs more
+				// than 127 bits.
+				if s > from && (p-(s-from) < 1 || !a.Value(i).FitsInPrecision(p-(s-from))) && a.Value(i) != (decimal128.Num{}) {
+					err = fmt.Errorf("%s has more than %d digits", a.Value(i).ToString(from), p)
+					break
+				}
 				num, err = a.Value(i).Rescale(from, s)
 				if err != nil {
 					err = fmt.Errorf("%s has more than %d decimal places", a.Value(i).ToString(from), s)
@@ -119,9 +129,9 @@ func decimalColumnToTyped(col *arrow.Column, spec config.DecimalSpec) ([]decimal
 			case *array.Float32:
 				num, err = decimalFromFloat(float64(a.Value(i)), p, s)
 			case *array.String:
-				num, err = decimal128.FromString(a.Value(i), p, s)
+				num, err = decimalFromString(a.Value(i), p, s)
 			case *array.LargeString:
-				num, err = decimal128.FromString(a.Value(i), p, s)
+				num, err = decimalFromString(a.Value(i), p, s)
 			default:
 				return nil, nil, fmt.Errorf("a %s column cannot be stored as DECIMAL(%d,%d)", chunk.DataType(), p, s)
 			}
@@ -144,6 +154,22 @@ func decimalFromFloat(f float64, p, s int32) (decimal128.Num, error) {
 		return decimal128.Num{}, fmt.Errorf("NaN cannot be stored as a decimal")
 	}
 	return decimal128.FromFloat64(f, p, s)
+}
+
+// decimalFromString is decimal128.FromString, which panics on "inf" and
+// "Infinity" (it parses them with big.Float and takes the nil Int); those and
+// "NaN" are refused like a value that does not fit. The recover is a
+// backstop: a library panic on a value is that value's 400, not a 500.
+func decimalFromString(v string, p, s int32) (num decimal128.Num, err error) {
+	if f, perr := strconv.ParseFloat(strings.TrimSpace(v), 64); perr == nil && (math.IsInf(f, 0) || math.IsNaN(f)) {
+		return decimal128.Num{}, fmt.Errorf("%q cannot be stored as a decimal", v)
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			num, err = decimal128.Num{}, fmt.Errorf("%q cannot be stored as a decimal", v)
+		}
+	}()
+	return decimal128.FromString(v, p, s)
 }
 
 // dateValueColumnError refuses a DATE value column (#2012). Only a DATE time
