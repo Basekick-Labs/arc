@@ -692,6 +692,14 @@ func (s *Subscriber) processMessageWithTopicMapping(ctx context.Context, topic s
 				drops = ws.Drops
 			}
 			for _, d := range drops {
+				// A device whose points are dropped for their content (#1424: one
+				// value a declared column cannot hold drops the measurement's
+				// points of the message) repeats it on every message: logged per
+				// topic, measurement and column at most every nameWarnEvery, like
+				// the content refusal above. A stopped write is logged each time.
+				if dropped != nil && !s.nameWarnDue("drop "+topic+"\x00"+d.Measurement+"\x00"+d.Column) {
+					continue
+				}
 				s.logger.Error().
 					Str("topic", topic).
 					Str("measurement", d.Measurement).

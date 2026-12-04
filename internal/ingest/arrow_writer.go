@@ -3795,7 +3795,22 @@ func (b *ArrowBuffer) writeColumnarInternalWithWALCopy(ctx context.Context, data
 	// fast paths). Before the WAL append, not after it: a value the
 	// conversion refuses (a column of mixed types) refuses the write, and an
 	// entry appended first would be replayed at the next start (#1438).
-	typedColumns, numRecords, err := b.convertColumnsToTyped(record.Measurement, record.Columns)
+	// A replayed entry (skipWAL) was accepted where it was written: a value of
+	// a declared decimal column it cannot convert is stored as NULL instead of
+	// refusing the entry and the rows after it (#2013); a live write is
+	// refused for it.
+	var typedColumns *TypedColumnBatch
+	var numRecords int
+	var err error
+	if skipWAL {
+		var nulled map[string]int
+		typedColumns, numRecords, nulled, err = b.convertColumnsToTypedReplay(record.Measurement, record.Columns)
+		if err == nil && len(nulled) > 0 {
+			b.logReplayDecimalNulls(database, record.Measurement, nulled)
+		}
+	} else {
+		typedColumns, numRecords, err = b.convertColumnsToTyped(record.Measurement, record.Columns)
+	}
 	if err != nil {
 		return fmt.Errorf("%w: measurement %q: %v", ErrUnstorableColumnValue, record.Measurement, err)
 	}
@@ -4564,6 +4579,24 @@ func encodeTypedWALRows(database, measurement string, batch *TypedColumnBatch, n
 // Columns with no nil values have no entry in Validity (all valid).
 // ZERO-COPY OPTIMIZATION: Try bulk type assertion first before element-by-element conversion
 func (b *ArrowBuffer) convertColumnsToTyped(measurement string, columns map[string][]interface{}) (*TypedColumnBatch, int, error) {
+	batch, n, _, err := b.convertColumnsToTypedMode(measurement, columns, false)
+	return batch, n, err
+}
+
+// convertColumnsToTypedReplay is convertColumnsToTyped for a replayed entry
+// (WAL recovery, a replicated stream record): a value of a column
+// ingest.decimal_columns declares that cannot be converted is stored as NULL
+// instead of refusing the entry, and nulled maps each such column to the
+// number of values nulled. A replayed entry was accepted when it was written
+// (#440, #1509): a NaN a release before #2013 accepted, or a string infinity
+// v26.09.x appended to the WAL before converting, must not stop the replay of
+// the rows after it (#2013).
+func (b *ArrowBuffer) convertColumnsToTypedReplay(measurement string, columns map[string][]interface{}) (*TypedColumnBatch, int, map[string]int, error) {
+	return b.convertColumnsToTypedMode(measurement, columns, true)
+}
+
+func (b *ArrowBuffer) convertColumnsToTypedMode(measurement string, columns map[string][]interface{}, replay bool) (*TypedColumnBatch, int, map[string]int, error) {
+	var nulled map[string]int
 	typed := make(map[string]interface{})
 	validity := make(map[string][]bool)
 	var numRecords int
@@ -4584,9 +4617,15 @@ func (b *ArrowBuffer) convertColumnsToTyped(measurement string, columns map[stri
 		// Check if this column is declared as decimal — override normal type inference
 		if decimalCols != nil {
 			if spec, isDecimal := decimalCols[name]; isDecimal {
-				arr, valid, err := convertToDecimal128Slice(col, spec.Precision, spec.Scale)
+				arr, valid, n, err := convertToDecimal128Slice(col, spec.Precision, spec.Scale, replay)
 				if err != nil {
-					return nil, 0, fmt.Errorf("decimal conversion error in column '%s': %w", name, err)
+					return nil, 0, nil, fmt.Errorf("decimal conversion error in column '%s': %w", name, err)
+				}
+				if n > 0 {
+					if nulled == nil {
+						nulled = make(map[string]int)
+					}
+					nulled[name] = n
 				}
 				typed[name] = arr
 				if valid != nil {
@@ -4619,7 +4658,7 @@ func (b *ArrowBuffer) convertColumnsToTyped(measurement string, columns map[stri
 			// function is the chokepoint every typed write passes through, so
 			// the guard belongs here too.
 			if name == "time" {
-				return nil, 0, fmt.Errorf("time column contains only null values in measurement '%s' (writer must send an integer/float timestamp)", measurement)
+				return nil, 0, nil, fmt.Errorf("time column contains only null values in measurement '%s' (writer must send an integer/float timestamp)", measurement)
 			}
 
 			arr := make([]string, len(col))
@@ -4640,7 +4679,7 @@ func (b *ArrowBuffer) convertColumnsToTyped(measurement string, columns map[stri
 		// non-numeric time so the bad writer is surfaced loudly at ingest.
 		if name == "time" {
 			if _, ok := firstVal.(string); ok {
-				return nil, 0, fmt.Errorf("time column must be numeric epoch, got string in measurement '%s' (writer must send an integer/float timestamp, not a string)", measurement)
+				return nil, 0, nil, fmt.Errorf("time column must be numeric epoch, got string in measurement '%s' (writer must send an integer/float timestamp, not a string)", measurement)
 			}
 			arr := make([]int64, len(col))
 			for i, v := range col {
@@ -4656,11 +4695,11 @@ func (b *ArrowBuffer) convertColumnsToTyped(measurement string, columns map[stri
 				// (no validity check), so a nil would become 0 and silently
 				// route the record to the 1970-01-01 partition.
 				if v == nil {
-					return nil, 0, fmt.Errorf("time column cannot contain null values in measurement '%s'", measurement)
+					return nil, 0, nil, fmt.Errorf("time column cannot contain null values in measurement '%s'", measurement)
 				}
 				ts, ok := toInt64(v)
 				if !ok {
-					return nil, 0, fmt.Errorf("time column value %T not convertible to int64 in measurement '%s'", v, measurement)
+					return nil, 0, nil, fmt.Errorf("time column value %T not convertible to int64 in measurement '%s'", v, measurement)
 				}
 				arr[i] = ts
 			}
@@ -4688,7 +4727,7 @@ func (b *ArrowBuffer) convertColumnsToTyped(measurement string, columns map[stri
 				valid[i] = true
 				val, ok := toInt64(v)
 				if !ok {
-					return nil, 0, fmt.Errorf("cannot convert %T to int64 in column '%s'", v, name)
+					return nil, 0, nil, fmt.Errorf("cannot convert %T to int64 in column '%s'", v, name)
 				}
 				arr[i] = val
 			}
@@ -4713,7 +4752,7 @@ func (b *ArrowBuffer) convertColumnsToTyped(measurement string, columns map[stri
 				valid[i] = true
 				val, ok := toFloat64(v)
 				if !ok {
-					return nil, 0, fmt.Errorf("cannot convert %T to float64 in column '%s'", v, name)
+					return nil, 0, nil, fmt.Errorf("cannot convert %T to float64 in column '%s'", v, name)
 				}
 				arr[i] = val
 			}
@@ -4741,7 +4780,7 @@ func (b *ArrowBuffer) convertColumnsToTyped(measurement string, columns map[stri
 
 				value, ok := v.([]byte)
 				if !ok {
-					return nil, 0, fmt.Errorf(
+					return nil, 0, nil, fmt.Errorf(
 						"unexpected type in binary column '%s': %T",
 						name, v,
 					)
@@ -4774,7 +4813,7 @@ func (b *ArrowBuffer) convertColumnsToTyped(measurement string, columns map[stri
 				valid[i] = true
 				str, ok := v.(string)
 				if !ok {
-					return nil, 0, fmt.Errorf("unexpected type in string column '%s': %T", name, v)
+					return nil, 0, nil, fmt.Errorf("unexpected type in string column '%s': %T", name, v)
 				}
 				arr[i] = str
 			}
@@ -4799,7 +4838,7 @@ func (b *ArrowBuffer) convertColumnsToTyped(measurement string, columns map[stri
 				valid[i] = true
 				bval, ok := v.(bool)
 				if !ok {
-					return nil, 0, fmt.Errorf("unexpected type in bool column '%s': %T", name, v)
+					return nil, 0, nil, fmt.Errorf("unexpected type in bool column '%s': %T", name, v)
 				}
 				arr[i] = bval
 			}
@@ -4809,12 +4848,12 @@ func (b *ArrowBuffer) convertColumnsToTyped(measurement string, columns map[stri
 			}
 
 		default:
-			return nil, 0, fmt.Errorf("unsupported column type for '%s': %T", name, firstVal)
+			return nil, 0, nil, fmt.Errorf("unsupported column type for '%s': %T", name, firstVal)
 		}
 	}
 
 	batch := &TypedColumnBatch{Data: typed, Validity: validity, Signature: getColumnSignature(typed)}
-	return batch, numRecords, nil
+	return batch, numRecords, nulled, nil
 }
 
 // DecimalFromFloat is decimal128.FromFloat64, which returns a garbage value
@@ -4826,15 +4865,19 @@ func DecimalFromFloat(f float64, precision, scale int32) (decimal128.Num, error)
 	return decimal128.FromFloat64(f, precision, scale)
 }
 
-// DecimalFromString is decimal128.FromString, which panics on "inf" and
-// "Infinity" (it parses them with big.Float and takes the nil Int): one such
-// value in a write took the process down where nothing recovers it, such as
-// an MQTT message (#2013). Those and "NaN" are refused like a value that does
-// not fit. The recover is a backstop: a library panic on a value is that
-// value's refusal.
+// DecimalFromString is decimal128.FromString, which panics on "inf", "+inf",
+// "-inf", "Inf" and "-Inf" (big.Float parses them as an infinity and the nil
+// Int it yields is dereferenced): one such value in a write took the process
+// down where nothing recovers it, such as an MQTT message (#2013). Other
+// spellings ("Infinity", "INF", "NaN", "nan") were already refused with an
+// error. Every infinity and NaN spelling is refused here with the same error;
+// the recover is a backstop, so a library panic on a value is that value's
+// refusal.
 func DecimalFromString(v string, precision, scale int32) (num decimal128.Num, err error) {
-	if f, perr := strconv.ParseFloat(strings.TrimSpace(v), 64); perr == nil && (math.IsInf(f, 0) || math.IsNaN(f)) {
-		return decimal128.Num{}, fmt.Errorf("%q cannot be stored as a decimal", v)
+	if maybeInfOrNaN(v) {
+		if f, perr := strconv.ParseFloat(strings.TrimSpace(v), 64); perr == nil && (math.IsInf(f, 0) || math.IsNaN(f)) {
+			return decimal128.Num{}, fmt.Errorf("%q cannot be stored as a decimal", v)
+		}
 	}
 	defer func() {
 		if r := recover(); r != nil {
@@ -4844,12 +4887,41 @@ func DecimalFromString(v string, precision, scale int32) (num decimal128.Num, er
 	return decimal128.FromString(v, precision, scale)
 }
 
+// logReplayDecimalNulls logs, once per replayed batch, the values of
+// declared decimal columns stored as NULL because they could not be converted
+// (a NaN or an infinity written before #2013).
+func (b *ArrowBuffer) logReplayDecimalNulls(database, measurement string, nulled map[string]int) {
+	ev := b.logger.Warn().Str("database", database).Str("measurement", measurement)
+	for col, n := range nulled {
+		ev = ev.Int("nulled_"+col, n)
+	}
+	ev.Msg("Replayed entry: values of decimal columns (ingest.decimal_columns) that cannot be stored as DECIMAL, such as NaN or an infinity, were stored as NULL; the rest of the entry is replayed")
+}
+
+// maybeInfOrNaN reports whether v, after spaces and a sign, starts like an
+// infinity or NaN spelling (i, I, n, N), so the ParseFloat check runs only
+// for those.
+func maybeInfOrNaN(v string) bool {
+	v = strings.TrimLeft(v, " \t\n\r+-")
+	if v == "" {
+		return false
+	}
+	switch v[0] {
+	case 'i', 'I', 'n', 'N':
+		return true
+	}
+	return false
+}
+
 // convertToDecimal128Slice converts a []interface{} column to []decimal128.Num.
 // Accepts float64, float32, int64, int*, uint*, and string values.
-// Returns the typed array, optional validity bitmap (nil if no nulls), and error.
-func convertToDecimal128Slice(col []interface{}, precision, scale int32) ([]decimal128.Num, []bool, error) {
+// Returns the typed array, optional validity bitmap (nil if no nulls), the
+// number of values stored as NULL because they could not be converted
+// (lenient only: a replayed entry, #2013; a live write is refused), and error.
+func convertToDecimal128Slice(col []interface{}, precision, scale int32, lenient bool) ([]decimal128.Num, []bool, int, error) {
 	arr := make([]decimal128.Num, len(col))
 	var valid []bool
+	nulled := 0
 
 	for i, v := range col {
 		if v == nil {
@@ -4896,16 +4968,27 @@ func convertToDecimal128Slice(col []interface{}, precision, scale int32) ([]deci
 		case string:
 			num, err = DecimalFromString(val, precision, scale)
 		default:
-			return nil, nil, fmt.Errorf("cannot convert %T to decimal128 at row %d", v, i)
+			err = fmt.Errorf("cannot convert %T to decimal128", v)
 		}
 
 		if err != nil {
-			return nil, nil, fmt.Errorf("row %d: %w", i, err)
+			if !lenient {
+				return nil, nil, 0, fmt.Errorf("row %d: %w", i, err)
+			}
+			if valid == nil {
+				valid = make([]bool, len(col))
+				for j := 0; j < i; j++ {
+					valid[j] = true
+				}
+			}
+			valid[i] = false
+			nulled++
+			continue
 		}
 		arr[i] = num
 	}
 
-	return arr, valid, nil
+	return arr, valid, nulled, nil
 }
 
 // ZERO-COPY HELPERS: Try bulk type assertion for homogeneous arrays
