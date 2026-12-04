@@ -1321,7 +1321,7 @@ func arrowColumnToTyped(col *arrow.Column) (interface{}, []bool, error) {
 			scale := a.DataType().(*arrow.Decimal128Type).Scale
 			for i := 0; i < a.Len(); i++ {
 				if !a.IsNull(i) {
-					res[idx] = a.Value(i).ToFloat64(scale)
+					res[idx] = decimal128ToFloat64(a.Value(i), scale)
 				}
 				idx++
 			}
