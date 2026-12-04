@@ -307,6 +307,8 @@ func (s stagedCommitter) ForcePull(job compaction.StagedJob) {
 	}
 }
 
+func (s stagedCommitter) WakeFinisher() { s.c.wakeFinisher() }
+
 func (s stagedCommitter) StagedFree() int {
 	return s.c.raftNode.FSM().StagedCompactionFree()
 }

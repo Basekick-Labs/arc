@@ -16,6 +16,32 @@
 - **Iceberg export maps `DATE` columns** to Iceberg `date`; a measurement holding one failed the whole export with `unsupported Arrow type for Iceberg export: date32`.
 
 Performance: imports of measurements without configured decimal columns take the same path as before (1M-row Parquet import, median of 7 alternating runs: 1.141 s before, 1.157 s after, within run-to-run noise; same allocations). With a configured column, the validation pass also reads and converts that column, and `DECIMAL` values take 16 bytes instead of 8: the same import with one configured column took about 1.30–1.34 s instead of 1.13 s (+15–19 %) and allocated about 42 % more (849 MB instead of 599 MB per import), the cost of storing the column as `DECIMAL` instead of `DOUBLE`. Line protocol, MessagePack and MQTT writes to a column `ingest.decimal_columns` declares now check each value for NaN, infinity and a huge exponent before converting it: on an AMD Phenom II, converting 10,000 values took about 2 % longer for decimal strings, 4 % for strings with an exponent and 2–7 % for floats (about 5–60 ns per value; medians of 10 alternating runs against main), with the same allocations. Writes to columns without a decimal spec take the same path as before.
+
+## Fix: on an object store, a compaction is reported finished only once it is ([#2015](https://github.com/Basekick-Labs/arc/issues/2015))
+
+On a cluster whose storage is an object store, a compactor that is not the Raft
+leader commits a compaction on the leader, and its own view of the manifest takes
+the commit a moment later. It read that view straight after the commit, still saw
+the job waiting to commit, and took it for finished: it removed the job's record,
+logged "Compaction committed" and ran the steps meant for the end of the job,
+among them the Iceberg export's catch-up for the measurement (#1722), before the
+finisher had copied the output into place. The Iceberg table then lagged until its
+next periodic reconcile.
+
+Now the compactor reads the job's state on its next pass, once its view holds the
+commit, and runs those steps when the finisher has ended the job. The finisher is
+woken at that point too; before, its wake-up came before the compactor's view held
+the commit, and the job waited for the finisher's next timed pass (up to 15 s). A
+committed job whose post-commit steps had not run when it ended runs them before
+its record is removed, unless the finisher reverted it; a reverted job is logged as
+such, not as committed.
+
+An object-store job's stage now counts against the free staged slots of the
+compactor's pass (#2011), as a local job's does.
+
+The sweep that removes staged objects no job owns now syncs the manifest once per
+sweep (when any object is old enough to be a candidate) rather than once per
+object, and stops if the node is no longer the Raft leader.
 ## Fix: a large backlog of staged compactions drains instead of stalling ([#2011](https://github.com/Basekick-Labs/arc/issues/2011))
 
 On a cluster with compaction commit on, the cluster stages at most 1,024 compaction
