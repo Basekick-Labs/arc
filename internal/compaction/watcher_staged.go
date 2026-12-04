@@ -573,8 +573,10 @@ func (w *CompletionWatcher) commitStaged(ctx context.Context, path string, job S
 // of this job before a crash); its local copy goes too, as its delete
 // callback, lost with the crash, would have done. Not always here and now:
 // a re-home job's source is unlinked by the job once this node's reads from
-// before its latch end, and a DELETE rewrite's old file by the delete
-// workers once the rewrite is on this node; InputUnlink says which (#2022).
+// before its latch end, a DELETE rewrite's old file by the delete workers
+// once the rewrite is on this node, and an input another compaction took by
+// the delete workers once that job's output is in place here; InputUnlink
+// says which (#2022, #2024).
 // The rest are removed before the job's manifest, so a failed removal is
 // retried with the job.
 //
