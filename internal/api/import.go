@@ -373,6 +373,9 @@ type importOptions struct {
 	timeFormat string // "", "epoch_s", "epoch_ms", "epoch_us", "epoch_ns"
 	delimiter  string
 	skipRows   int
+	// nativeTypes: types=native on a Parquet import stores DATE and
+	// TIMESTAMP columns as those types (#2013).
+	nativeTypes bool
 }
 
 // importError wraps import errors with HTTP status context

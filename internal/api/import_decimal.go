@@ -146,26 +146,6 @@ func decimalColumnToTyped(col *arrow.Column, spec config.DecimalSpec) ([]decimal
 	return res, validity, nil
 }
 
-// dateValueColumnError refuses a DATE value column (#2012). Only a DATE time
-// column can be imported for now: storing DATE values needs the guards that
-// keep a column from holding a date in one file and a number in another,
-// which DuckDB cannot read together.
-func dateValueColumnError(sc *arrow.Schema, timeColumn string) *importError {
-	for _, f := range sc.Fields() {
-		if f.Name == timeColumn {
-			continue
-		}
-		switch f.Type.ID() {
-		case arrow.DATE32, arrow.DATE64:
-			return &importError{
-				StatusCode: fiber.StatusUnprocessableEntity,
-				Message:    fmt.Sprintf("unsupported parquet column %q: DATE columns cannot be imported yet, except as the time column", f.Name),
-			}
-		}
-	}
-	return nil
-}
-
 // decimalScaleColumnError refuses a DECIMAL column whose scale decimal128
 // cannot handle (outside -38..38). pqarrow reads such a file (it checks a
 // decimal's precision, not its scale), and both the float64 conversion and

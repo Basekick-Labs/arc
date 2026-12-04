@@ -27,8 +27,8 @@ func TestSchemaCacheIdentityIssue750(t *testing.T) {
 			"trades", columns, nil, false,
 			map[string]config.DecimalSpec{
 				"price": {Precision: 18, Scale: 8},
-			},
-		)
+			}, nil)
+
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -37,8 +37,8 @@ func TestSchemaCacheIdentityIssue750(t *testing.T) {
 			"trades", columns, nil, false,
 			map[string]config.DecimalSpec{
 				"price": {Precision: 20, Scale: 8},
-			},
-		)
+			}, nil)
+
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -73,8 +73,8 @@ func TestSchemaCacheIdentityIssue750(t *testing.T) {
 		}
 
 		_, err := writer.getSchema(
-			"trades", columns, nil, false, nil,
-		)
+			"trades", columns, nil, false, nil, nil)
+
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -83,8 +83,8 @@ func TestSchemaCacheIdentityIssue750(t *testing.T) {
 			"trades", columns, nil, false,
 			map[string]config.DecimalSpec{
 				"price": {Precision: 18, Scale: 8},
-			},
-		)
+			}, nil)
+
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -103,15 +103,15 @@ func TestSchemaCacheIdentityIssue750(t *testing.T) {
 		}
 
 		first, err := writer.getSchema(
-			"cpu", columns, []string{"host", "region"}, false, nil,
-		)
+			"cpu", columns, []string{"host", "region"}, false, nil, nil)
+
 		if err != nil {
 			t.Fatal(err)
 		}
 
 		second, err := writer.getSchema(
-			"cpu", columns, []string{"region", "host"}, false, nil,
-		)
+			"cpu", columns, []string{"region", "host"}, false, nil, nil)
+
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -137,15 +137,15 @@ func TestSchemaCacheIdentityIssue750(t *testing.T) {
 			writer := newWriter()
 
 			_, err := writer.getSchema(
-				"cpu", firstColumns, nil, false, nil,
-			)
+				"cpu", firstColumns, nil, false, nil, nil)
+
 			if err != nil {
 				t.Fatal(err)
 			}
 
 			schema, err := writer.getSchema(
-				"cpu", secondColumns, nil, false, nil,
-			)
+				"cpu", secondColumns, nil, false, nil, nil)
+
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -1,0 +1,151 @@
+package ingest
+
+import (
+	"context"
+	"testing"
+
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/basekick-labs/arc/internal/config"
+	"github.com/rs/zerolog"
+	"github.com/stretchr/testify/require"
+)
+
+// fieldTypesFake is a registrar with fixed stored field types.
+type fieldTypesFake struct {
+	stored   map[string]arrow.DataType
+	exists   bool
+	complete bool
+	noFiles  bool
+	reads    int
+}
+
+func (f *fieldTypesFake) EnsureFile(context.Context, string, string, *arrow.Schema, []string, string) error {
+	return nil
+}
+func (f *fieldTypesFake) KnownFieldTypes(string, string) map[string]arrow.DataType { return f.stored }
+func (f *fieldTypesFake) FieldTypes(context.Context, string, string) (map[string]arrow.DataType, bool) {
+	return f.stored, true
+}
+func (f *fieldTypesFake) StoredFieldTypes(context.Context, string, string) (map[string]arrow.DataType, bool, bool, error) {
+	f.reads++
+	return f.stored, f.exists, f.complete, nil
+}
+func (f *fieldTypesFake) HasNoFiles(context.Context, string, string) bool { return f.noFiles }
+func (f *fieldTypesFake) Enabled() bool                                   { return true }
+
+func TestFlushColumnTypesStoredWins2013(t *testing.T) {
+	ts := &arrow.TimestampType{Unit: arrow.Microsecond}
+	fake := &fieldTypesFake{stored: map[string]arrow.DataType{
+		"a": arrow.PrimitiveTypes.Int64,
+		"d": arrow.FixedWidthTypes.Date32,
+		"n": &arrow.TimestampType{Unit: arrow.Nanosecond, TimeZone: "UTC"},
+	}}
+	b := &ArrowBuffer{fieldSchema: fake}
+	b.native.set("db/m", map[string]arrow.DataType{"a": ts, "x": ts})
+	data := map[string]interface{}{"time": []int64{1}, "a": []int64{1}, "d": []int64{1}, "n": []int64{1}, "x": []int64{1}, "k": []int64{1}}
+	got := b.flushColumnTypes(context.Background(), "db", "m", data)
+	require.Len(t, got, 3)
+	require.Nil(t, got["a"], "a stored BIGINT beats the declaration")
+	require.Equal(t, arrow.FixedWidthTypes.Date32, got["d"])
+	require.Equal(t, &arrow.TimestampType{Unit: arrow.Microsecond, TimeZone: "UTC"}, got["n"], "written at microseconds, zone kept")
+	require.Equal(t, ts, got["x"], "declared")
+	require.Nil(t, got["time"])
+
+	// Nothing stored or declared: nil, so the schema cache key is unchanged.
+	b2 := &ArrowBuffer{fieldSchema: &fieldTypesFake{}}
+	require.Nil(t, b2.flushColumnTypes(context.Background(), "db", "m", data))
+}
+
+func TestMicrosToDays2013(t *testing.T) {
+	require.Equal(t, int32(0), microsToDays(0))
+	require.Equal(t, int32(10471), microsToDays(904_694_400_000_000))
+	require.Equal(t, int32(-1), microsToDays(-1), "floor, not truncation")
+	require.Equal(t, int32(-1), microsToDays(-epochMicrosPerDay))
+	require.Equal(t, int32(-2), microsToDays(-epochMicrosPerDay-1))
+}
+
+// A column written as DATE or TIMESTAMP gets its own schema (and cache
+// entry) next to the same column written as BIGINT.
+func TestSchemaCacheKeysColumnTypes2013(t *testing.T) {
+	w := NewArrowWriter(&config.IngestConfig{Compression: "snappy", DataPageVersion: "2.0"}, zerolog.Nop())
+	cols := map[string]interface{}{"time": []int64{1}, "d": []int64{86_400_000_000}}
+	s1, err := w.getSchema("m", cols, nil, false, nil, nil)
+	require.NoError(t, err)
+	s2, err := w.getSchema("m", cols, nil, false, nil, map[string]arrow.DataType{"d": arrow.FixedWidthTypes.Date32})
+	require.NoError(t, err)
+	f1, _ := s1.FieldsByName("d")
+	f2, _ := s2.FieldsByName("d")
+	require.Equal(t, arrow.INT64, f1[0].Type.ID())
+	require.Equal(t, arrow.DATE32, f2[0].Type.ID())
+	arrays, err := buildParquetArrays(s2, cols, nil, 1, 0, 1)
+	require.NoError(t, err)
+	defer releaseArrays(arrays)
+	for i, f := range s2.Fields() {
+		if f.Name == "d" {
+			require.Equal(t, "[1970-01-02]", arrays[i].String())
+		}
+	}
+}
+
+func TestCoerceTemporalColumns2013(t *testing.T) {
+	b := &ArrowBuffer{}
+	batch := &TypedColumnBatch{
+		Data: map[string]interface{}{
+			"time": []int64{1, 2},
+			"p":    []string{"", ""}, // all-NULL placeholder
+			"f":    []float64{1.5, 2.5},
+			"i":    []int64{7, 8},
+		},
+		Validity: map[string][]bool{"p": {false, false}},
+	}
+	keep := batch.Data["f"].([]float64)
+	types := map[string]arrow.DataType{"p": arrow.FixedWidthTypes.Date32, "f": arrow.FixedWidthTypes.Date32, "i": arrow.FixedWidthTypes.Date32}
+	b.coerceTemporalColumns("db", "m", batch, types)
+	require.Equal(t, []int64{0, 0}, batch.Data["p"])
+	require.Equal(t, []bool{false, false}, batch.Validity["p"])
+	require.Equal(t, []int64{0, 0}, batch.Data["f"])
+	require.Equal(t, []bool{false, false}, batch.Validity["f"])
+	require.Equal(t, []float64{1.5, 2.5}, keep, "the old slice is not modified")
+	require.Equal(t, []int64{7, 8}, batch.Data["i"])
+	require.Nil(t, batch.Validity["i"])
+}
+
+func TestDeclareNativeColumns2013(t *testing.T) {
+	ts := &arrow.TimestampType{Unit: arrow.Microsecond}
+	cols := map[string]arrow.DataType{"ts": ts}
+	ctx := context.Background()
+
+	b := &ArrowBuffer{fieldSchema: &fieldTypesFake{noFiles: true}}
+	require.NoError(t, b.DeclareNativeColumns(ctx, "db", "m", cols))
+	require.Equal(t, ts, b.ColumnTypes("db", "m")["ts"])
+
+	b = &ArrowBuffer{fieldSchema: &fieldTypesFake{exists: true, complete: true, stored: map[string]arrow.DataType{"ts": arrow.PrimitiveTypes.Int64}}}
+	require.ErrorIs(t, b.DeclareNativeColumns(ctx, "db", "m", cols), ErrNativeTypesConflict)
+	require.Nil(t, b.native.get("db/m"))
+
+	b = &ArrowBuffer{fieldSchema: &fieldTypesFake{exists: true, complete: false}}
+	require.ErrorIs(t, b.DeclareNativeColumns(ctx, "db", "m", cols), ErrNativeTypesUnknown)
+	b = &ArrowBuffer{fieldSchema: &fieldTypesFake{exists: false, noFiles: false}}
+	require.ErrorIs(t, b.DeclareNativeColumns(ctx, "db", "m", cols), ErrNativeTypesUnknown)
+	require.Nil(t, b.native.get("db/m"))
+
+	// Stored temporal: nothing to declare (the stored type wins).
+	f := &fieldTypesFake{exists: true, complete: true, stored: map[string]arrow.DataType{"ts": arrow.FixedWidthTypes.Date32}}
+	b = &ArrowBuffer{fieldSchema: f}
+	require.NoError(t, b.DeclareNativeColumns(ctx, "db", "m", cols))
+	require.Nil(t, b.native.get("db/m"))
+
+	b = &ArrowBuffer{}
+	require.ErrorIs(t, b.DeclareNativeColumns(ctx, "db", "m", cols), ErrNativeTypesUnavailable)
+}
+
+func TestTemporalWriteChecks2013(t *testing.T) {
+	types := map[string]arrow.DataType{"d": arrow.FixedWidthTypes.Date32, "s": arrow.BinaryTypes.String}
+	require.NoError(t, checkColumnsTemporal(types, "m", map[string][]interface{}{"d": {nil, int64(5), uint32(3)}, "s": {1.5}}))
+	require.ErrorIs(t, checkColumnsTemporal(types, "m", map[string][]interface{}{"d": {nil, 1.5}}), ErrColumnTypeChange)
+	require.ErrorIs(t, checkColumnsTemporal(types, "m", map[string][]interface{}{"d": {"1998-09-02"}}), ErrColumnTypeChange)
+	require.NoError(t, checkTypedTemporal(types, "m", &TypedColumnBatch{Data: map[string]interface{}{"d": []int64{1}}}))
+	require.NoError(t, checkTypedTemporal(types, "m", &TypedColumnBatch{Data: map[string]interface{}{"d": []string{""}}, Validity: map[string][]bool{"d": {false}}}))
+	require.ErrorIs(t, checkTypedTemporal(types, "m", &TypedColumnBatch{Data: map[string]interface{}{"d": []float64{1}}}), ErrColumnTypeChange)
+	require.ErrorIs(t, checkTypedTemporal(types, "m", &TypedColumnBatch{Data: map[string]interface{}{"d": []bool{true, false}}, Validity: map[string][]bool{"d": {false, true}}}), ErrColumnTypeChange)
+}

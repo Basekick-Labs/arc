@@ -307,7 +307,7 @@ func TestParquetSizeHintBounded(t *testing.T) {
 	w := NewArrowWriter(&config.IngestConfig{Compression: "snappy", DataPageVersion: "2.0"}, zerolog.Nop())
 	ctx := context.Background()
 	write := func(rows int) []byte {
-		data, _, err := w.writeParquetColumnarWithSchema(ctx, "m", writerColumns(rows), nil, nil, false, nil)
+		data, _, err := w.writeParquetColumnarWithSchema(ctx, "m", writerColumns(rows), nil, nil, false, nil, nil)
 		require.NoError(t, err)
 		return data
 	}
@@ -334,7 +334,7 @@ func TestParquetSizeHintBounded(t *testing.T) {
 		long[i] = strings.Repeat(string(rune('a'+i%26)), 4000) + fmt.Sprint(i)
 	}
 	wide["s"] = long
-	_, _, err := w.writeParquetColumnarWithSchema(ctx, "m", wide, nil, nil, false, nil)
+	_, _, err := w.writeParquetColumnarWithSchema(ctx, "m", wide, nil, nil, false, nil, nil)
 	require.NoError(t, err)
 	narrow := write(200000)
 	require.LessOrEqual(t, cap(narrow), raw+64<<10+16<<10, "narrow write after wide rows")
@@ -346,9 +346,9 @@ func TestFixedWidthNullBitmapContract(t *testing.T) {
 	w := NewArrowWriter(&config.IngestConfig{Compression: "snappy", DataPageVersion: "2.0"}, zerolog.Nop())
 	ctx := context.Background()
 	cols := writerColumns(3)
-	_, _, err := w.writeParquetColumnarWithSchema(ctx, "m", cols, map[string][]bool{"v": {}}, nil, false, nil)
+	_, _, err := w.writeParquetColumnarWithSchema(ctx, "m", cols, map[string][]bool{"v": {}}, nil, false, nil, nil)
 	require.NoError(t, err)
-	_, _, err = w.writeParquetColumnarWithSchema(ctx, "m", cols, map[string][]bool{"v": {true}}, nil, false, nil)
+	_, _, err = w.writeParquetColumnarWithSchema(ctx, "m", cols, map[string][]bool{"v": {true}}, nil, false, nil, nil)
 	require.ErrorContains(t, err, "NULL bitmap has 1 entries for 3 values")
 
 	data, err := fixedWidthArrayData(arrow.PrimitiveTypes.Float64, arrow.Float64Traits.CastToBytes([]float64{1, 2, 3}), 3, []bool{})
