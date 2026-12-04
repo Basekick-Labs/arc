@@ -8,26 +8,42 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
 )
 
-// decimal128ToFloat64 parses the exact decimal representation instead of
-// multiplying its unscaled value by a floating-point power-of-ten reciprocal.
-// Parsing decimal text rounds directly to the nearest float64.
+// decimal128ToFloat64 returns the float64 nearest to the decimal value
+// (#2014). arrow-go's Num.ToFloat64 and compute.CastArray multiply the
+// unscaled value by a floating-point power-of-ten reciprocal, which is not
+// correctly rounded: 2222535 at scale 2 came back as 22225.350000000002.
+//
+// Fast path: an unscaled magnitude below 2^53 converts to float64 exactly, and
+// 10^k is exact in float64 for k <= 22, so one IEEE division (or
+// multiplication, for a negative scale) is correctly rounded. It reads the
+// two 64-bit words directly: this runs once per value of every DECIMAL query
+// result column, and a big.Int here cost two allocations per value and made a
+// 5M-row result about 2.7x slower than the cast it replaces.
+//
+// Anything else formats the exact decimal text and parses it, which
+// strconv.ParseFloat rounds correctly. That cannot fail for a decimal128 (its
+// magnitude stays far inside the float64 range at every scale arrow allows);
+// the error is returned rather than ignored all the same.
 func decimal128ToFloat64(value decimal128.Num, scale int32) (float64, error) {
-	// Avoid formatting and parsing in the common case. These powers of ten are
-	// exactly representable as float64, and Float64 is exact for integers up to
-	// 53 bits, so the single multiply or divide performs the correctly rounded
-	// conversion.
 	if scale >= -22 && scale <= 22 {
-		unscaled := value.BigInt()
-		if unscaled.BitLen() <= 53 {
-			asFloat, _ := unscaled.Float64()
+		abs, neg := value, value.Sign() < 0
+		if neg {
+			// The minimum value, -2^127, negates to itself; its high word is
+			// non-zero, so it takes the slow path below.
+			abs = value.Negate()
+		}
+		if abs.HighBits() == 0 && abs.LowBits() < 1<<53 {
+			f := float64(abs.LowBits())
 			switch {
 			case scale > 0:
-				return asFloat / math.Pow10(int(scale)), nil
+				f /= math.Pow10(int(scale))
 			case scale < 0:
-				return asFloat * math.Pow10(int(-scale)), nil
-			default:
-				return asFloat, nil
+				f *= math.Pow10(int(-scale))
 			}
+			if neg {
+				f = -f
+			}
+			return f, nil
 		}
 	}
 

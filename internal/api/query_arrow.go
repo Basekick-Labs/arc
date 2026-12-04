@@ -1218,8 +1218,10 @@ func normalizeDecimalSchemaForMode(schema *arrow.Schema, mode string) *decimalCa
 	}
 }
 
-// castDecimalBatch replaces decimal columns in the batch with int64 or float64
-// using arrow-go's compute.CastArray (SIMD-optimized, handles nulls via bitmap).
+// castDecimalBatch replaces decimal columns in the batch with int64 or float64.
+// A Decimal128 column cast to float64 goes through castDecimal128ToFloat64,
+// which rounds each value to the nearest float64 (#2014); every other cast
+// uses arrow-go's compute.CastArray (handles nulls via bitmap).
 // The returned record must be Released by the caller.
 func castDecimalBatch(batch arrow.Record, info *decimalCastInfo) (arrow.Record, error) {
 	cols := make([]arrow.Array, batch.NumCols())

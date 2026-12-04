@@ -1310,10 +1310,11 @@ func arrowColumnToTyped(col *arrow.Column) (interface{}, []bool, error) {
 		}
 		return res, validity, nil
 	case *array.Decimal128:
-		// Arc's ingest pipeline only carries decimals when a measurement has an
-		// explicit DecimalSpec configured; imports don't. Convert to float64
-		// (DECIMAL -> DOUBLE), the same type CSV infers for decimal values. Lossy
-		// for very high-precision decimals but matches how imports are queried.
+		// A column with an ingest.decimal_columns spec is converted to
+		// DECIMAL before this (#2013); every other DECIMAL column is stored
+		// as float64 (DECIMAL -> DOUBLE), the same type CSV infers for decimal
+		// values, rounded to the nearest float64 (#2014). Lossy for very
+		// high-precision decimals but matches how imports are queried.
 		res := make([]float64, length)
 		idx := 0
 		for _, chunk := range chunks {

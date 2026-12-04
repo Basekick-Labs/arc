@@ -4,7 +4,9 @@
 
 ## Fix: DECIMAL values round correctly when converted to float64 ([#2014](https://github.com/Basekick-Labs/arc/issues/2014))
 
-Query responses and Parquet imports now parse the exact decimal representation before converting a `DECIMAL` value to `float64`. This avoids the one-ulp errors caused by multiplying by a floating-point power-of-ten reciprocal.
+A `DECIMAL` value with a fractional part is returned as the `float64` nearest to it. Before, some values came back one unit in the last place off: `SELECT 22225.35::DECIMAL(38,2)` answered `22225.350000000002` on `/api/v1/query`, `/api/v1/query/arrow` and `/api/v1/query/msgpack`, and the Parquet import stored a `DECIMAL` column without an `ingest.decimal_columns` spec the same way. The conversion multiplied the unscaled value by a floating-point power-of-ten reciprocal, which is not correctly rounded; it now divides by the exact power of ten when the unscaled value is below 2^53 and the scale at most 22, and otherwise parses the exact decimal text. `DECIMAL` columns of scale 0 are still returned as integers, and continuous queries already wrote the correctly rounded value (#2013).
+
+Performance: a 5M-row result with two `DECIMAL` columns over `/api/v1/query/arrow` took 0.18 s, against 0.19 s before (median of 5, two alternating runs each). Thanks to @efegokdemir, who reported the cause and wrote the fix ([#2017](https://github.com/Basekick-Labs/arc/pull/2017)).
 
 ## Fix: Parquet import takes a `DATE` time column and keeps `ingest.decimal_columns` as `DECIMAL` ([#2012](https://github.com/Basekick-Labs/arc/issues/2012), [#2013](https://github.com/Basekick-Labs/arc/issues/2013))
 

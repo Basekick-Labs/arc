@@ -7,7 +7,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"math/big"
+	"math/rand"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -29,6 +31,12 @@ func TestDecimal128Float64ConversionsRoundToNearest(t *testing.T) {
 		{value: "11540.05", precision: 7, scale: 2},
 		{value: "123456789012345678901234567890.12345678", precision: 38, scale: 8},
 		{value: "-99999999999999999999.99", precision: 22, scale: 2},
+		{value: "-22225.35", precision: 7, scale: 2},
+		// 2^53-1 and 2^53 unscaled: the last fast-path value and the first
+		// that takes the text path.
+		{value: "90071992547409.91", precision: 16, scale: 2},
+		{value: "90071992547409.92", precision: 16, scale: 2},
+		{value: "0.000000000000000000000001", precision: 38, scale: 24},
 	}
 
 	for _, tc := range tests {
@@ -95,6 +103,82 @@ func TestDecimal128Float64ConversionsRoundToNearest(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestDecimal128ToFloat64MatchesExactRounding checks the conversion against
+// big.Rat's correctly rounded Float64 across the fast path's boundaries (scale
+// +-22, |unscaled| = 2^53) and the text path beyond them, both signs (#2014).
+func TestDecimal128ToFloat64MatchesExactRounding(t *testing.T) {
+	rng := rand.New(rand.NewSource(2014))
+	limit := new(big.Int).Lsh(big.NewInt(1), 126)
+	twoTo53 := new(big.Int).Lsh(big.NewInt(1), 53)
+	for _, scale := range []int32{-23, -22, -5, -1, 0, 1, 2, 4, 10, 18, 22, 23, 30, 38} {
+		for i := 0; i < 2000; i++ {
+			var unscaled *big.Int
+			switch i % 4 {
+			case 0: // fast-path magnitude
+				unscaled = new(big.Int).Rand(rng, twoTo53)
+			case 1: // around 2^53
+				unscaled = new(big.Int).Add(twoTo53, big.NewInt(int64(rng.Intn(64)-32)))
+			default: // anywhere in range
+				unscaled = new(big.Int).Rand(rng, limit)
+			}
+			if rng.Intn(2) == 0 {
+				unscaled.Neg(unscaled)
+			}
+			num := decimal128.FromBigInt(unscaled)
+
+			want := new(big.Rat).SetInt(unscaled)
+			pow := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(abs32(scale))), nil)
+			if scale > 0 {
+				want.Quo(want, new(big.Rat).SetInt(pow))
+			} else {
+				want.Mul(want, new(big.Rat).SetInt(pow))
+			}
+			wantF, _ := want.Float64()
+
+			got, err := decimal128ToFloat64(num, scale)
+			if err != nil {
+				t.Fatalf("scale %d, unscaled %s: %v", scale, unscaled, err)
+			}
+			if got != wantF {
+				t.Fatalf("scale %d, unscaled %s: got %.17g, want %.17g", scale, unscaled, got, wantF)
+			}
+		}
+	}
+
+	// The minimum decimal128, -2^127, negates to itself.
+	minNum := decimal128.New(math.MinInt64, 0)
+	want, _ := new(big.Rat).SetFrac(minNum.BigInt(), big.NewInt(100)).Float64()
+	if got, err := decimal128ToFloat64(minNum, 2); err != nil || got != want {
+		t.Fatalf("min decimal128: got %.17g, %v; want %.17g", got, err, want)
+	}
+}
+
+func abs32(v int32) int32 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+// TestDecimal128ToFloat64FastPathDoesNotAllocate pins the fast path's cost:
+// it runs once per value of every DECIMAL query result column, and a version
+// that built a big.Int per value made a 5M-row result about 2.7x slower.
+func TestDecimal128ToFloat64FastPathDoesNotAllocate(t *testing.T) {
+	num, err := decimal128.FromString("-22225.35", 7, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sink float64
+	allocs := testing.AllocsPerRun(1000, func() {
+		f, _ := decimal128ToFloat64(num, 2)
+		sink += f
+	})
+	if allocs != 0 {
+		t.Fatalf("fast path allocated %.1f times per value, want 0", allocs)
+	}
+	_ = sink
 }
 
 type errorRecordReader struct {
