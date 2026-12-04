@@ -2,14 +2,13 @@ package api
 
 import (
 	"fmt"
-	"math"
 	"strconv"
-	"strings"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/basekick-labs/arc/internal/config"
+	"github.com/basekick-labs/arc/internal/ingest"
 	"github.com/gofiber/fiber/v2"
 )
 
@@ -125,13 +124,13 @@ func decimalColumnToTyped(col *arrow.Column, spec config.DecimalSpec) ([]decimal
 			case *array.Uint8:
 				num, err = decimal128.FromString(strconv.FormatUint(uint64(a.Value(i)), 10), p, s)
 			case *array.Float64:
-				num, err = decimalFromFloat(a.Value(i), p, s)
+				num, err = ingest.DecimalFromFloat(a.Value(i), p, s)
 			case *array.Float32:
-				num, err = decimalFromFloat(float64(a.Value(i)), p, s)
+				num, err = ingest.DecimalFromFloat(float64(a.Value(i)), p, s)
 			case *array.String:
-				num, err = decimalFromString(a.Value(i), p, s)
+				num, err = ingest.DecimalFromString(a.Value(i), p, s)
 			case *array.LargeString:
-				num, err = decimalFromString(a.Value(i), p, s)
+				num, err = ingest.DecimalFromString(a.Value(i), p, s)
 			default:
 				return nil, nil, fmt.Errorf("a %s column cannot be stored as DECIMAL(%d,%d)", chunk.DataType(), p, s)
 			}
@@ -145,31 +144,6 @@ func decimalColumnToTyped(col *arrow.Column, spec config.DecimalSpec) ([]decimal
 		}
 	}
 	return res, validity, nil
-}
-
-// decimalFromFloat is decimal128.FromFloat64, which returns a garbage value
-// and no error for NaN; NaN is refused like a value that does not fit.
-func decimalFromFloat(f float64, p, s int32) (decimal128.Num, error) {
-	if math.IsNaN(f) {
-		return decimal128.Num{}, fmt.Errorf("NaN cannot be stored as a decimal")
-	}
-	return decimal128.FromFloat64(f, p, s)
-}
-
-// decimalFromString is decimal128.FromString, which panics on "inf" and
-// "Infinity" (it parses them with big.Float and takes the nil Int); those and
-// "NaN" are refused like a value that does not fit. The recover is a
-// backstop: a library panic on a value is that value's 400, not a 500.
-func decimalFromString(v string, p, s int32) (num decimal128.Num, err error) {
-	if f, perr := strconv.ParseFloat(strings.TrimSpace(v), 64); perr == nil && (math.IsInf(f, 0) || math.IsNaN(f)) {
-		return decimal128.Num{}, fmt.Errorf("%q cannot be stored as a decimal", v)
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			num, err = decimal128.Num{}, fmt.Errorf("%q cannot be stored as a decimal", v)
-		}
-	}()
-	return decimal128.FromString(v, p, s)
 }
 
 // dateValueColumnError refuses a DATE value column (#2012). Only a DATE time

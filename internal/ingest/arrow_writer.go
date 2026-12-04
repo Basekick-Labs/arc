@@ -4817,6 +4817,33 @@ func (b *ArrowBuffer) convertColumnsToTyped(measurement string, columns map[stri
 	return batch, numRecords, nil
 }
 
+// DecimalFromFloat is decimal128.FromFloat64, which returns a garbage value
+// and no error for NaN; NaN is refused like a value that does not fit (#2013).
+func DecimalFromFloat(f float64, precision, scale int32) (decimal128.Num, error) {
+	if math.IsNaN(f) {
+		return decimal128.Num{}, fmt.Errorf("NaN cannot be stored as a decimal")
+	}
+	return decimal128.FromFloat64(f, precision, scale)
+}
+
+// DecimalFromString is decimal128.FromString, which panics on "inf" and
+// "Infinity" (it parses them with big.Float and takes the nil Int): one such
+// value in a write took the process down where nothing recovers it, such as
+// an MQTT message (#2013). Those and "NaN" are refused like a value that does
+// not fit. The recover is a backstop: a library panic on a value is that
+// value's refusal.
+func DecimalFromString(v string, precision, scale int32) (num decimal128.Num, err error) {
+	if f, perr := strconv.ParseFloat(strings.TrimSpace(v), 64); perr == nil && (math.IsInf(f, 0) || math.IsNaN(f)) {
+		return decimal128.Num{}, fmt.Errorf("%q cannot be stored as a decimal", v)
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			num, err = decimal128.Num{}, fmt.Errorf("%q cannot be stored as a decimal", v)
+		}
+	}()
+	return decimal128.FromString(v, precision, scale)
+}
+
 // convertToDecimal128Slice converts a []interface{} column to []decimal128.Num.
 // Accepts float64, float32, int64, int*, uint*, and string values.
 // Returns the typed array, optional validity bitmap (nil if no nulls), and error.
@@ -4843,9 +4870,9 @@ func convertToDecimal128Slice(col []interface{}, precision, scale int32) ([]deci
 
 		switch val := v.(type) {
 		case float64:
-			num, err = decimal128.FromFloat64(val, precision, scale)
+			num, err = DecimalFromFloat(val, precision, scale)
 		case float32:
-			num, err = decimal128.FromFloat64(float64(val), precision, scale)
+			num, err = DecimalFromFloat(float64(val), precision, scale)
 		case int64:
 			num, err = decimal128.FromString(strconv.FormatInt(val, 10), precision, scale)
 		case int:
@@ -4867,7 +4894,7 @@ func convertToDecimal128Slice(col []interface{}, precision, scale int32) ([]deci
 		case uint8:
 			num, err = decimal128.FromString(strconv.FormatUint(uint64(val), 10), precision, scale)
 		case string:
-			num, err = decimal128.FromString(val, precision, scale)
+			num, err = DecimalFromString(val, precision, scale)
 		default:
 			return nil, nil, fmt.Errorf("cannot convert %T to decimal128 at row %d", v, i)
 		}

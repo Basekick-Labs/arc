@@ -14,9 +14,9 @@ import (
 )
 
 // A scan over DATE and DECIMAL columns renders both sides alike (#2013): the
-// arcx side's Date32 and Decimal128 cells used to fail the comparison with
-// "unhandled arcx column type", and DuckDB's DECIMAL cell must match ours
-// with trailing zeros, negatives and zero.
+// Arrow side's Date32 and Decimal128 cells used to fail the comparison as an
+// unhandled column type, and DuckDB's DECIMAL cell must match ours with
+// trailing zeros, negatives and zero.
 func TestScanCellsDateAndDecimalMatchDuckDB2013(t *testing.T) {
 	db, err := sql.Open("duckdb", "")
 	if err != nil {
@@ -67,7 +67,7 @@ func TestScanCellsDateAndDecimalMatchDuckDB2013(t *testing.T) {
 			t.Fatalf("decimal: %v", err)
 		}
 		if want := (scanRow{"d=" + dc, "v=" + vc}); len(got) != 1 || got[0][0] != want[0] || got[0][1] != want[1] {
-			t.Errorf("%s / %s: duckdb %v, arcx %v", c.date, c.dec, got, want)
+			t.Errorf("%s / %s: duckdb %v, arrow %v", c.date, c.dec, got, want)
 		}
 	}
 }
