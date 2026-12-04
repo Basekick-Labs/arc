@@ -2,6 +2,7 @@ package api
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -53,7 +54,7 @@ func importDecimalSpecs(sc *arrow.Schema, timeColumn string, specs map[string]co
 func decimalImportError(name string, spec config.DecimalSpec, err error) *importError {
 	return &importError{
 		StatusCode: fiber.StatusBadRequest,
-		Message: fmt.Sprintf("column %q is configured as DECIMAL(%d,%d) in ingest.decimal_columns and cannot hold the file's values",
+		Message: fmt.Sprintf("column %q is configured as DECIMAL(%d,%d) (ingest.decimal_columns or ingest.default_decimal_columns) and cannot hold the file's values",
 			name, spec.Precision, spec.Scale),
 		Err: err,
 	}
@@ -114,15 +115,18 @@ func decimalColumnToTyped(col *arrow.Column, spec config.DecimalSpec) ([]decimal
 			case *array.Uint8:
 				num, err = decimal128.FromString(strconv.FormatUint(uint64(a.Value(i)), 10), p, s)
 			case *array.Float64:
-				num, err = decimal128.FromFloat64(a.Value(i), p, s)
+				num, err = decimalFromFloat(a.Value(i), p, s)
 			case *array.Float32:
-				num, err = decimal128.FromFloat64(float64(a.Value(i)), p, s)
+				num, err = decimalFromFloat(float64(a.Value(i)), p, s)
 			case *array.String:
 				num, err = decimal128.FromString(a.Value(i), p, s)
 			case *array.LargeString:
 				num, err = decimal128.FromString(a.Value(i), p, s)
 			default:
 				return nil, nil, fmt.Errorf("a %s column cannot be stored as DECIMAL(%d,%d)", chunk.DataType(), p, s)
+			}
+			if err == nil && !num.FitsInPrecision(p) {
+				err = fmt.Errorf("%s has more than %d digits", num.ToString(s), p)
 			}
 			if err != nil {
 				return nil, nil, fmt.Errorf("row %d: %w", idx+1, err)
@@ -131,6 +135,15 @@ func decimalColumnToTyped(col *arrow.Column, spec config.DecimalSpec) ([]decimal
 		}
 	}
 	return res, validity, nil
+}
+
+// decimalFromFloat is decimal128.FromFloat64, which returns a garbage value
+// and no error for NaN; NaN is refused like a value that does not fit.
+func decimalFromFloat(f float64, p, s int32) (decimal128.Num, error) {
+	if math.IsNaN(f) {
+		return decimal128.Num{}, fmt.Errorf("NaN cannot be stored as a decimal")
+	}
+	return decimal128.FromFloat64(f, p, s)
 }
 
 // dateValueColumnError refuses a DATE value column (#2012). Only a DATE time

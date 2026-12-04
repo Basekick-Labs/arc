@@ -186,16 +186,42 @@ func TestParquetImportDecimalColumnsRefusesValuesThatDoNotFit2013(t *testing.T) 
 		"too many digits":     "CASE WHEN i = 4 THEN 12345678901234.00 ELSE 1.00 END::DECIMAL(18,2)",
 		"not a number":        "CASE WHEN i = 4 THEN 'x' ELSE '1.5' END",
 		"a timestamp":         "TIMESTAMP '2020-01-01'",
+		"NaN":                 "CASE WHEN i = 4 THEN 'NaN'::DOUBLE ELSE 1.5 END",
+		"infinity":            "CASE WHEN i = 4 THEN 'inf'::DOUBLE ELSE 1.5 END",
 	} {
 		t.Run(name, func(t *testing.T) {
 			ci := newDecimalImport(t, "m:price=15,2")
 			data := duckdbParquet(t, "SELECT TIMESTAMP '2026-01-01 00:00:00' + INTERVAL (i) HOUR AS time, "+sel+" AS price FROM range(5) t(i)", "")
 			status, body := ci.post(t, "/api/v1/import/parquet?db=d&measurement=m", data)
 			require.Equal(t, http.StatusBadRequest, status, body)
-			require.Contains(t, body["error"], `column "price" is configured as DECIMAL(15,2) in ingest.decimal_columns`)
+			require.Contains(t, body["error"], `column "price" is configured as DECIMAL(15,2) (ingest.decimal_columns or ingest.default_decimal_columns)`)
 			require.Empty(t, ci.storedFiles(t))
 		})
 	}
+}
+
+// ingest.default_decimal_columns applies to the import of a measurement
+// without its own ingest.decimal_columns entry, as it does to line protocol.
+func TestParquetImportHonoursDefaultDecimalColumns2013(t *testing.T) {
+	setVar(t, &importGroupBudgetOverride, 0)
+	dir := t.TempDir()
+	backend, err := storage.NewLocalBackend(dir, zerolog.Nop())
+	require.NoError(t, err)
+	buf := ingest.NewArrowBuffer(&config.IngestConfig{
+		MaxBufferSize: 1000, MaxBufferAgeMS: 600000, Compression: "snappy",
+		FlushWorkers: 2, FlushQueueSize: 8, ShardCount: 2, DataPageVersion: "2.0",
+		DecimalColumns: []string{"other:price=10,1"}, DefaultDecimalColumns: "price=15,2",
+	}, backend, zerolog.Nop())
+	t.Cleanup(func() { buf.Close() })
+	h := NewImportHandler(zerolog.Nop())
+	h.SetArrowBuffer(buf)
+	ci := &chunkedImport{app: importApp(t, h), buf: buf, dir: dir}
+	data := duckdbParquet(t, "SELECT TIMESTAMP '2026-01-01' AS time, 12.5::DOUBLE AS price", "")
+	status, body := ci.post(t, "/api/v1/import/parquet?db=d&measurement=m", data)
+	require.Equal(t, http.StatusOK, status, body)
+	typ, vals := ci.storedValues(t, "price")
+	require.Equal(t, "DECIMAL(15,2)", typ)
+	require.Equal(t, []string{"12.50"}, vals)
 }
 
 // arrowParquet writes rec with pqarrow (with its ARROW:schema).
