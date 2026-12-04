@@ -136,7 +136,9 @@ func stagedJobOf(m *CompletionManifest) (StagedJob, bool) {
 // The caller has synced the manifest in this poll (applyBacklog's one
 // barrier per pass, #2011): every command this node sent for the job went
 // out in an earlier pass, so the local view holds it. The steps that delete
-// local files barrier again themselves (commitStaged, endStaged).
+// local files barrier again themselves (commitStaged, endStaged), except a
+// waiting job the backlog pass found dead, which ends on the pass's view
+// (endStagedAs, synced).
 func (w *CompletionWatcher) applyStaged(ctx context.Context, path string, m *CompletionManifest) StagedOutcome {
 	sc := w.cfg.Staged
 	if sc == nil || w.cfg.Storage == nil {
@@ -453,20 +455,31 @@ func (w *CompletionWatcher) verifyStagedObject(ctx context.Context, job StagedJo
 // while this node was down): its staged object and manifest. Its input
 // objects are the data and stay.
 func (w *CompletionWatcher) endStagedObject(ctx context.Context, path string, job StagedJob, why string) {
+	w.endStagedObjectAs(ctx, path, job, why, false)
+}
+
+// endStagedObjectAs is endStagedObject; quiet logs at Debug (the backlog
+// pass reports its drops in a summary). It reports whether the job ended.
+func (w *CompletionWatcher) endStagedObjectAs(ctx context.Context, path string, job StagedJob, why string, quiet bool) bool {
 	if err := w.cfg.Storage.Delete(ctx, job.StagedKey); err != nil && !storage.IsNotFound(err) {
 		w.logger.Warn().Err(err).Str("job_id", job.JobID).Msg("Could not remove the staged output; retrying")
-		return
+		return false
 	}
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		return
+		return false
 	}
 	delete(w.stagedJobs, job.JobID)
 	w.setCommitting(job.JobID, false)
 	if w.cfg.OnFinished != nil {
 		w.cfg.OnFinished()
 	}
+	if quiet {
+		w.logger.Debug().Str("job_id", job.JobID).Str("reason", why).Msg("Staged compaction ended without a commit by this node")
+		return true
+	}
 	w.logger.Warn().Str("job_id", job.JobID).Str("reason", why).
 		Msg("Staged compaction ended without a commit by this node; its inputs are untouched unless the cluster committed it")
+	return true
 }
 
 // verifyStaged checks the staged copy: its size every time, its checksum
@@ -566,38 +579,59 @@ func (w *CompletionWatcher) commitStaged(ctx context.Context, path string, job S
 // would otherwise remove the staged directory, which may hold the output's
 // only copy.
 func (w *CompletionWatcher) endStaged(ctx context.Context, path string, sj StagedJob, why string) {
+	w.endStagedAs(ctx, path, sj, why, false)
+}
+
+// endStagedAs is endStaged; synced means the caller's view is fresh enough
+// for the local deletes without a barrier of its own, and reports the end in
+// a summary of its own (the backlog pass, for a waiting job it found dead:
+// the job was never staged, so it cannot be committed, and its inputs left
+// the manifest on that view; a path that left the manifest is not registered
+// again outside a pause). It reports whether the job ended.
+func (w *CompletionWatcher) endStagedAs(ctx context.Context, path string, sj StagedJob, why string, synced bool) bool {
 	job, inputs := sj.JobID, sj.Inputs
 	if len(inputs) > 0 {
 		sc := w.cfg.Staged
-		if err := sc.SyncManifest(ctx); err != nil {
-			return
+		if synced {
+			// A pause may have started since the pass looked: a restore
+			// could put inputs back.
+			if w.pausedByGate() {
+				return false
+			}
+		} else if err := sc.SyncManifest(ctx); err != nil {
+			return false
 		}
 		if sj.Output.Path != "" && sc.Status(sj).Committed {
 			w.commitStaged(ctx, path, sj, w.stagedState(job))
-			return
+			return false
 		}
 		for _, in := range inputs {
 			if sc.Registered(in.Path) || sc.HoldsRegistration(in.Path) {
 				continue
 			}
 			if err := w.cfg.Storage.Delete(ctx, in.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return
+				return false
 			}
 		}
 	}
 	if mover, ok := w.cfg.Storage.(storage.ObjectMover); ok && validateJobID(job) == nil {
 		if err := mover.RemoveAll(ctx, StagedJobDir(job)); err != nil {
 			w.logger.Warn().Err(err).Str("job_id", job).Msg("Could not remove the staged directory; retrying")
-			return
+			return false
 		}
 	}
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		return
+		return false
 	}
 	delete(w.stagedJobs, job)
 	w.setCommitting(job, false)
+	if synced {
+		w.logger.Debug().Str("job_id", job).Str("reason", why).Msg("Staged compaction dropped")
+		return true
+	}
 	w.logger.Warn().Str("job_id", job).Str("reason", why).
-		Msg("Staged compaction dropped; its inputs are untouched and a later cycle compacts them")
+		Msg("Staged compaction dropped; its inputs stay unless they already left the cluster manifest, and a later cycle compacts them")
+	return true
 }
 
 // abortOrphanStaged aborts the uncommitted jobs this node staged and holds no

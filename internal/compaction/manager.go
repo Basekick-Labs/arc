@@ -427,6 +427,7 @@ type Manager struct {
 	// (SetStagedBacklog, #2011); stagedBacklogLogged paces its log line.
 	stagedBacklog       func() int
 	stagedWaiting       func() int
+	stagedDeadDropped   func() int
 	stagedBacklogLogged atomic.Int64
 
 	// outputRetractor un-registers a legacy job's output from the cluster
@@ -3115,6 +3116,9 @@ func (m *Manager) Stats() map[string]interface{} {
 	}
 	if m.stagedWaiting != nil {
 		stats["staged_waiting_slot"] = m.stagedWaiting()
+	}
+	if m.stagedDeadDropped != nil {
+		stats["staged_dead_dropped"] = m.stagedDeadDropped()
 	}
 
 	// Add recent jobs (last 10). Copied into fresh storage rather than handed

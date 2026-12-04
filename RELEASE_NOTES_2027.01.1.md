@@ -64,14 +64,18 @@ Now each poll syncs the manifest once, finishes every job the cluster has staged
 committed first, and asks for a slot only while the cluster has one free. Staged jobs
 are read from disk once, not on every poll. A waiting job that can no longer stage (an
 input a DELETE or retention removed, an object-store output past its 30-minute limit)
-is dropped while it waits; its inputs were never touched and a later cycle compacts
-them. The compactor starts no new compaction job while it holds 2,048 or more staged
-jobs. Under a cluster compaction pause, only jobs the cluster has staged are ended; the
+is dropped while it waits, on the pass's manifest sync rather than a sync of its own;
+each pass spends at most 2 s dropping, so the jobs the cluster has staged keep
+committing and the counts below keep moving. Local copies of inputs that left the
+manifest are removed; the other inputs stay and a later cycle compacts them. One log
+line per pass reports the drops. The compactor starts no new compaction job while it
+holds 2,048 or more staged jobs. Under a cluster compaction pause, only jobs the cluster has staged are ended; the
 others wait for the pause to end. `GET /api/v1/compaction/stats` on the compactor
-gains `staged_backlog` (staged jobs on the node) and `staged_waiting_slot` (those that
-waited for a slot in the last pass).
+gains `staged_backlog` (staged jobs on the node), `staged_waiting_slot` (those that
+waited for a slot in the last pass) and `staged_dead_dropped` (waiting jobs dropped
+because they could never stage, since start).
 
-The change is local to the compactor: nothing replicated changes, and a compactor with
+The change is local to the compactor: nothing replicated changes, so a compactor with
 it runs next to writers and readers without it.
 
 **If a compactor has a large staged backlog today:** setting

@@ -207,6 +207,15 @@ func (m *Manager) SetStagedBacklog(count, waiting func() int) {
 	m.stagedBacklog, m.stagedWaiting = count, waiting
 }
 
+// SetStagedDeadDropped wires the watcher's count of waiting staged jobs
+// dropped because they could never stage (CompletionWatcher.StagedDeadDropped),
+// for Stats.
+func (m *Manager) SetStagedDeadDropped(count func() int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.stagedDeadDropped = count
+}
+
 // stagedBacklogFull reports that a job launched now would be staged and this
 // node's staged backlog is at stagedBacklogLimit: the partition waits for a
 // later cycle. Logged at most once a minute.
