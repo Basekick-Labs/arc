@@ -155,6 +155,11 @@ func (r *Registry) Declare(ctx context.Context, database, measurement string, sc
 		schema, pending         *arrow.Schema
 		complete, absent, dirty bool
 	}{e.schema, e.pending, e.complete, e.absent, e.dirty}
+	if e.pending != nil {
+		// Files whose registration failed ride along, as in EnsureFile:
+		// publishLocked clears pending on success.
+		incoming, _, _ = Merge(e.pending, incoming)
+	}
 	err := r.publishLocked(ctx, e, incoming, nil)
 	if err != nil {
 		e.schema, e.pending = saved.schema, saved.pending

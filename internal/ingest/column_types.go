@@ -433,8 +433,9 @@ func (b *ArrowBuffer) DeclareNativeColumns(ctx context.Context, database, measur
 	if _, err := check(false); err != nil {
 		return err
 	}
-	stored, _, _, _ := src.StoredFieldTypes(ctx, database, measurement)
-	b.rememberTemporal(database+"/"+measurement, stored)
+	if stored, _, _, err := src.StoredFieldTypes(ctx, database, measurement); err == nil {
+		b.rememberTemporal(database+"/"+measurement, stored)
+	}
 	return nil
 }
 
@@ -485,7 +486,7 @@ func (b *ArrowBuffer) warmFieldTypes(src fieldTypesSource, database, measurement
 	if _, ok := b.warmed.Load(key); ok {
 		return
 	}
-	if b.warmedCount.Load() >= maxWarmedKeys || b.closing.Load() {
+	if b.warmedCount.Load() >= maxWarmedKeys {
 		return
 	}
 	select {
@@ -502,7 +503,18 @@ func (b *ArrowBuffer) warmFieldTypes(src fieldTypesSource, database, measurement
 	if parent == nil {
 		parent = context.Background()
 	}
+	// Add only while not closing, under the lock Close takes before it
+	// waits: a WaitGroup must not grow from zero during Wait.
+	b.warmMu.Lock()
+	if b.closing.Load() {
+		b.warmMu.Unlock()
+		b.warmed.Delete(key)
+		b.warmedCount.Add(-1)
+		<-warmSlots
+		return
+	}
 	b.warmWG.Add(1)
+	b.warmMu.Unlock()
 	go func() {
 		defer b.warmWG.Done()
 		defer func() { <-warmSlots }()

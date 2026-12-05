@@ -1363,6 +1363,7 @@ type ArrowBuffer struct {
 	warmed       sync.Map          // "db/measurement" → struct{}
 	warmedCount  atomic.Int64
 	warmWG       sync.WaitGroup // warmFieldTypes reads, waited for by Close
+	warmMu       sync.Mutex     // orders warmWG.Add against Close's Wait
 
 	// Optional file registrar for cluster-wide file manifest (Enterprise peer replication)
 	// Set by cmd/arc/main.go when clustering + peer replication is enabled.
@@ -8178,7 +8179,9 @@ func (b *ArrowBuffer) Close() error {
 	// Stop periodic flush
 	b.cancel()
 	// The background anchor reads (warmFieldTypes) derive from b.ctx: they
-	// end now.
+	// end now. closing is set above; none starts after warmMu.
+	b.warmMu.Lock()
+	b.warmMu.Unlock() //nolint:staticcheck // a barrier: no Add after this
 	b.warmWG.Wait()
 	b.flushTimer.Stop()
 
