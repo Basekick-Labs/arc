@@ -133,14 +133,23 @@ func (b *ArrowBuffer) checkBatchTextBinary(database string, records []interface{
 			if err := checkColumnsTextBinary(lookup(r.Measurement), r.Measurement, r.Columns); err != nil {
 				return err
 			}
+			if err := checkColumnsTemporal(b.ColumnTypes(database, r.Measurement), r.Measurement, r.Columns); err != nil {
+				return err
+			}
 		case *TypedColumnarRecord:
 			if err := checkTypedTextBinary(lookup(r.Measurement), r.Measurement, r.Batch); err != nil {
+				return err
+			}
+			if err := checkTypedTemporal(b.ColumnTypes(database, r.Measurement), r.Measurement, r.Batch); err != nil {
 				return err
 			}
 		}
 	}
 	for _, r := range converted {
 		if err := checkColumnsTextBinary(lookup(r.Measurement), r.Measurement, r.Columns); err != nil {
+			return err
+		}
+		if err := checkColumnsTemporal(b.ColumnTypes(database, r.Measurement), r.Measurement, r.Columns); err != nil {
 			return err
 		}
 	}
@@ -161,7 +170,10 @@ func (b *ArrowBuffer) CheckTypedTextBinary(database, measurement string, batch *
 	if b == nil {
 		return nil
 	}
-	return checkTypedTextBinary(b.knownTextBinary(database, measurement), measurement, batch)
+	if err := checkTypedTextBinary(b.knownTextBinary(database, measurement), measurement, batch); err != nil {
+		return err
+	}
+	return checkTypedTemporal(b.ColumnTypes(database, measurement), measurement, batch)
 }
 
 // CheckColumnsTextBinary refuses, with ErrColumnTypeChange, a columnar write
@@ -173,5 +185,8 @@ func (b *ArrowBuffer) CheckColumnsTextBinary(database, measurement string, colum
 	if b == nil {
 		return nil
 	}
-	return checkColumnsTextBinary(b.knownTextBinary(database, measurement), measurement, columns)
+	if err := checkColumnsTextBinary(b.knownTextBinary(database, measurement), measurement, columns); err != nil {
+		return err
+	}
+	return checkColumnsTemporal(b.ColumnTypes(database, measurement), measurement, columns)
 }

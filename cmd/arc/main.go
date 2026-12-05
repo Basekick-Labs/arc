@@ -4259,6 +4259,7 @@ func main() {
 	// staging — see NewDeleteHandler below.)
 	importHandler := api.NewImportHandler(logger.Get("import"))
 	importHandler.SetArrowBuffer(arrowBuffer)
+	importHandler.SetClusterMode(cfg.Cluster.Enabled)
 	// Import write slots (#1429): set before the import routes serve, after
 	// the licence pinned GOMAXPROCS (the auto value reads it).
 	importSlots := api.ConfigureImports(cfg.Ingest.ImportWriteConcurrency,

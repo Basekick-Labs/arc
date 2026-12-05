@@ -471,7 +471,7 @@ func unstoredColumn(name string) bool {
 	return len(name) == 0 || name[0] == '_'
 }
 
-func (w *ArrowWriter) getSchema(measurement string, columns map[string]interface{}, tagColumns []string, dedupTime bool, decimalCols map[string]config.DecimalSpec) (*arrow.Schema, error) {
+func (w *ArrowWriter) getSchema(measurement string, columns map[string]interface{}, tagColumns []string, dedupTime bool, decimalCols map[string]config.DecimalSpec, columnTypes map[string]arrow.DataType) (*arrow.Schema, error) {
 	// Create cache key from column names and types
 	var colNames []string
 	var typeNames []string
@@ -491,6 +491,10 @@ func (w *ArrowWriter) getSchema(measurement string, columns map[string]interface
 		case []int64:
 			if name == "time" {
 				typeNames = append(typeNames, "timestamp")
+			} else if t := columnTypes[name]; t != nil {
+				// An epoch-microsecond column written as DATE or
+				// TIMESTAMP (#2013): the type is part of the schema.
+				typeNames = append(typeNames, "int64>"+t.String())
 			} else {
 				typeNames = append(typeNames, "int64")
 			}
@@ -571,7 +575,7 @@ func (w *ArrowWriter) getSchema(measurement string, columns map[string]interface
 	}
 
 	// Cache miss - infer schema
-	schema, err := w.inferSchema(columns, tagColumns, dedupTime, decimalCols)
+	schema, err := w.inferSchema(columns, tagColumns, dedupTime, decimalCols, columnTypes)
 	if err != nil {
 		return nil, err
 	}
@@ -590,7 +594,9 @@ func (w *ArrowWriter) getSchema(measurement string, columns map[string]interface
 // inferSchema infers Arrow schema from columnar data.
 // tagColumns optionally lists which columns are tags (stored as schema metadata for compaction dedup).
 // decimalCols optionally maps column names to DecimalSpec for Decimal128 columns.
-func (w *ArrowWriter) inferSchema(columns map[string]interface{}, tagColumns []string, dedupTime bool, decimalCols map[string]config.DecimalSpec) (*arrow.Schema, error) {
+// columnTypes optionally gives an []int64 epoch-microsecond column the
+// DATE32 or TIMESTAMP type it is written with (#2013, column_types.go).
+func (w *ArrowWriter) inferSchema(columns map[string]interface{}, tagColumns []string, dedupTime bool, decimalCols map[string]config.DecimalSpec, columnTypes map[string]arrow.DataType) (*arrow.Schema, error) {
 	var fields []arrow.Field
 
 	for name, col := range columns {
@@ -624,6 +630,9 @@ func (w *ArrowWriter) inferSchema(columns map[string]interface{}, tagColumns []s
 		switch arr := col.(type) {
 		case []int64:
 			arrowType = arrow.PrimitiveTypes.Int64
+			if t := columnTypes[name]; t != nil {
+				arrowType = t
+			}
 		case []float64:
 			arrowType = arrow.PrimitiveTypes.Float64
 		case []string:
@@ -695,15 +704,16 @@ func (w *ArrowWriter) inferSchema(columns map[string]interface{}, tagColumns []s
 // dedupTime, when true, marks the file with arc:dedup_exact: continuous-query output (see ColumnarRecord.DedupTime).
 // decimalCols optionally maps column names to DecimalSpec for Decimal128 type inference.
 func (w *ArrowWriter) WriteParquetColumnar(ctx context.Context, measurement string, columns map[string]interface{}, validity map[string][]bool, tagColumns []string, dedupTime bool, decimalCols map[string]config.DecimalSpec) ([]byte, error) {
-	data, _, err := w.writeParquetColumnarWithSchema(ctx, measurement, columns, validity, tagColumns, dedupTime, decimalCols)
+	data, _, err := w.writeParquetColumnarWithSchema(ctx, measurement, columns, validity, tagColumns, dedupTime, decimalCols, nil)
 	return data, err
 }
 
 // writeParquetColumnarWithSchema is WriteParquetColumnar returning the Arrow
 // schema the file was written with, for field schema registration (#914).
-func (w *ArrowWriter) writeParquetColumnarWithSchema(ctx context.Context, measurement string, columns map[string]interface{}, validity map[string][]bool, tagColumns []string, dedupTime bool, decimalCols map[string]config.DecimalSpec) ([]byte, *arrow.Schema, error) {
+// columnTypes: see inferSchema.
+func (w *ArrowWriter) writeParquetColumnarWithSchema(ctx context.Context, measurement string, columns map[string]interface{}, validity map[string][]bool, tagColumns []string, dedupTime bool, decimalCols map[string]config.DecimalSpec, columnTypes map[string]arrow.DataType) ([]byte, *arrow.Schema, error) {
 	// Get or infer schema (with caching)
-	schema, err := w.getSchema(measurement, columns, tagColumns, dedupTime, decimalCols)
+	schema, err := w.getSchema(measurement, columns, tagColumns, dedupTime, decimalCols, columnTypes)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to get schema: %w", err)
 	}
@@ -895,6 +905,23 @@ func buildParquetArrays(schema *arrow.Schema, columns map[string]interface{}, va
 				return nil, fmt.Errorf("column %s: %w", field.Name, err)
 			}
 			arrays[i] = array.NewTimestampData(data)
+
+		case arrow.DATE32:
+			// An epoch-microsecond column written as DATE (#2013).
+			intCol, ok := col.([]int64)
+			if !ok {
+				return nil, fmt.Errorf("column %s: expected []int64 for date, got %T", field.Name, col)
+			}
+			intCol = intCol[lo:hi]
+			days := make([]int32, len(intCol))
+			for j, us := range intCol {
+				days[j] = microsToDays(us)
+			}
+			data, err := fixedWidthArrayData(field.Type, arrow.Int32Traits.CastToBytes(days), len(days), colValidity)
+			if err != nil {
+				return nil, fmt.Errorf("column %s: %w", field.Name, err)
+			}
+			arrays[i] = array.NewDate32Data(data)
 
 		case arrow.FLOAT64:
 			floatCol, ok := col.([]float64)
@@ -1324,6 +1351,18 @@ type ArrowBuffer struct {
 	// file's schema is folded into the measurement's stored anchor so the
 	// query path binds fields independently of the selected time range.
 	fieldSchema FieldSchemaRegistrar
+
+	// Column types of DATE/TIMESTAMP columns (#2013, column_types.go):
+	// typeLocks orders flushes against types=native admissions per
+	// measurement; temporalCols remembers the temporal columns this process
+	// has seen stored; warmed records when a write last started reading a
+	// measurement's anchor, while that read runs or after it failed.
+	typeLocks    [256]sync.RWMutex // striped by a hash of "db/measurement"
+	temporalMu   sync.Mutex        // serializes temporalCols updates
+	temporalCols sync.Map          // "db/measurement" → map[string]arrow.DataType
+	warmed       sync.Map          // "db/measurement" → time.Time
+	warmWG       sync.WaitGroup    // warmFieldTypes reads, waited for by Close
+	warmMu       sync.Mutex        // orders warmWG.Add against Close's Wait
 
 	// Optional file registrar for cluster-wide file manifest (Enterprise peer replication)
 	// Set by cmd/arc/main.go when clustering + peer replication is enabled.
@@ -3786,6 +3825,9 @@ func (b *ArrowBuffer) writeColumnarInternalWithWALCopy(ctx context.Context, data
 		if err := checkColumnsTextBinary(b.knownTextBinary(database, record.Measurement), record.Measurement, record.Columns); err != nil {
 			return err
 		}
+		if err := checkColumnsTemporal(b.ColumnTypes(database, record.Measurement), record.Measurement, record.Columns); err != nil {
+			return err
+		}
 	}
 	// Create buffer key: database/measurement
 	// OPTIMIZATION: String concatenation is faster than fmt.Sprintf (no reflection)
@@ -4158,6 +4200,9 @@ func (b *ArrowBuffer) writeTypedColumnarRaw(ctx context.Context, database, measu
 	}
 	if !skipWAL {
 		if err := checkTypedTextBinary(b.knownTextBinary(database, measurement), measurement, typedColumns); err != nil {
+			return err
+		}
+		if err := checkTypedTemporal(b.ColumnTypes(database, measurement), measurement, typedColumns); err != nil {
 			return err
 		}
 		// #1509, last of the content refusals; see writeColumnarInternalWithWALCopy.
@@ -5982,6 +6027,15 @@ func (b *ArrowBuffer) flushPartitionedData(ctx context.Context, bufferKey, datab
 		return fmt.Errorf("no time data in batch")
 	}
 
+	// The DATE/TIMESTAMP type of each epoch-microsecond column the
+	// measurement stores (#2013). Held from the decision through the
+	// files' field schema registration, against a types=native admission.
+	typeLock := b.typeLock(database + "/" + measurement)
+	typeLock.RLock()
+	defer typeLock.RUnlock()
+	columnTypes := b.flushColumnTypes(ctx, database, measurement, merged.Data)
+	b.coerceTemporalColumns(database, measurement, merged, columnTypes)
+
 	// Sort keys for this flush: "time" plus the configured keys the flush has
 	// a column for (see flushSortKeys). After the time check, so a flush
 	// without time fails with that error rather than a sort-key log.
@@ -6046,7 +6100,7 @@ func (b *ArrowBuffer) flushPartitionedData(ctx context.Context, bufferKey, datab
 		ctx, cancelFile := b.fileContext(ctx) // #1692: one file, one flushTimeout (its tiering record gets its own, #1933)
 		defer cancelFile()
 
-		parquetData, fileSchema, err := b.writer.writeParquetColumnarWithSchema(ctx, measurement, sorted.Data, sorted.Validity, fileTags, sorted.DedupTime, decimalCols)
+		parquetData, fileSchema, err := b.writer.writeParquetColumnarWithSchema(ctx, measurement, sorted.Data, sorted.Validity, fileTags, sorted.DedupTime, decimalCols, columnTypes)
 		if err != nil {
 			return fmt.Errorf("failed to write Parquet: %w", err)
 		}
@@ -6273,7 +6327,7 @@ func (b *ArrowBuffer) flushPartitionedData(ctx context.Context, bufferKey, datab
 			sorted := b.sortFlushBatch(database, measurement, hourBatch, sortKeys)
 
 			// Write Parquet file for this hour
-			parquetData, fileSchema, err := b.writer.writeParquetColumnarWithSchema(ctx, measurement, sorted.Data, sorted.Validity, fileTags, sorted.DedupTime, decimalCols)
+			parquetData, fileSchema, err := b.writer.writeParquetColumnarWithSchema(ctx, measurement, sorted.Data, sorted.Validity, fileTags, sorted.DedupTime, decimalCols, columnTypes)
 			if err != nil {
 				return partial(fmt.Errorf("failed to write Parquet for hour %d: %w", hourID, err))
 			}
@@ -8123,6 +8177,11 @@ func (b *ArrowBuffer) Close() error {
 
 	// Stop periodic flush
 	b.cancel()
+	// The background anchor reads (warmFieldTypes) derive from b.ctx: they
+	// end now. closing is set above; none starts after warmMu.
+	b.warmMu.Lock()
+	b.warmMu.Unlock() //nolint:staticcheck // a barrier: no Add after this
+	b.warmWG.Wait()
 	b.flushTimer.Stop()
 
 	// Wait for the workers and the aged sweep to finish, bounded by the budget.

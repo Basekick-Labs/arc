@@ -132,15 +132,17 @@ func TestParquetImportDate64TimeColumn2012(t *testing.T) {
 	require.Equal(t, []string{"1998-09-02 00:00:00+00"}, vals)
 }
 
-// A DATE value column is still refused (storing DATE values waits for the
-// guards of #2013), with an error that says so, before anything is written.
-func TestParquetImportDateValueColumnRefused2012(t *testing.T) {
+// A DATE value column imports (#2012): without types=native it is stored
+// as BIGINT epoch microseconds at midnight UTC, the form an imported
+// TIMESTAMP column has always had (#2013 makes DATE native on request).
+func TestParquetImportDateValueColumn2012(t *testing.T) {
 	ci := newChunkedImport(t, 1000)
 	data := duckdbParquet(t, "SELECT TIMESTAMP '2026-01-01' AS time, DATE '1998-09-02' AS shipdate, 1 AS k", "")
 	status, body := ci.post(t, "/api/v1/import/parquet?db=d&measurement=m", data)
-	require.Equal(t, http.StatusUnprocessableEntity, status, body)
-	require.Contains(t, body["error"], `unsupported parquet column "shipdate": DATE columns cannot be imported yet, except as the time column`)
-	require.Empty(t, ci.storedFiles(t))
+	require.Equal(t, http.StatusOK, status, body)
+	typ, vals := ci.storedValues(t, "shipdate")
+	require.Equal(t, "BIGINT", typ)
+	require.Equal(t, []string{"904694400000000"}, vals)
 }
 
 // A column ingest.decimal_columns declares is imported at its spec (#2013),

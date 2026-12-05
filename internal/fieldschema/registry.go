@@ -129,6 +129,12 @@ type entry struct {
 	// textBinary is, for schema's STRING and BINARY fields, whether the field
 	// is BINARY (KnownTextBinaryColumns, #440); published with folds.
 	textBinary atomic.Pointer[map[string]bool]
+	// fieldTypes is schema's field types by name (KnownFieldTypes, #2013);
+	// published with folds.
+	fieldTypes atomic.Pointer[map[string]arrow.DataType]
+	// read is set once the stored anchor has been read (loaded), so
+	// FieldTypes answers from fieldTypes without the entry's lock.
+	read atomic.Bool
 	// dirty: the stored anchor holds fields Clean drops (#1342); the next
 	// publish rewrites it even when nothing else changed.
 	dirty bool
@@ -253,6 +259,7 @@ func (r *Registry) loadStored(ctx context.Context, e *entry) error {
 		e.absent = true
 		e.schema = nil
 		e.publishFolds()
+		e.read.Store(true)
 		return nil
 	}
 	data, err := r.backend.Read(ctx, k)
@@ -270,6 +277,7 @@ func (r *Registry) loadStored(ctx context.Context, e *entry) error {
 		e.absent = true
 		e.schema = nil
 		e.publishFolds()
+		e.read.Store(true)
 		return nil
 	}
 	e.absent = false
@@ -291,6 +299,7 @@ func (r *Registry) loadStored(ctx context.Context, e *entry) error {
 	merged, _ = Clean(merged)
 	e.schema = merged
 	e.publishFolds()
+	e.read.Store(true)
 	return nil
 }
 
@@ -705,10 +714,13 @@ func (e *entry) publishFolds() {
 	if e.schema == nil {
 		e.folds.Store(nil)
 		e.textBinary.Store(nil)
+		e.fieldTypes.Store(nil)
 		return
 	}
 	textBinary := make(map[string]bool)
+	fieldTypes := make(map[string]arrow.DataType, e.schema.NumFields())
 	for _, f := range e.schema.Fields() {
+		fieldTypes[f.Name] = f.Type
 		switch f.Type.ID() {
 		case arrow.STRING, arrow.LARGE_STRING:
 			textBinary[f.Name] = false
@@ -717,6 +729,7 @@ func (e *entry) publishFolds() {
 		}
 	}
 	e.textBinary.Store(&textBinary)
+	e.fieldTypes.Store(&fieldTypes)
 	folds := make(map[string]string, e.schema.NumFields())
 	for _, f := range e.schema.Fields() {
 		// An anchor from before #1342 can hold two spellings; the one listed
