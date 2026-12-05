@@ -289,3 +289,35 @@ func TestAdmissionLockDoesNotQueue2013(t *testing.T) {
 	require.NoError(t, lockTypesForAdmission(context.Background(), &mu))
 	mu.Unlock()
 }
+
+// ForgetDatabase drops only the deleted database's remembered types.
+func TestForgetDatabase2013(t *testing.T) {
+	b := &ArrowBuffer{}
+	d := map[string]arrow.DataType{"d": arrow.FixedWidthTypes.Date32}
+	b.rememberTemporal("db/m", d)
+	b.rememberTemporal("db2/m", d)
+	b.warmed.Store("db/m", time.Now())
+	b.ForgetDatabase("db")
+	require.Nil(t, b.temporalSeen("db/m"))
+	require.NotNil(t, b.temporalSeen("db2/m"))
+	_, ok := b.warmed.Load("db/m")
+	require.False(t, ok)
+}
+
+// A failed background read is retried, not given up on for good.
+func TestWarmFieldTypesRetries2013(t *testing.T) {
+	f := &fieldTypesFake{unknown: true}
+	b := &ArrowBuffer{}
+	b.warmFieldTypes(f, "db", "m")
+	b.warmWG.Wait()
+	v, ok := b.warmed.Load("db/m")
+	require.True(t, ok, "failure recorded")
+	b.warmed.Store("db/m", v.(time.Time).Add(-warmRetryAfter))
+	f.unknown = false
+	f.stored = map[string]arrow.DataType{"d": arrow.FixedWidthTypes.Date32}
+	b.warmFieldTypes(f, "db", "m")
+	b.warmWG.Wait()
+	_, ok = b.warmed.Load("db/m")
+	require.False(t, ok, "success leaves the answer in the registry")
+	require.NotNil(t, b.temporalSeen("db/m"))
+}

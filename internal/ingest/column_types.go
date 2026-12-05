@@ -7,6 +7,7 @@ import (
 	"hash/fnv"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -471,22 +472,22 @@ func (b *ArrowBuffer) ColumnTypes(database, measurement string) map[string]arrow
 	return types
 }
 
-// maxWarmedKeys bounds warmFieldTypes' record against clients naming
-// measurements that do not exist.
-const maxWarmedKeys = 10000
+// warmRetryAfter is how long warmFieldTypes waits before it reads the same
+// anchor again after a read that failed (or is still running).
+const warmRetryAfter = 30 * time.Second
 
 // warmFieldTypes reads database/measurement's stored anchor in the
-// background, once per process, the first time a write finds its field
-// types not in memory (after a restart, or a measurement new to the
-// process): the write is not held up, and the writes after it are checked
-// against the stored DATE and TIMESTAMP columns instead of being nulled at
-// their flush.
+// background when a write finds its field types not in memory (after a
+// restart, a measurement new to the process, or one the registry evicted):
+// the write is not held up, and the writes after it are checked against the
+// stored DATE and TIMESTAMP columns instead of being nulled at their flush.
+// At most len(warmSlots) reads run at once; warmed holds the start time of
+// a read that is running or failed, so one key is read at most once per
+// warmRetryAfter. A successful read leaves the answer in the registry.
 func (b *ArrowBuffer) warmFieldTypes(src fieldTypesSource, database, measurement string) {
 	key := database + "/" + measurement
-	if _, ok := b.warmed.Load(key); ok {
-		return
-	}
-	if b.warmedCount.Load() >= maxWarmedKeys {
+	now := time.Now()
+	if v, ok := b.warmed.Load(key); ok && now.Sub(v.(time.Time)) < warmRetryAfter {
 		return
 	}
 	select {
@@ -494,11 +495,11 @@ func (b *ArrowBuffer) warmFieldTypes(src fieldTypesSource, database, measurement
 	default:
 		return // enough reads in flight; a later write asks again
 	}
-	if _, loaded := b.warmed.LoadOrStore(key, struct{}{}); loaded {
+	if v, ok := b.warmed.Load(key); ok && now.Sub(v.(time.Time)) < warmRetryAfter {
 		<-warmSlots
 		return
 	}
-	b.warmedCount.Add(1)
+	b.warmed.Store(key, now)
 	parent := b.ctx
 	if parent == nil {
 		parent = context.Background()
@@ -508,8 +509,6 @@ func (b *ArrowBuffer) warmFieldTypes(src fieldTypesSource, database, measurement
 	b.warmMu.Lock()
 	if b.closing.Load() {
 		b.warmMu.Unlock()
-		b.warmed.Delete(key)
-		b.warmedCount.Add(-1)
 		<-warmSlots
 		return
 	}
@@ -518,17 +517,39 @@ func (b *ArrowBuffer) warmFieldTypes(src fieldTypesSource, database, measurement
 	go func() {
 		defer b.warmWG.Done()
 		defer func() { <-warmSlots }()
-		ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+		ctx, cancel := context.WithTimeout(parent, warmRetryAfter)
 		defer cancel()
 		types, known := src.FieldTypes(ctx, database, measurement)
 		if !known {
-			// Let a later write try again.
-			b.warmed.Delete(key)
-			b.warmedCount.Add(-1)
-			return
+			return // read again after warmRetryAfter
 		}
+		b.warmed.Delete(key)
 		b.rememberTemporal(key, types)
 	}()
+}
+
+// ForgetDatabase drops what this process remembers of database's column
+// types (#2013): called when the database is deleted, so a database of the
+// same name created later starts from its own anchors.
+func (b *ArrowBuffer) ForgetDatabase(database string) {
+	if b == nil {
+		return
+	}
+	prefix := database + "/"
+	b.temporalMu.Lock()
+	b.temporalCols.Range(func(k, _ any) bool {
+		if strings.HasPrefix(k.(string), prefix) {
+			b.temporalCols.Delete(k)
+		}
+		return true
+	})
+	b.temporalMu.Unlock()
+	b.warmed.Range(func(k, _ any) bool {
+		if strings.HasPrefix(k.(string), prefix) {
+			b.warmed.Delete(k)
+		}
+		return true
+	})
 }
 
 // warmSlots bounds the anchor reads warmFieldTypes runs at once.

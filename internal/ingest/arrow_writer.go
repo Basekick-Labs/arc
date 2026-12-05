@@ -1355,13 +1355,12 @@ type ArrowBuffer struct {
 	// Column types of DATE/TIMESTAMP columns (#2013, column_types.go):
 	// typeLocks orders flushes against types=native admissions per
 	// measurement; temporalCols remembers the temporal columns this process
-	// has seen stored; warmed records the measurements whose anchor a write
-	// has started reading (warmedCount bounds it).
+	// has seen stored; warmed records when a write last started reading a
+	// measurement's anchor, while that read runs or after it failed.
 	typeLocks    [256]sync.RWMutex // striped by a hash of "db/measurement"
 	temporalMu   sync.Mutex        // serializes temporalCols updates
 	temporalCols sync.Map          // "db/measurement" → map[string]arrow.DataType
-	warmed       sync.Map          // "db/measurement" → struct{}
-	warmedCount  atomic.Int64
+	warmed       sync.Map          // "db/measurement" → time.Time
 	warmWG       sync.WaitGroup // warmFieldTypes reads, waited for by Close
 	warmMu       sync.Mutex     // orders warmWG.Add against Close's Wait
 

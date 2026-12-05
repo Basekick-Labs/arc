@@ -1402,6 +1402,11 @@ func (h *DatabasesHandler) handleDelete(c *fiber.Ctx) error {
 			h.logger.Warn().Err(err).Str("database", name).Msg("Failed to delete field schema anchors with the database")
 		}
 	}
+	if f, ok := h.flusher.(interface{ ForgetDatabase(string) }); ok && len(deleteErrors) == 0 {
+		// Column types remembered for the deleted database's measurements
+		// (#2013) must not apply to a new database of the same name.
+		f.ForgetDatabase(name)
+	}
 
 	// Out of the cluster registry (#1988) before the marker goes, as the
 	// manifest before storage: an entry that fails to go keeps the marker,
