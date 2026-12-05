@@ -1361,8 +1361,8 @@ type ArrowBuffer struct {
 	temporalMu   sync.Mutex        // serializes temporalCols updates
 	temporalCols sync.Map          // "db/measurement" → map[string]arrow.DataType
 	warmed       sync.Map          // "db/measurement" → time.Time
-	warmWG       sync.WaitGroup // warmFieldTypes reads, waited for by Close
-	warmMu       sync.Mutex     // orders warmWG.Add against Close's Wait
+	warmWG       sync.WaitGroup    // warmFieldTypes reads, waited for by Close
+	warmMu       sync.Mutex        // orders warmWG.Add against Close's Wait
 
 	// Optional file registrar for cluster-wide file manifest (Enterprise peer replication)
 	// Set by cmd/arc/main.go when clustering + peer replication is enabled.

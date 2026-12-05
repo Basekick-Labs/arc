@@ -414,6 +414,10 @@ func (b *ArrowBuffer) DeclareNativeColumns(ctx context.Context, database, measur
 		return fmt.Errorf("%w: %w", ErrNativeTypesRetry, err)
 	}
 	defer lock.Unlock()
+	// Flushes of the stripe wait while this holds the lock: its storage
+	// calls are bounded like a flush's own (#1692), and a timeout is a 503.
+	ctx, cancel := b.fileContext(ctx)
+	defer cancel()
 	if todo, err = check(true); err != nil || len(todo) == 0 {
 		return err
 	}
