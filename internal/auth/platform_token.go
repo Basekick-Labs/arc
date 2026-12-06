@@ -56,9 +56,15 @@ func (o PlatformTokenOutcome) String() string {
 	return "unknown"
 }
 
-// IsReservedTokenName reports whether name is, or reads as, the platform
-// token's name: compared case-insensitively, ignoring surrounding whitespace,
-// so a lookalike cannot sit next to it in a token list.
+// IsReservedTokenName reports whether name is the platform token's name,
+// compared case-insensitively (ASCII and Unicode simple folding) and ignoring
+// surrounding whitespace. It refuses the obvious lookalikes a create or
+// rename could add while the setting is on; it is not a confusables check
+// (other scripts, interior or zero-width characters pass), and a row created
+// while the setting was off keeps its name, so the platform token is
+// identified by its ID and the "platform" flag in the token list, never by
+// name alone. ApplyPlatformToken warns about existing case or whitespace
+// variants.
 func IsReservedTokenName(name string) bool {
 	return strings.EqualFold(strings.TrimSpace(name), PlatformTokenName)
 }
@@ -70,6 +76,10 @@ func IsReservedTokenName(name string) bool {
 // or renamed, and no other row can be created with or renamed to the name.
 // IDs are AUTOINCREMENT, never reused.
 func (am *AuthManager) platformTokenID() int64 { return am.platformID.Load() }
+
+// PlatformTokenID is the arc-platform row's ID while auth.platform_token is
+// in effect, or 0.
+func (am *AuthManager) PlatformTokenID() int64 { return am.platformTokenID() }
 
 // PlatformTokenConfigured reports whether auth.platform_token is in effect.
 func (am *AuthManager) PlatformTokenConfigured() bool { return am.platformTokenID() != 0 }
@@ -118,8 +128,14 @@ func (am *AuthManager) refuseReservedName(name string) error {
 // Any other enabled row whose hash verifies against value is disabled: it holds
 // the platform's secret (typically the admin row from an auth.bootstrap_token
 // with the same value), and as an unprotected row it could be expired or
-// downgraded through the API to make the value stop working. Rows with the
-// pre-prefix legacy marker are not checked, as in bootstrapValueState.
+// downgraded through the API to make the value stop working (VerifyToken
+// returns the first row whose hash matches). Rows with the pre-prefix legacy
+// marker are checked too, because VerifyToken checks them on every request.
+//
+// The row's team memberships are removed: it is protected from team changes
+// through the API, and as a coarse admin no membership narrows it, so one
+// carried over (a row adopted by name, a restored database) could only be
+// stuck there.
 //
 // The value is never logged.
 func (am *AuthManager) ApplyPlatformToken(ctx context.Context, value string) (PlatformTokenOutcome, error) {
@@ -195,6 +211,18 @@ func (am *AuthManager) ApplyPlatformToken(ctx context.Context, value string) (Pl
 	if err != nil {
 		return 0, err
 	}
+	res, err := am.db.ExecContext(ctx, `DELETE FROM rbac_token_memberships WHERE token_id = ?`, id)
+	if err != nil {
+		return 0, fmt.Errorf("failed to clear the platform token's team memberships: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		am.logger.Info().Int64("token_id", id).Int64("memberships", n).
+			Msg("Removed the platform token's team memberships: it cannot be changed through the API, and as an admin no team narrows it")
+		if outcome == PlatformTokenUnchanged {
+			outcome = PlatformTokenRepaired
+		}
+	}
+	am.warnLookalikeNames(ctx, id)
 
 	if outcome != PlatformTokenUnchanged || len(disabled) > 0 {
 		am.InvalidateCache()
@@ -208,6 +236,26 @@ func (am *AuthManager) ApplyPlatformToken(ctx context.Context, value string) (Pl
 	return outcome, nil
 }
 
+// warnLookalikeNames warns about rows whose names differ from arc-platform
+// only by case or surrounding whitespace: they were created while the setting
+// was off, and in a token list read by name they could be taken for it.
+// Best effort: a failed read only skips the warning.
+func (am *AuthManager) warnLookalikeNames(ctx context.Context, platformID int64) {
+	rows, err := am.db.QueryContext(ctx, `SELECT id, name FROM api_tokens WHERE id <> ? AND LOWER(TRIM(name)) = ?`, platformID, PlatformTokenName)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var name string
+		if rows.Scan(&id, &name) == nil {
+			am.logger.Warn().Int64("token_id", id).Str("name", name).Int64("platform_token_id", platformID).
+				Msg("A token's name differs from arc-platform only by case or spaces; the platform token is the one listed with \"platform\": true. Rename or delete the other one if it is not needed")
+		}
+	}
+}
+
 // disableOtherHolders disables every enabled row other than the platform row
 // whose hash verifies against value, and returns their IDs. The rows are read
 // in full before any is verified or written: the auth database has one
@@ -218,7 +266,7 @@ func (am *AuthManager) disableOtherHolders(ctx context.Context, platformID int64
 		name string
 		hash string
 	}
-	rows, err := am.db.QueryContext(ctx, `SELECT id, name, token_hash FROM api_tokens WHERE token_prefix = ? AND id <> ? AND enabled = 1`, prefix, platformID)
+	rows, err := am.db.QueryContext(ctx, `SELECT id, name, token_hash FROM api_tokens WHERE (token_prefix = ? OR token_prefix = '__legacy__') AND id <> ? AND enabled = 1`, prefix, platformID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to check other tokens for the platform token's value: %w", err)
 	}

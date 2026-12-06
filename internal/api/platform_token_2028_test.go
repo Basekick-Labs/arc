@@ -8,14 +8,17 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/basekick-labs/arc/internal/auth"
+	"github.com/basekick-labs/arc/internal/backup"
 	"github.com/basekick-labs/arc/internal/config"
 	"github.com/basekick-labs/arc/internal/governance"
+	"github.com/basekick-labs/arc/internal/storage"
 	"github.com/gofiber/fiber/v2"
 	"github.com/rs/zerolog"
 )
@@ -177,6 +180,9 @@ func TestPlatformTokenRoutesRefuse2028(t *testing.T) {
 		{"PATCH", p, `{"expires_in":"1h"}`},
 		{"PATCH", p, `{"description":"x"}`},
 		{"PATCH", p, `{}`},
+		{"PATCH", p, `{"name":""}`},
+		{"PATCH", p, `{"permissions":["bogus"]}`},
+		{"PATCH", p, `not json`},
 		{"POST", p + "/rotate", ""},
 		{"POST", p + "/revoke", ""},
 		{"POST", p + "/teams", fmt.Sprintf(`{"team_id":%d}`, r.otherTeam)},
@@ -241,5 +247,81 @@ func TestPlatformTokenListedAndOthersWritable2028(t *testing.T) {
 	}
 	if status, body := r.do(t, "arc-recovery", "DELETE", victim, ""); status != http.StatusOK {
 		t.Fatalf("delete of an ordinary token: %d %s", status, body)
+	}
+}
+
+// With the platform token on, a restore that would replace arc.toml is
+// refused before anything is restored: the configuration belongs to the host.
+func TestPlatformTokenRefusesConfigRestore2028(t *testing.T) {
+	ctx := context.Background()
+	am, err := auth.NewAuthManager(filepath.Join(t.TempDir(), "auth.db"), 5*time.Minute, 100, zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { am.Close() })
+	customer, err := am.CreateToken(ctx, "customer-admin", "", "read,write,delete,admin", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dataStorage, err := storage.NewLocalBackend(t.TempDir(), zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { dataStorage.Close() })
+	configPath := filepath.Join(t.TempDir(), "arc.toml")
+	if err := os.WriteFile(configPath, []byte("# backed up\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m, err := backup.NewManager(&backup.ManagerConfig{DataStorage: dataStorage, BackupPath: t.TempDir(), ConfigPath: configPath, Logger: zerolog.Nop()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := m.CreateBackup(ctx, backup.BackupOptions{IncludeConfig: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := fiber.New(fiber.Config{DisableStartupMessage: true})
+	app.Use(auth.NewMiddleware(auth.MiddlewareConfig{AuthManager: am}))
+	NewBackupHandler(m, am, 2*time.Hour, zerolog.Nop()).RegisterRoutes(app)
+	t.Cleanup(func() { app.Shutdown() })
+	post := func(body string) (int, string) {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/backup/restore", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+customer)
+		resp, err := app.Test(req, 5_000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+	body := `{"backup_id":"` + res.Manifest.BackupID + `","confirm":true,"restore_data":false,"restore_metadata":false,"restore_config":true}`
+
+	if _, err := am.ApplyPlatformToken(ctx, platformValue2028); err != nil {
+		t.Fatal(err)
+	}
+	code, out := post(body)
+	if code != http.StatusForbidden || !strings.Contains(out, "auth.platform_token") {
+		t.Fatalf("restore_config with the platform token on: %d %s; want 403 naming auth.platform_token", code, out)
+	}
+	if p := m.GetProgress(); p != nil && p.Operation != "backup" {
+		t.Fatalf("a refused restore started an operation: %+v", p.Operation)
+	}
+}
+
+// Without an RBAC licence the add-to-team route answers as it did before for
+// any ordinary request (licence 403, an unparseable ID included); only the
+// platform token's own ID gets the platform refusal first.
+func TestPlatformTokenTeamRouteOrder2028(t *testing.T) {
+	r := newPlatformRig2028(t)
+	status, body := r.do(t, "customer", "POST", "/api/v1/auth/tokens/abc/teams", `{"team_id":1}`)
+	if status != http.StatusForbidden || !strings.Contains(body, "enterprise license") {
+		t.Fatalf("unparseable ID without a licence: %d %s; want the licence 403", status, body)
+	}
+	status, body = r.do(t, "customer", "POST", fmt.Sprintf("/api/v1/auth/tokens/%d/teams", r.victimID), fmt.Sprintf(`{"team_id":%d}`, r.teamID))
+	if status != http.StatusForbidden || !strings.Contains(body, "enterprise license") {
+		t.Fatalf("ordinary token without a licence: %d %s; want the licence 403", status, body)
 	}
 }

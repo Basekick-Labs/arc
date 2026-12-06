@@ -417,3 +417,52 @@ func TestPlatformTokenRefusesShortValue2028(t *testing.T) {
 		t.Fatal("protection on after a failed apply")
 	}
 }
+
+// Team memberships on the platform row (one carried over by a row adopted by
+// name, or a restored database) are removed at apply: the API refuses to
+// remove them, and as an admin no team narrows the token.
+func TestPlatformTokenClearsMemberships2028(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth.db")
+	am, _ := openAuth2028(t, path)
+	ctx := context.Background()
+	tok, err := am.CreateToken(ctx, PlatformTokenName, "", "read", nil) // setting off: an ordinary name
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := am.VerifyToken(tok).ID
+	if _, err := am.db.Exec(`INSERT INTO rbac_organizations (name) VALUES ('o')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := am.db.Exec(`INSERT INTO rbac_teams (organization_id, name) VALUES (1, 't')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := am.db.Exec(`INSERT INTO rbac_token_memberships (token_id, team_id) VALUES (?, 1)`, id); err != nil {
+		t.Fatal(err)
+	}
+	if out := applyPlatform2028(t, am, platformValueA2028); out != PlatformTokenReplaced {
+		t.Fatalf("outcome = %v, want value replaced", out)
+	}
+	var n int
+	if err := am.db.QueryRow(`SELECT COUNT(*) FROM rbac_token_memberships WHERE token_id = ?`, id).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("%d memberships left on the platform token", n)
+	}
+	if am.PlatformTokenID() != id {
+		t.Fatalf("platform id = %d, want the adopted row %d", am.PlatformTokenID(), id)
+	}
+}
+
+// A row whose name differs from arc-platform only by case or spaces, created
+// while the setting was off, is reported at start.
+func TestPlatformTokenWarnsAboutLookalikes2028(t *testing.T) {
+	am, buf := openAuth2028(t, filepath.Join(t.TempDir(), "auth.db"))
+	if _, err := am.CreateToken(context.Background(), " ARC-Platform", "", "read", nil); err != nil {
+		t.Fatal(err)
+	}
+	applyPlatform2028(t, am, platformValueA2028)
+	if !strings.Contains(buf.String(), "differs from arc-platform only by case or spaces") {
+		t.Fatalf("no lookalike warning:\n%s", buf.String())
+	}
+}

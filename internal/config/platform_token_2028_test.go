@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -96,4 +98,24 @@ func TestLoad_ForceBootstrapWithPlatformToken2028(t *testing.T) {
 		}
 	}
 	t.Fatal("no auth.force_bootstrap warning")
+}
+
+// auth.platform_token in arc.toml is refused, as edge_sync's credentials are:
+// the file is copied into backups and committed. The environment variable is
+// the only way to set it.
+func TestLoad_PlatformTokenRefusedInFile2028(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	value := strings.Repeat("p", MinBootstrapTokenLength)
+	if err := os.WriteFile(filepath.Join(dir, "arc.toml"), []byte("[auth]\nplatform_token = \""+value+"\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARC_AUTH_PLATFORM_TOKEN", "")
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "must not be set in the configuration file") {
+		t.Fatalf("Load() error = %v, want the file refusal", err)
+	}
+	if strings.Contains(err.Error(), value) {
+		t.Fatal("the error carries the value")
+	}
 }

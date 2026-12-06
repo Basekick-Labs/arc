@@ -4555,6 +4555,18 @@ func main() {
 					governanceHandler := api.NewGovernanceHandler(governanceManager, authManager, licenseClient, logger.Get("governance-api"))
 					governanceHandler.RegisterRoutes(server.GetApp())
 
+					// #2028: the API refuses a new policy on the platform
+					// token, but one already on its ID (a row adopted by
+					// name, a restored database) still throttles the host's
+					// queries. Said once at start; deleting it stays allowed.
+					if authManager != nil && authManager.PlatformTokenConfigured() {
+						pid := authManager.PlatformTokenID()
+						if p, perr := governanceManager.GetPolicy(context.Background(), pid); perr == nil && p != nil {
+							log.Warn().Int64("token_id", pid).
+								Msgf("A query governance policy applies to the platform token (auth.platform_token) and limits its queries; delete it with DELETE /api/v1/governance/policies/%d if that is not intended", pid)
+						}
+					}
+
 					log.Info().
 						Bool("enabled", true).
 						Int("default_rate_limit_per_min", cfg.Governance.DefaultRateLimitPerMin).

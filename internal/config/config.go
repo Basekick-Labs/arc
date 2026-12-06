@@ -287,7 +287,8 @@ type AuthConfig struct {
 	// PlatformToken is the value of the arc-platform admin token, applied at
 	// every start and protected from the API (env: ARC_AUTH_PLATFORM_TOKEN,
 	// #2028): the credential a managed host keeps for a standalone instance.
-	// Standalone only. Empty = off.
+	// Standalone only, environment only (refused in the config file). Empty =
+	// off.
 	PlatformToken string
 	// MetricsPublic serves /metrics and /api/v1/metrics without a token
 	// while auth is on (env: ARC_AUTH_METRICS_PUBLIC). Off by default: they
@@ -2355,6 +2356,14 @@ func Load() (*Config, error) {
 	if v.InConfig("edge_sync.spoke.secret") || v.InConfig("edge_sync.spoke.shared_secret") {
 		return nil, fmt.Errorf("edge_sync.spoke.secret must not be set in the configuration file; " +
 			"supply it via the ARC_EDGE_SYNC_SPOKE_SECRET environment variable so a write credential " +
+			"is not stored in a file that gets copied, backed up, and committed")
+	}
+	// #2028: the managed host's admin credential, under the same rule. A
+	// value in arc.toml would also be copied into every backup that includes
+	// the configuration.
+	if v.InConfig("auth.platform_token") {
+		return nil, fmt.Errorf("auth.platform_token must not be set in the configuration file; " +
+			"supply it via the ARC_AUTH_PLATFORM_TOKEN environment variable so an admin credential " +
 			"is not stored in a file that gets copied, backed up, and committed")
 	}
 	if v.InConfig("edge_sync.spoke.hub_token") {

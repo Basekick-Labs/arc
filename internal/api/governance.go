@@ -296,10 +296,6 @@ func (h *GovernanceHandler) DeletePolicy(c *fiber.Ctx) error {
 	})
 }
 
-// tokenFP is the fingerprint of token id's stored hash on this node, which
-// names the token to the cluster's policies (#1627): an ID alone can be a
-// pre-cluster local token sharing a cluster token's ID. "" outside a cluster,
-// without auth, or for a token this node does not hold.
 // refusePlatformTokenPolicy answers 403 for a policy create or update on the
 // auth.platform_token row (#2028): a rate or quota there would throttle the
 // managed host's own queries, and rotation keeps the row's ID, so the policy
@@ -316,6 +312,10 @@ func (h *GovernanceHandler) refusePlatformTokenPolicy(c *fiber.Ctx, tokenID int6
 	return false, nil
 }
 
+// tokenFP is the fingerprint of token id's stored hash on this node, which
+// names the token to the cluster's policies (#1627): an ID alone can be a
+// pre-cluster local token sharing a cluster token's ID. "" outside a cluster,
+// without auth, or for a token this node does not hold.
 func (h *GovernanceHandler) tokenFP(id int64) string {
 	if h.authManager == nil || !h.manager.ClusterMode() {
 		return ""

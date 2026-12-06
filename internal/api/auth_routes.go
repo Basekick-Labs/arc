@@ -313,6 +313,13 @@ func (h *AuthHandler) updateToken(c *fiber.Ctx) error {
 		})
 	}
 
+	// #2028: the platform token takes no change, so the refusal comes
+	// before the body is read: a malformed or empty body gets the same 403.
+	if err := h.authManager.RefuseProtectedTokenWrite(id, "changed"); err != nil {
+		_, rerr := protectedTokenResponse(c, err)
+		return rerr
+	}
+
 	var req UpdateTokenRequest
 	if err := c.BodyParser(&req); err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
@@ -624,24 +631,28 @@ func (h *AuthHandler) addTokenToTeam(c *fiber.Ctx) error {
 		})
 	}
 
-	tokenID, err := strconv.ParseInt(c.Params("id"), 10, 64)
-	if err != nil {
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-			"success": false,
-			"error":   "Invalid token ID",
-		})
-	}
-
-	// #2028: before the licence check, so the refusal says why.
-	if err := h.authManager.RefuseProtectedTokenWrite(tokenID, "added to a team"); err != nil {
-		_, rerr := protectedTokenResponse(c, err)
-		return rerr
+	// #2028: the platform token is refused before the licence check, so the
+	// refusal says why. Only a parseable ID can name it; any other request
+	// keeps the order it had (licence 403, then invalid ID 400).
+	if id, perr := strconv.ParseInt(c.Params("id"), 10, 64); perr == nil {
+		if err := h.authManager.RefuseProtectedTokenWrite(id, "added to a team"); err != nil {
+			_, rerr := protectedTokenResponse(c, err)
+			return rerr
+		}
 	}
 
 	if !h.rbacManager.IsRBACEnabled() {
 		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
 			"success": false,
 			"error":   "RBAC requires an enterprise license with the 'rbac' feature enabled",
+		})
+	}
+
+	tokenID, err := strconv.ParseInt(c.Params("id"), 10, 64)
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"success": false,
+			"error":   "Invalid token ID",
 		})
 	}
 
