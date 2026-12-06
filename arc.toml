@@ -331,6 +331,12 @@ enabled = true
 # metrics_public = false             # true: /metrics and /api/v1/metrics without a
 #                                    # token. false (default): any valid token, a
 #                                    # read-only one included; give scrapers their own.
+# ARC_AUTH_PLATFORM_TOKEN            # environment only (refused in this file), standalone
+#                                    # only (refused with cluster.enabled), >= 32 chars,
+#                                    # random. An admin token named arc-platform, set to
+#                                    # this value at every start (a new value replaces the
+#                                    # old one) that no API request can change, delete or
+#                                    # rotate. For a managed host's own credential.
 
 # -----------------------------------------------------------------------------
 # Delete

@@ -78,6 +78,9 @@ func (h *GovernanceHandler) CreatePolicy(c *fiber.Ctx) error {
 			"error":   "token_id is required and must be positive",
 		})
 	}
+	if handled, rerr := h.refusePlatformTokenPolicy(c, req.TokenID); handled {
+		return rerr
+	}
 
 	if req.RateLimitPerMinute < 0 || req.RateLimitPerHour < 0 ||
 		req.MaxQueriesPerHour < 0 || req.MaxQueriesPerDay < 0 ||
@@ -196,6 +199,10 @@ func (h *GovernanceHandler) UpdatePolicy(c *fiber.Ctx) error {
 		})
 	}
 
+	if handled, rerr := h.refusePlatformTokenPolicy(c, tokenID); handled {
+		return rerr
+	}
+
 	// Verify policy exists
 	tokenFP := h.tokenFP(tokenID)
 	existing, err := h.manager.GetPolicyFor(ctx, tokenID, tokenFP)
@@ -287,6 +294,22 @@ func (h *GovernanceHandler) DeletePolicy(c *fiber.Ctx) error {
 		"success": true,
 		"message": "Policy deleted",
 	})
+}
+
+// refusePlatformTokenPolicy answers 403 for a policy create or update on the
+// auth.platform_token row (#2028): a rate or quota there would throttle the
+// managed host's own queries, and rotation keeps the row's ID, so the policy
+// would outlive every rotation. Deleting a policy stays allowed: it only
+// removes limits, and it is how one copied with a restored auth database is
+// cleared.
+func (h *GovernanceHandler) refusePlatformTokenPolicy(c *fiber.Ctx, tokenID int64) (handled bool, resp error) {
+	if h.authManager == nil {
+		return false, nil
+	}
+	if err := h.authManager.RefuseProtectedTokenWrite(tokenID, "given a governance policy"); err != nil {
+		return protectedTokenResponse(c, err)
+	}
+	return false, nil
 }
 
 // tokenFP is the fingerprint of token id's stored hash on this node, which

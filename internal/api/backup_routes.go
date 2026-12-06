@@ -645,6 +645,15 @@ func (h *BackupHandler) RestoreBackup(c *fiber.Ctx) error {
 			"error": "restore_metadata is not available on a cluster node: the SQLite database holds Raft-replicated tokens, the tier rows of this node and the audit log, so a copy from a backup would diverge this node from the cluster; restore data only (restore_metadata: false)",
 		})
 	}
+	// #2028: with auth.platform_token set the instance's configuration
+	// belongs to the host that set it. A restored arc.toml would take effect
+	// at the next start and could drop or change the setting, after which the
+	// platform token is an ordinary one any admin can delete.
+	if opts.RestoreConfig && h.authManager != nil && h.authManager.PlatformTokenConfigured() {
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+			"error": "restore_config is not available while auth.platform_token is set: the configuration is managed by the platform; restore data and metadata only (restore_config: false)",
+		})
+	}
 	if clustered && opts.RestoreConfig {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 			"error": "restore_config is not available on a cluster node: arc.toml holds this node identity (cluster.node_id, role, seeds, raft_bootstrap, shared secret), and a config taken on another node would boot this one as that node",

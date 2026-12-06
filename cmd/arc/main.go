@@ -1867,7 +1867,28 @@ func main() {
 			log.Warn().Err(err).Str("path", cfg.Auth.DBPath).Msg("Failed to set database file permissions")
 		}
 
+		// auth.platform_token (#2028): the managed host's admin credential,
+		// applied at every start before the first-run bootstrap (so the
+		// bootstrap does not count it as an existing token) and before any
+		// route is registered (so its protection is on from the first
+		// request). Standalone only: config refuses it with cluster.enabled.
+		// Fatal on failure: the setting exists so the host always has a
+		// working credential, and with it set no first-run token is
+		// generated either, so starting without it would leave an instance
+		// the host cannot reach. The value is never logged.
+		if cfg.Auth.PlatformToken != "" {
+			applyCtx, cancelApply := context.WithTimeout(context.Background(), 30*time.Second)
+			_, err := authManager.ApplyPlatformToken(applyCtx, cfg.Auth.PlatformToken)
+			cancelApply()
+			if err != nil {
+				log.Fatal().Err(err).Msg("Failed to apply auth.platform_token; not starting without the platform admin token")
+			}
+		}
+
 		// Create initial admin token on first run.
+		// With auth.platform_token set, EnsureInitialToken generates nothing
+		// (the host has its credential); a configured bootstrap token is
+		// still installed on a database with no other token.
 		// ARC_AUTH_BOOTSTRAP_TOKEN: use a known token value instead of generating a random one.
 		// ARC_AUTH_FORCE_BOOTSTRAP: add a recovery admin token without removing existing tokens (recovery path).
 		//
@@ -4533,6 +4554,18 @@ func main() {
 					// Register governance API handler
 					governanceHandler := api.NewGovernanceHandler(governanceManager, authManager, licenseClient, logger.Get("governance-api"))
 					governanceHandler.RegisterRoutes(server.GetApp())
+
+					// #2028: the API refuses a new policy on the platform
+					// token, but one already on its ID (a row adopted by
+					// name, a restored database) still throttles the host's
+					// queries. Said once at start; deleting it stays allowed.
+					if authManager != nil && authManager.PlatformTokenConfigured() {
+						pid := authManager.PlatformTokenID()
+						if p, perr := governanceManager.GetPolicy(context.Background(), pid); perr == nil && p != nil {
+							log.Warn().Int64("token_id", pid).
+								Msgf("A query governance policy applies to the platform token (auth.platform_token) and limits its queries; delete it with DELETE /api/v1/governance/policies/%d if that is not intended", pid)
+						}
+					}
 
 					log.Info().
 						Bool("enabled", true).
