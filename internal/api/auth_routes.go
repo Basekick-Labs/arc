@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/basekick-labs/arc/internal/auth"
+	"github.com/basekick-labs/arc/internal/metrics"
 	"github.com/gofiber/fiber/v2"
 	"github.com/rs/zerolog"
 )
@@ -30,6 +31,19 @@ func NewAuthHandler(authManager *auth.AuthManager, logger zerolog.Logger) *AuthH
 // SetRBACManager sets the RBAC manager for token membership endpoints
 func (h *AuthHandler) SetRBACManager(rbacManager *auth.RBACManager) {
 	h.rbacManager = rbacManager
+}
+
+// protectedTokenResponse answers 403 for a write the platform token refuses
+// (auth.ErrProtectedToken, #2028): any change to the arc-platform row, and a
+// create or rename to its name. handled is false for any other error.
+func protectedTokenResponse(c *fiber.Ctx, err error) (handled bool, resp error) {
+	if !errors.Is(err, auth.ErrProtectedToken) {
+		return false, nil
+	}
+	return true, c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+		"success": false,
+		"error":   err.Error(),
+	})
 }
 
 // RegisterRoutes registers auth-related endpoints
@@ -58,7 +72,11 @@ func (h *AuthHandler) verifyToken(c *fiber.Ctx) error {
 	// Extract token from request headers
 	token := auth.ExtractTokenFromRequest(c)
 
+	// Public by design (#2028): it answers only what every protected route
+	// answers to the same token, 401 or not. Its refusals count as auth
+	// failures as theirs do, so guessing here shows in the same metric.
 	if token == "" {
+		metrics.Get().IncAuthFailures()
 		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
 			"valid": false,
 			"error": "No token provided",
@@ -68,6 +86,7 @@ func (h *AuthHandler) verifyToken(c *fiber.Ctx) error {
 	// Verify the token
 	tokenInfo := h.authManager.VerifyToken(token)
 	if tokenInfo == nil {
+		metrics.Get().IncAuthFailures()
 		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
 			"valid": false,
 			"error": "Invalid or expired token",
@@ -195,6 +214,9 @@ func (h *AuthHandler) createToken(c *fiber.Ctx) error {
 
 	token, err := h.authManager.CreateToken(c.UserContext(), req.Name, req.Description, permissions, expiresAt)
 	if err != nil {
+		if handled, rerr := protectedTokenResponse(c, err); handled {
+			return rerr
+		}
 		// A name a token the cluster does not manage holds on this node, or
 		// a create withdrawn because this node could not store it (#1987).
 		if handled, rerr := tokenScopeErrorResponse(c, err); handled {
@@ -347,6 +369,9 @@ func (h *AuthHandler) updateToken(c *fiber.Ctx) error {
 
 	res, err := h.authManager.UpdateTokenScoped(c.UserContext(), id, req.Name, req.Description, permissions, expiresAt, tokenWriteOptions(c))
 	if err != nil {
+		if handled, rerr := protectedTokenResponse(c, err); handled {
+			return rerr
+		}
 		if handled, rerr := tokenScopeErrorResponse(c, err); handled {
 			return rerr
 		}
@@ -389,6 +414,9 @@ func (h *AuthHandler) deleteToken(c *fiber.Ctx) error {
 
 	res, err := h.authManager.DeleteTokenScoped(c.UserContext(), id, tokenWriteOptions(c))
 	if err != nil {
+		if handled, rerr := protectedTokenResponse(c, err); handled {
+			return rerr
+		}
 		if handled, rerr := tokenScopeErrorResponse(c, err); handled {
 			return rerr
 		}
@@ -430,6 +458,9 @@ func (h *AuthHandler) rotateToken(c *fiber.Ctx) error {
 
 	newToken, res, err := h.authManager.RotateTokenScoped(c.UserContext(), id, tokenWriteOptions(c))
 	if err != nil {
+		if handled, rerr := protectedTokenResponse(c, err); handled {
+			return rerr
+		}
 		if handled, rerr := tokenScopeErrorResponse(c, err); handled {
 			return rerr
 		}
@@ -475,6 +506,9 @@ func (h *AuthHandler) revokeToken(c *fiber.Ctx) error {
 
 	res, err := h.authManager.RevokeTokenScoped(c.UserContext(), id, tokenWriteOptions(c))
 	if err != nil {
+		if handled, rerr := protectedTokenResponse(c, err); handled {
+			return rerr
+		}
 		if handled, rerr := tokenScopeErrorResponse(c, err); handled {
 			return rerr
 		}
@@ -590,18 +624,24 @@ func (h *AuthHandler) addTokenToTeam(c *fiber.Ctx) error {
 		})
 	}
 
-	if !h.rbacManager.IsRBACEnabled() {
-		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
-			"success": false,
-			"error":   "RBAC requires an enterprise license with the 'rbac' feature enabled",
-		})
-	}
-
 	tokenID, err := strconv.ParseInt(c.Params("id"), 10, 64)
 	if err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 			"success": false,
 			"error":   "Invalid token ID",
+		})
+	}
+
+	// #2028: before the licence check, so the refusal says why.
+	if err := h.authManager.RefuseProtectedTokenWrite(tokenID, "added to a team"); err != nil {
+		_, rerr := protectedTokenResponse(c, err)
+		return rerr
+	}
+
+	if !h.rbacManager.IsRBACEnabled() {
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+			"success": false,
+			"error":   "RBAC requires an enterprise license with the 'rbac' feature enabled",
 		})
 	}
 
@@ -714,6 +754,11 @@ func (h *AuthHandler) removeTokenFromTeam(c *fiber.Ctx) error {
 			"success": false,
 			"error":   "Invalid team ID",
 		})
+	}
+
+	if err := h.authManager.RefuseProtectedTokenWrite(tokenID, "removed from a team"); err != nil {
+		_, rerr := protectedTokenResponse(c, err) // #2028
+		return rerr
 	}
 
 	// A token the cluster does not manage has memberships on this node only,

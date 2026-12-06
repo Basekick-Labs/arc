@@ -81,6 +81,10 @@ type TokenInfo struct {
 	// on every authentication.
 	NodeLocal bool   `json:"node_local,omitempty"`
 	NodeID    string `json:"node_id,omitempty"`
+	// Platform marks, in the admin list and get, the token auth.platform_token
+	// manages (#2028): the API refuses every write to it. Unset everywhere
+	// else, including on every authentication.
+	Platform bool `json:"platform,omitempty"`
 }
 
 // TokenFingerprint is the hex SHA-256 of a token's stored hash: what
@@ -194,6 +198,10 @@ type AuthManager struct {
 	// take it for read.
 	proposer   RaftProposer
 	proposerMu sync.RWMutex
+
+	// platformID is the arc-platform row's ID while auth.platform_token is
+	// set, 0 otherwise (#2028). See platformTokenID.
+	platformID atomic.Int64
 }
 
 // Logger returns the auth component logger.
@@ -888,6 +896,9 @@ func (am *AuthManager) insertToken(hash, prefix, name, description, permissions 
 // kept consistent across both paths for callers (Gemini #451 round-3
 // review).
 func (am *AuthManager) CreateToken(ctx context.Context, name, description, permissions string, expiresAt *time.Time) (string, error) {
+	if err := am.refuseReservedName(name); err != nil {
+		return "", err // #2028
+	}
 	token, err := generateToken()
 	if err != nil {
 		return "", fmt.Errorf("failed to generate token: %w", err)
@@ -1179,6 +1190,7 @@ func (am *AuthManager) ListTokens() ([]TokenInfo, error) {
 			Enabled:     enabled,
 		}
 		labeler.label(&info, &tokenWriteRow{id: id, name: name, hash: hash, createdAt: createdAt, enabled: enabled, marked: marked.Int64 == 1})
+		info.Platform = am.IsPlatformToken(id)
 		if permissions.Valid && permissions.String != "" {
 			info.Permissions = strings.Split(permissions.String, ",")
 		}
@@ -1262,6 +1274,7 @@ func (am *AuthManager) GetTokenByID(id int64) (*TokenInfo, error) {
 		CreatedAt:   createdAt,
 		Enabled:     enabled,
 		Fingerprint: tokenFingerprint(tokenHash),
+		Platform:    am.IsPlatformToken(id),
 	}
 	if permissions.Valid && permissions.String != "" {
 		info.Permissions = strings.Split(permissions.String, ",")
@@ -1296,7 +1309,9 @@ func errTokenNameExists(name string) error {
 
 // ErrTokenRevoked tags a rotate of a revoked token. Revocation is permanent:
 // no route re-enables a token, so a rotated secret could never authenticate.
-// The rotate handler maps it to 409. #1625.
+// The rotate handler maps it to 409. #1625. (The one re-enable is at start,
+// not through a route: ApplyPlatformToken restores the arc-platform row, with
+// the configured value, and the API cannot rotate that row. #2028.)
 var ErrTokenRevoked = errors.New("token is revoked")
 
 // errTokenRevoked is the error RotateToken returns for a revoked token.
@@ -1343,6 +1358,16 @@ func (am *AuthManager) UpdateToken(ctx context.Context, id int64, name, descript
 // round-3 review. On a cluster node a token the cluster does not manage is
 // updated in this node's SQLite only, when opts names this node (#1630).
 func (am *AuthManager) UpdateTokenScoped(ctx context.Context, id int64, name, description, permissions *string, expiresAt *time.Time, opts TokenWriteOptions) (TokenWriteResult, error) {
+	// #2028: the platform token takes no change at all, an empty one
+	// included; no other token may take its name.
+	if err := am.RefuseProtectedTokenWrite(id, "changed"); err != nil {
+		return TokenWriteResult{}, err
+	}
+	if name != nil {
+		if err := am.refuseReservedName(*name); err != nil {
+			return TokenWriteResult{}, err
+		}
+	}
 	// Cluster mode: propose via Raft with a ChangedFields list so the FSM
 	// applier knows which fields are "leave alone" vs "set to empty".
 	if p := am.getProposer(); p != nil {
@@ -1540,6 +1565,9 @@ func (am *AuthManager) DeleteToken(ctx context.Context, id int64) error {
 // node a token the cluster does not manage is deleted from this node's SQLite
 // only, when opts names this node (#1630).
 func (am *AuthManager) DeleteTokenScoped(ctx context.Context, id int64, opts TokenWriteOptions) (TokenWriteResult, error) {
+	if err := am.RefuseProtectedTokenWrite(id, "deleted"); err != nil {
+		return TokenWriteResult{}, err // #2028
+	}
 	if p := am.getProposer(); p != nil {
 		t, err := am.resolveTokenWrite(p, id, opts)
 		if err != nil {
@@ -1588,6 +1616,9 @@ func (am *AuthManager) RevokeToken(ctx context.Context, id int64) error {
 // opts names this node (#1630): it then stops authenticating here on the next
 // request, and keeps working on any other node that holds a copy.
 func (am *AuthManager) RevokeTokenScoped(ctx context.Context, id int64, opts TokenWriteOptions) (TokenWriteResult, error) {
+	if err := am.RefuseProtectedTokenWrite(id, "revoked"); err != nil {
+		return TokenWriteResult{}, err // #2028
+	}
 	if p := am.getProposer(); p != nil {
 		t, err := am.resolveTokenWrite(p, id, opts)
 		if err != nil {
@@ -1639,6 +1670,11 @@ func (am *AuthManager) RotateToken(ctx context.Context, id int64) (string, error
 // rotated in this node's SQLite only, when opts names this node (#1630): the
 // new value authenticates on this node only.
 func (am *AuthManager) RotateTokenScoped(ctx context.Context, id int64, opts TokenWriteOptions) (string, TokenWriteResult, error) {
+	// #2028: the host rotates the platform token by restarting with a new
+	// auth.platform_token, never through the API.
+	if err := am.RefuseProtectedTokenWrite(id, "rotated"); err != nil {
+		return "", TokenWriteResult{}, err
+	}
 	// Checked before a value is generated, in both modes: an unknown or
 	// revoked token is refused without the cost of a new secret. In cluster
 	// mode the FSM drops a rotate of an unknown ID and applies a rotate of a
@@ -1888,11 +1924,26 @@ func (am *AuthManager) ensureFirstToken(ctx context.Context, tokenValue, descrip
 	// Standalone / OSS: direct SQLite path.
 	// Use a single atomic statement: INSERT only if the table is empty.
 	// This eliminates the COUNT→INSERT race when multiple nodes start simultaneously.
-	result, err := am.db.Exec(`
+	//
+	// While auth.platform_token is set, the platform row does not count
+	// (#2028): it is the host's credential, not the customer's first token,
+	// so a fresh instance with both settings installs both. With the setting
+	// off, a leftover arc-platform row counts like any other token.
+	query := `
 		INSERT OR IGNORE INTO api_tokens (name, token_hash, token_prefix, description, permissions)
 		SELECT 'admin', ?, ?, ?, 'read,write,delete,admin'
 		WHERE NOT EXISTS (SELECT 1 FROM api_tokens)
-	`, hash, prefix, description)
+	`
+	args := []interface{}{hash, prefix, description}
+	if pid := am.platformTokenID(); pid != 0 {
+		query = `
+		INSERT OR IGNORE INTO api_tokens (name, token_hash, token_prefix, description, permissions)
+		SELECT 'admin', ?, ?, ?, 'read,write,delete,admin'
+		WHERE NOT EXISTS (SELECT 1 FROM api_tokens WHERE id <> ?)
+	`
+		args = append(args, pid)
+	}
+	result, err := am.db.Exec(query, args...)
 	if err != nil {
 		return "", fmt.Errorf("failed to create initial token: %w", err)
 	}
@@ -1913,6 +1964,11 @@ func (am *AuthManager) ensureFirstToken(ctx context.Context, tokenValue, descrip
 // abort cleanly when the process is being torn down — relevant when
 // the Raft cluster never achieves leader election (Gemini #451 review).
 func (am *AuthManager) EnsureInitialToken(ctx context.Context) (string, error) {
+	// With auth.platform_token set the host already holds a credential, so
+	// no random token is minted and nothing needs printing (#2028).
+	if am.PlatformTokenConfigured() {
+		return "", nil
+	}
 	token, err := generateToken()
 	if err != nil {
 		return "", fmt.Errorf("failed to generate token: %w", err)
@@ -1941,6 +1997,9 @@ func (am *AuthManager) CreateTokenWithValue(ctx context.Context, tokenValue, nam
 func (am *AuthManager) createTokenWithValue(ctx context.Context, tokenValue, name, description, permissions string, expiresAt *time.Time, exemptNodeLocal bool) (string, error) {
 	if len(tokenValue) < 32 {
 		return "", fmt.Errorf("bootstrap token must be at least 32 characters long")
+	}
+	if err := am.refuseReservedName(name); err != nil {
+		return "", err // #2028
 	}
 
 	hash, err := am.hashToken(tokenValue)
