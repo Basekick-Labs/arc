@@ -322,9 +322,11 @@ type CompactionConfig struct {
 	TempDirectory    string // Temporary directory for compaction files (default: ./data/compaction)
 
 	// MemoryLimit is the DuckDB memory limit applied to EACH compaction
-	// subprocess. Empty (the default) means auto-derive: database.memory_limit
-	// divided by max_concurrent, so worst-case compaction memory stays at
-	// roughly one database.memory_limit regardless of concurrency. Before this
+	// subprocess. Empty (the default) means auto-derive: an operator-set
+	// database.memory_limit divided by max_concurrent, so worst-case compaction
+	// memory stays at roughly one database.memory_limit regardless of
+	// concurrency; with database.memory_limit unset or derived by Arc under a
+	// cgroup (#1367), detected memory * 0.8 / (max_concurrent + 1). Before this
 	// key existed, each subprocess inherited the FULL database.memory_limit —
 	// with the default max_concurrent of 2, compaction alone could reach 2x
 	// the configured limit on top of the main process's DuckDB, which is
@@ -2928,7 +2930,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("compaction.refuse_misfiled_inputs", true)        // A job does not merge a file holding rows outside its directory's hour or day (#1825)
 	v.SetDefault("compaction.max_files_per_batch", 30)             // 30 files per DuckDB read_parquet() call; valid range [2, 500]
 	v.SetDefault("compaction.temp_directory", "./data/compaction") // Temp directory for compaction files
-	v.SetDefault("compaction.memory_limit", "")                    // "" = auto: database.memory_limit / max_concurrent (see CompactionConfig.MemoryLimit)
+	v.SetDefault("compaction.memory_limit", "")                    // "" = auto (see CompactionConfig.MemoryLimit)
 	v.SetDefault("compaction.threads", 0)                          // 0 = auto; see CompactionConfig.Threads
 	// Phase 4: completion-manifest watcher tunables
 	v.SetDefault("compaction.completion_watcher_interval_ms", 1000) // 1s poll rate
@@ -3563,9 +3565,10 @@ var systemMemoryLimitFn = sysmem.Limit
 // control on concurrent query execution (internal/query's partition limit is
 // per-query), and the Go-side Arrow and result memory of an in-flight query is
 // not bounded by DuckDB's memory_limit. Under a container memory limit DuckDB
-// gets that limit minus a reserve of at least 1.5 GiB (#1367), and the Go heap
-// lives in the reserve, so operators in small containers should lower this
-// rather than expect the default to.
+// gets that limit minus a reserve (#1367): 1.5 GiB or 20% from 3 GiB up, but
+// only half the container below 3 GiB (1 GiB at 2 GiB). The Go heap lives in
+// the reserve, so operators in small containers should lower this rather than
+// expect the default to.
 func getDefaultMaxConnections() int {
 	return defaultMaxConnections(runtime.NumCPU())
 }
@@ -3669,9 +3672,11 @@ const duckdbDefaultMemoryFraction = 0.8
 // the default max_concurrent of 2 the worst case is 80% + 2*26.7% = 133%; under
 // a cgroup limit the main process gets the limit minus a reserve instead
 // (deriveDefaultDatabaseMemoryLimit), at most the same 80%. This sizing is
-// deliberately not derived from that main-process value (#1369 review). That is a large improvement on what it replaced — a 2Gi
-// pod previously budgeted 32 GB for the main process and 16 GB for each
-// subprocess — but it is not a guarantee.
+// deliberately not derived from that main-process value (#1369 review).
+//
+// This is a large improvement on what it replaced — a 2Gi pod previously
+// budgeted 32 GB for the main process and 16 GB for each subprocess — but it
+// is not a guarantee.
 //
 // It is tolerable because these are mostly SPILL THRESHOLDS rather than
 // reservations: DuckDB allocates up to the limit only if a query needs it, and
@@ -3716,12 +3721,15 @@ const (
 	// (external file cache auto, so off), where DuckDB never reached its own
 	// limit: anon + kernel memory minus DuckDB's reported total was 1.09 GiB
 	// at most (median 0.65) and still rising 10-20 MiB/h at the end. 1.09 plus
-	// 25%, rounded up to 256 MiB. That part is not Go heap (under 0.2 GiB):
-	// it is native memory DuckDB does not count. So this is headroom observed
-	// at one point of a rising series, not a bound on the process.
+	// 25%, rounded up to 256 MiB. That part is mostly native memory DuckDB
+	// does not count; the Go runtime was under 0.2 GiB of it. So this is
+	// headroom observed at one point of a rising series, not a bound on the
+	// process.
 	defaultDatabaseMemoryReserve = 1536 << 20
 	// minimumDefaultDatabaseMemory keeps a derived limit above the point where
-	// DuckDB stops spilling and raises Out of Memory (roughly 85 MB, measured).
+	// DuckDB stops spilling and raises Out of Memory (roughly 85 MB, measured)
+	// when the container allows it. Below 160 MiB the 80% cap wins and the
+	// result is DuckDB's own default, as before.
 	minimumDefaultDatabaseMemory = 128 << 20
 )
 
@@ -3783,9 +3791,9 @@ func deriveCompactionMemoryLimit(dbLimit string, maxConcurrent int) string {
 		// database.memory_limit is unset, or Arc derived it itself (#1367; Load
 		// passes "" then). With no share, EVERY compaction subprocess would
 		// apply DuckDB's own cgroup-aware value independently, each taking 80%
-		// of the same cgroup. A main process plus
-		// the default two subprocesses would budget 240% of the container, and
-		// subprocess.go only WARNS when a SET fails, so it would do it silently.
+		// of the same cgroup. A main process plus the default two subprocesses
+		// would budget 240% of the container, and subprocess.go only WARNS when
+		// a SET fails, so it would do it silently.
 		//
 		// Derive a concrete share from detected memory instead.
 		return deriveCompactionMemoryLimitFromSystem(maxConcurrent)

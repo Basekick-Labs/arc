@@ -974,6 +974,10 @@ func ExecPreservingInsertionOrder(ctx context.Context, db *sql.DB, query string)
 // configureDatabase sets DuckDB configuration after connection
 func configureDatabase(db *sql.DB, cfg *Config, logger zerolog.Logger) error {
 	// Set memory limit to prevent unbounded memory growth
+	// Under a cgroup limit this runs on a default start too, with the value
+	// config.Load derived (#1367). A failure stays fatal for that value as for
+	// an operator's: it is always "<bytes>B", which DuckDB accepts, so a
+	// failure means DuckDB itself is in a state Arc should not start in.
 	if cfg.MemoryLimit != "" {
 		if _, err := db.Exec(fmt.Sprintf("SET GLOBAL memory_limit='%s'", escapeSQLString(cfg.MemoryLimit))); err != nil {
 			return fmt.Errorf("failed to set memory_limit: %w", err)
@@ -2149,7 +2153,8 @@ func externalFileCacheMode(cfg *Config) string {
 // DuckDB's file cache keeps blocks of every file it reads and drops them only
 // under memory_limit pressure. Compaction deletes and replaces files all day,
 // so on a busy node most of the cache belongs to files that no longer exist,
-// and memory_limit defaults to 80% of RAM. For local files the OS page cache
+// and memory_limit defaults to 80% of RAM (of a container above 7.5 GiB; less
+// in a smaller one, #1367). For local files the OS page cache
 // already holds the same blocks: turning DuckDB's copy off measured no
 // latency cost on macOS or Linux (warm, hot and 8 concurrent clients; Linux
 // small-file queries were 5-7% faster), and DuckDB 2.0 stopped caching local

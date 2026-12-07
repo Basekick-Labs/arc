@@ -335,7 +335,9 @@ func TestLoad_CompactionSizingUnchangedByDerivedLimit(t *testing.T) {
 				t.Fatalf("L=%d mc=%s: %v", l, mc, err)
 			}
 			var n int
-			fmt.Sscanf(mc, "%d", &n)
+			if _, err := fmt.Sscanf(mc, "%d", &n); err != nil {
+				t.Fatal(err)
+			}
 			if want := mainCompactionShare(l, n); cfg.Compaction.MemoryLimit != want {
 				t.Errorf("L=%d MiB mc=%s: compaction.memory_limit = %q, want main's %q", l/mib, mc, cfg.Compaction.MemoryLimit, want)
 			}
