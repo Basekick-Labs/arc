@@ -3705,13 +3705,14 @@ func deriveCompactionMemoryLimitFromSystem(maxConcurrent int) string {
 
 const (
 	// defaultDatabaseMemoryReserve is the memory left outside DuckDB's budget
-	// under a cgroup limit when database.memory_limit is unset (#1367). Sized
-	// from a 13.6 h reader run on local storage under a 3 GiB limit with the
-	// defaults (external file cache auto, so off): anon + kernel memory minus
-	// DuckDB's own reported total peaked at 1.09 GiB (median 0.65), plus 25%,
-	// rounded up to 256 MiB. That part is not only Go heap (which stayed under
-	// 0.13 GiB): it is mostly native allocations DuckDB does not count, and it
-	// grew over the run, so the reserve is a measured floor, not a bound.
+	// under a cgroup limit when database.memory_limit is unset (#1367). From a
+	// 13.6 h reader run on local storage under a 3 GiB limit with the defaults
+	// (external file cache auto, so off), where DuckDB never reached its own
+	// limit: anon + kernel memory minus DuckDB's reported total was 1.09 GiB
+	// at most (median 0.65) and still rising 10-20 MiB/h at the end. 1.09 plus
+	// 25%, rounded up to 256 MiB. That part is not Go heap (under 0.2 GiB):
+	// it is native memory DuckDB does not count. So this is headroom observed
+	// at one point of a rising series, not a bound on the process.
 	defaultDatabaseMemoryReserve = 1536 << 20
 	// minimumDefaultDatabaseMemory keeps a derived limit above the point where
 	// DuckDB stops spilling and raises Out of Memory (roughly 85 MB, measured).
@@ -3727,8 +3728,9 @@ const (
 //
 // Under a cgroup limit L the result is max(L - max(reserve, L/5), L/2), with
 // L/2 raised to 128 MiB but never above L*0.8:
-//   - from L = 5*reserve (7.5 GiB) up it is L*0.8, exactly DuckDB's own
-//     default, so large containers are unchanged;
+//   - from L = 5*reserve (7.5 GiB) up it is L*0.8, numerically DuckDB's own
+//     default. L is sysmem's effective limit (memory.high when it is below
+//     memory.max), which DuckDB's own detection may not read the same way;
 //   - below that DuckDB gets L - reserve (3 GiB -> 1.5 GiB, 4 GiB -> 2.5 GiB),
 //     but never less than half the container (2 GiB -> 1 GiB);
 //   - it never exceeds DuckDB's own L*0.8, so it only ever lowers the budget.

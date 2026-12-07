@@ -7648,13 +7648,14 @@ columns. DuckDB sends `ENUM` as a dictionary with its nulls on the index,
 which was already correct. Arrow IPC and Flight SQL send the Arrow column as
 it is and were never affected.
 
-### Containers: DuckDB leaves a fixed memory reserve under a cgroup limit ([#1367](https://github.com/Basekick-Labs/arc/issues/1367))
+### Containers: DuckDB leaves more memory outside its budget under a cgroup limit ([#1367](https://github.com/Basekick-Labs/arc/issues/1367))
 
 With `database.memory_limit` unset and a container (cgroup v1 or v2) memory
 limit `L`, Arc now sets DuckDB's memory limit to `L` minus a reserve of
 `max(1.5 GiB, 20% of L)`, never below half of `L`. Before, DuckDB took 80% of
-`L` itself, which left a reader in a 3 GiB container too little room for the
-memory DuckDB does not account, and the kernel killed it.
+`L` itself. On a cluster reader in a 3 GiB container, the memory DuckDB does
+not account (native allocations, not the Go heap) reached about 1.1 GiB on
+local storage, while 80% left 0.6 GiB for it.
 
 | Container limit | DuckDB before | DuckDB now |
 |---|---|---|
@@ -7663,26 +7664,37 @@ memory DuckDB does not account, and the kernel killed it.
 | 3 GiB | 2.4 GiB | 1.5 GiB |
 | 4 GiB | 3.2 GiB | 2.5 GiB |
 | 6 GiB | 4.8 GiB | 4.5 GiB |
-| 7.5 GiB and larger | 80% | 80% (unchanged) |
+| 7.5 GiB and larger | 80% | 80% |
 
-- Without a container memory limit nothing changes: DuckDB uses 80% of host
-  memory.
-- An explicit `database.memory_limit` is used as is. `memory_limit = ""` (or
-  `ARC_DATABASE_MEMORY_LIMIT=""`) counts as unset, so it no longer means
-  DuckDB's own 80% inside a container; to keep the previous budget, set an
-  absolute size. The startup line "DuckDB effective resource settings" shows
-  the value in effect.
-- Compaction subprocess limits are unchanged.
-- Containers under 7.5 GiB give DuckDB a smaller budget, so large queries
-  spill to disk sooner.
-- The reserve was sized on local storage, where the external file cache is
-  off by default. With `database.external_file_cache` on (the default on a
-  node that can read S3 or Azure), memory outside DuckDB's accounting kept
-  growing in our runs and a lower limit only delayed the kill; that case is
-  not fixed by this change and stays open on #1367.
+- **It is headroom, not a bound.** DuckDB's limit is a budget for its buffer
+  manager; the memory outside it kept growing slowly in our runs. Below 3 GiB
+  the reserve is half the container, less than what we measured outside
+  DuckDB, so give readers at least 3 GiB or set the limit yourself. The
+  reserve was measured at 3 GiB; the 3–7.5 GiB rows are extrapolated.
+- **Object storage with the external file cache on is not fixed.** With
+  `database.external_file_cache` on (the default on a node that can read S3
+  or Azure), memory outside DuckDB's accounting kept growing in our runs, and
+  a lower limit only delayed the kill. That stays open on #1367.
+- **Not covered by the reserve:** compaction subprocesses on a node that runs
+  compaction (their limits are unchanged), a writer's ingest buffer
+  (`ingest.max_buffered_bytes`, half the container by default), and the 1 GiB
+  instance a re-home uses.
+- **Without a container memory limit nothing changes:** DuckDB uses 80% of
+  host memory.
+- **An explicit `database.memory_limit` is used as is.** `memory_limit = ""`
+  (or `ARC_DATABASE_MEMORY_LIMIT=""`) counts as unset. To keep the previous
+  budgets in a container, set both keys: `database.memory_limit` to 80% of
+  the limit, and `compaction.memory_limit` to the value the startup log shows
+  for compaction today, because an explicit `database.memory_limit` also
+  changes compaction's automatic value (it becomes that limit divided by
+  `compaction.max_concurrent`).
+- **Performance:** containers under 7.5 GiB give DuckDB less memory (0.9 GiB
+  less at 3 GiB, 0.7 at 4 GiB, 0.3 at 6 GiB), so large queries spill to disk
+  sooner, and a wide-file delete rewrite, which takes half of DuckDB's limit,
+  gets less too.
 
-Contributed by [@efegokdemir](https://github.com/efegokdemir) in
-[#1369](https://github.com/Basekick-Labs/arc/pull/1369).
+Based on [#1369](https://github.com/Basekick-Labs/arc/pull/1369) by
+[@efegokdemir](https://github.com/efegokdemir).
 
 ### Fix: an Arrow query served by arcx honours the governance row cap ([#727](https://github.com/Basekick-Labs/arc/issues/727))
 

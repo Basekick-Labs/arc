@@ -362,6 +362,27 @@ func TestLoad_ExplicitDatabaseMemoryLimitStillWins(t *testing.T) {
 	}
 }
 
+// TestLoad_RestoringPreviousBudgetNeedsBothKeys pins what the release note
+// tells operators: setting only database.memory_limit to DuckDB's former 80%
+// also changes compaction (explicit limit / max_concurrent instead of
+// detected * 0.8 / (max_concurrent + 1)), so restoring the previous budgets
+// takes both keys.
+func TestLoad_RestoringPreviousBudgetNeedsBothKeys(t *testing.T) {
+	withSystemMemory(t, 3*gib, sysmem.SourceCgroupV2, true)
+	old := formatDuckDBBytes(duckDBOwn(3 * gib))
+	oldCompaction := mainCompactionShare(3*gib, 2)
+
+	cfg := loadInEmptyDir(t, old, "")
+	if cfg.Compaction.MemoryLimit == oldCompaction {
+		t.Fatalf("database.memory_limit alone restored compaction too (%q); the release note's two-key advice is then wrong", cfg.Compaction.MemoryLimit)
+	}
+
+	cfg = loadInEmptyDir(t, old, oldCompaction)
+	if cfg.Database.MemoryLimit != old || cfg.Compaction.MemoryLimit != oldCompaction {
+		t.Errorf("both keys set: database %q compaction %q, want %q and %q", cfg.Database.MemoryLimit, cfg.Compaction.MemoryLimit, old, oldCompaction)
+	}
+}
+
 // TestLoad_ExplicitCompactionMemoryLimitStillWins: an explicit compaction
 // limit is kept next to a derived database limit.
 func TestLoad_ExplicitCompactionMemoryLimitStillWins(t *testing.T) {

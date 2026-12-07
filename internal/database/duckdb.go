@@ -2112,7 +2112,7 @@ func logEffectiveResourceSettings(db *sql.DB, logger zerolog.Logger) {
 	logger.Info().
 		Str("memory_limit", memLimit).
 		Str("threads", threads).
-		Msg("DuckDB effective resource settings (empty config values mean DuckDB's own cgroup-aware defaults)")
+		Msg("DuckDB effective resource settings (empty config values mean DuckDB's own defaults; under a cgroup limit Arc sets memory_limit itself)")
 }
 
 // mayReadRemoteStorage reports whether this node's DuckDB may read S3, Azure
