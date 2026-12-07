@@ -7648,14 +7648,38 @@ columns. DuckDB sends `ENUM` as a dictionary with its nulls on the index,
 which was already correct. Arrow IPC and Flight SQL send the Arrow column as
 it is and were never affected.
 
-### Cgroup memory defaults leave headroom for Go allocations (#1367)
+### Containers: DuckDB leaves a fixed memory reserve under a cgroup limit ([#1367](https://github.com/Basekick-Labs/arc/issues/1367))
 
-When Arc detects a Linux cgroup limit and `database.memory_limit` is unset,
-the main DuckDB database now uses 60% of that limit when the derived value is
-at least 128 MiB. If `compaction.memory_limit` is also automatic,
-compaction subprocesses share 20%. Explicit limits and existing defaults
-without an applicable cgroup limit are unchanged. DuckDB's memory limit is a
-budget, not a cap on total process memory.
+With `database.memory_limit` unset and a container (cgroup v1 or v2) memory
+limit `L`, Arc now sets DuckDB's memory limit to `L` minus a reserve of
+`max(1.5 GiB, 20% of L)`, never below half of `L`. Before, DuckDB took 80% of
+`L` itself, which left a reader in a 3 GiB container too little room for the
+memory DuckDB does not account, and the kernel killed it.
+
+| Container limit | DuckDB before | DuckDB now |
+|---|---|---|
+| 1 GiB | 0.8 GiB | 0.5 GiB |
+| 2 GiB | 1.6 GiB | 1.0 GiB |
+| 3 GiB | 2.4 GiB | 1.5 GiB |
+| 4 GiB | 3.2 GiB | 2.5 GiB |
+| 6 GiB | 4.8 GiB | 4.5 GiB |
+| 7.5 GiB and larger | 80% | 80% (unchanged) |
+
+- Without a container memory limit nothing changes: DuckDB uses 80% of host
+  memory.
+- An explicit `database.memory_limit` is used as is. `memory_limit = ""` (or
+  `ARC_DATABASE_MEMORY_LIMIT=""`) counts as unset, so it no longer means
+  DuckDB's own 80% inside a container; to keep the previous budget, set an
+  absolute size. The startup line "DuckDB effective resource settings" shows
+  the value in effect.
+- Compaction subprocess limits are unchanged.
+- Containers under 7.5 GiB give DuckDB a smaller budget, so large queries
+  spill to disk sooner.
+- The reserve was sized on local storage, where the external file cache is
+  off by default. With `database.external_file_cache` on (the default on a
+  node that can read S3 or Azure), memory outside DuckDB's accounting kept
+  growing in our runs and a lower limit only delayed the kill; that case is
+  not fixed by this change and stays open on #1367.
 
 Contributed by [@efegokdemir](https://github.com/efegokdemir) in
 [#1369](https://github.com/Basekick-Labs/arc/pull/1369).

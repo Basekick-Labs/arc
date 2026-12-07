@@ -991,10 +991,12 @@ func configureDatabase(db *sql.DB, cfg *Config, logger zerolog.Logger) error {
 	//
 	// Since #1026, both settings above default to "leave DuckDB's own value" —
 	// DuckDB reads memory.max and cpu.max itself and takes 80% of the limit it
-	// finds. The configured-value log a few lines up therefore prints
-	// memory_limit="" and thread_count=0, which reads as "unlimited" and is the
-	// exact misreading #1026's review record warns about. Without this line an
-	// operator has no way to see the effective limit short of issuing a query.
+	// finds (memory_limit only off a cgroup since #1367: under one, config.Load
+	// sets the limit minus a reserve). The configured-value log a few lines up
+	// can therefore print memory_limit="" and thread_count=0, which reads as
+	// "unlimited" and is the exact misreading #1026's review record warns
+	// about. Without this line an operator has no way to see the effective
+	// limit short of issuing a query.
 	logEffectiveResourceSettings(db, logger)
 	// Pin DuckDB's spill location so operators can place it on fast scratch
 	// storage AND so CleanupOrphanedSpillFiles can sweep a known path at

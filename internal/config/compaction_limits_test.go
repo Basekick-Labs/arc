@@ -145,9 +145,19 @@ func TestLoad_ExplicitCompactionThreadsSurvives(t *testing.T) {
 }
 
 // TestDeriveCompactionMemoryLimit_EmptyDatabaseLimitDerivesFromSystem pins the
-// fallback used when Load cannot derive a cgroup main-database limit. The
-// subprocesses share detected*0.8/(maxConcurrent+1); the +1 reserves a share
-// for the main process when DuckDB's own limit remains in effect.
+// contract change in #1026.
+//
+// This case used to return "", which was correct while database.memory_limit
+// always had a value. It no longer does: Arc now leaves that empty so DuckDB
+// applies its own cgroup-aware default. Returning "" here would mean EVERY
+// compaction subprocess also falls back to DuckDB's default and takes 80% of the
+// same cgroup — a main process plus the default two subprocesses budgeting 240%
+// of the container. subprocess.go only warns when a SET fails, so it would do
+// that silently.
+//
+// The share is detected*0.8/(maxConcurrent+1): the +1 reserves the main
+// process's share, because the subprocesses are separate processes in the SAME
+// cgroup rather than independent budgets.
 func TestDeriveCompactionMemoryLimit_EmptyDatabaseLimitDerivesFromSystem(t *testing.T) {
 	detected, _, ok := sysmem.Limit()
 	if !ok {
@@ -181,176 +191,200 @@ func TestDeriveCompactionMemoryLimit_EmptyDatabaseLimitDerivesFromSystem(t *test
 	}
 }
 
-func TestLoad_CgroupMemoryDefaultLeavesHeadroom(t *testing.T) {
+// withSystemMemory injects the detected memory limit for one test.
+func withSystemMemory(t *testing.T, bytes uint64, source sysmem.Source, ok bool) {
+	t.Helper()
 	original := systemMemoryLimitFn
 	t.Cleanup(func() { systemMemoryLimitFn = original })
-	systemMemoryLimitFn = func() (uint64, sysmem.Source, bool) {
-		return 3 << 30, sysmem.SourceCgroupV2, true
-	}
+	systemMemoryLimitFn = func() (uint64, sysmem.Source, bool) { return bytes, source, ok }
+}
 
+// loadInEmptyDir runs Load with no config file and the memory keys unset.
+func loadInEmptyDir(t *testing.T, dbLimit, compactionLimit string) *Config {
+	t.Helper()
 	t.Chdir(t.TempDir())
 	t.Setenv("HOME", t.TempDir())
-	t.Setenv("ARC_DATABASE_MEMORY_LIMIT", "")
-	t.Setenv("ARC_COMPACTION_MEMORY_LIMIT", "")
+	t.Setenv("ARC_DATABASE_MEMORY_LIMIT", dbLimit)
+	t.Setenv("ARC_COMPACTION_MEMORY_LIMIT", compactionLimit)
 	t.Setenv("ARC_COMPACTION_MAX_CONCURRENT", "2")
-
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
+	return cfg
+}
 
-	const cgroupLimit = uint64(3 << 30)
-	wantDatabase := formatDuckDBBytes(cgroupLimit * 3 / 5)
-	wantCompaction := formatDuckDBBytes(cgroupLimit / 5 / 2)
-	if cfg.Database.MemoryLimit != wantDatabase {
-		t.Errorf("database.memory_limit = %q, want %q (60%% of cgroup)", cfg.Database.MemoryLimit, wantDatabase)
+// mainCompactionShare is the compaction subprocess limit main computed before
+// #1367 with database.memory_limit unset: detected * 0.8 / (max_concurrent+1).
+func mainCompactionShare(detected uint64, maxConcurrent int) string {
+	if maxConcurrent <= 0 {
+		maxConcurrent = 2
 	}
-	if cfg.Compaction.MemoryLimit != wantCompaction {
-		t.Errorf("compaction.memory_limit = %q, want %q (20%% cgroup budget split across two subprocesses)", cfg.Compaction.MemoryLimit, wantCompaction)
+	return formatDuckDBBytes(uint64(float64(detected)*0.8) / uint64(maxConcurrent+1))
+}
+
+// duckDBOwn is DuckDB's own default under a limit, as config computes it.
+func duckDBOwn(l uint64) uint64 { return uint64(float64(l) * duckdbDefaultMemoryFraction) }
+
+const gib = uint64(1 << 30)
+const mib = uint64(1 << 20)
+
+// TestDeriveDefaultDatabaseMemoryLimit_Sizes pins the per-size table the
+// release note publishes (#1367): L minus max(1.5 GiB, 20% of L), never below
+// L/2 (raised to 128 MiB) and never above DuckDB's own 80%.
+func TestDeriveDefaultDatabaseMemoryLimit_Sizes(t *testing.T) {
+	cases := []struct {
+		detected uint64
+		want     uint64
+	}{
+		{100 * mib, 80 * mib},  // L/2 and 128 MiB both above 80%: DuckDB's own value
+		{200 * mib, 128 * mib}, // 128 MiB floor
+		{256 * mib, 128 * mib},
+		{512 * mib, 256 * mib}, // L/2
+		{1 * gib, 512 * mib},
+		{2 * gib, 1 * gib},
+		{3 * gib, 1536 * mib},       // the #1367 reader: was DuckDB's 2.4 GiB
+		{4 * gib, 4*gib - 1536*mib}, // L - reserve
+		{6 * gib, 6*gib - 1536*mib},
+		{7*gib + 512*mib, 6 * gib},    // 5 * reserve: L - reserve == 80%
+		{8 * gib, duckDBOwn(8 * gib)}, // 80%, unchanged from DuckDB's own
+		{64 * gib, duckDBOwn(64 * gib)},
+	}
+	for _, c := range cases {
+		for _, source := range []sysmem.Source{sysmem.SourceCgroupV1, sysmem.SourceCgroupV2} {
+			got := deriveDefaultDatabaseMemoryLimit(c.detected, source, true)
+			if want := formatDuckDBBytes(c.want); got != want {
+				t.Errorf("%s %d MiB: got %s, want %s", source, c.detected/mib, got, want)
+			}
+		}
 	}
 }
 
-func TestDeriveDefaultDatabaseMemoryLimitSupportsBothCgroups(t *testing.T) {
-	want := formatDuckDBBytes(uint64(3<<30) * 3 / 5)
-	for _, source := range []sysmem.Source{sysmem.SourceCgroupV1, sysmem.SourceCgroupV2} {
-		if got := deriveDefaultDatabaseMemoryLimit(3<<30, source, true); got != want {
-			t.Errorf("source %q: database memory limit = %q, want %q", source, got, want)
+// TestDeriveDefaultDatabaseMemoryLimit_MonotonicAndBelowDuckDBDefault checks
+// that a larger container never gets a smaller budget and that the derived
+// value never exceeds what DuckDB would have taken by itself.
+func TestDeriveDefaultDatabaseMemoryLimit_MonotonicAndBelowDuckDBDefault(t *testing.T) {
+	var prev uint64
+	for l := 64 * mib; l <= 80*gib; l += 32 * mib {
+		got := deriveDefaultDatabaseMemoryLimit(l, sysmem.SourceCgroupV2, true)
+		var v uint64
+		if _, err := fmt.Sscanf(got, "%dB", &v); err != nil {
+			t.Fatalf("L=%d: unparsable %q", l, got)
+		}
+		if v < prev {
+			t.Fatalf("L=%d MiB: %d < %d at the previous size", l/mib, v, prev)
+		}
+		if duck := uint64(float64(l) * duckdbDefaultMemoryFraction); v > duck {
+			t.Fatalf("L=%d MiB: %d above DuckDB's own %d", l/mib, v, duck)
+		}
+		prev = v
+	}
+}
+
+// TestDeriveDefaultDatabaseMemoryLimit_OnlyUnderACgroup: a host limit, an
+// unknown source or nothing detected leaves DuckDB's own default.
+func TestDeriveDefaultDatabaseMemoryLimit_OnlyUnderACgroup(t *testing.T) {
+	for _, c := range []struct {
+		source sysmem.Source
+		ok     bool
+		bytes  uint64
+	}{
+		{sysmem.SourceMemInfo, true, 3 * gib},
+		{sysmem.SourceSysctl, true, 3 * gib},
+		{sysmem.SourceUnknown, true, 3 * gib},
+		{sysmem.SourceCgroupV2, false, 3 * gib},
+		{sysmem.SourceCgroupV2, true, 0},
+	} {
+		if got := deriveDefaultDatabaseMemoryLimit(c.bytes, c.source, c.ok); got != "" {
+			t.Errorf("%s ok=%v %d: got %q, want \"\"", c.source, c.ok, c.bytes, got)
 		}
 	}
 }
 
-func TestDeriveDefaultCgroupCompactionMemoryLimitSharesBudget(t *testing.T) {
-	detected := uint64(3 << 30)
-	for _, maxConcurrent := range []int{0, 1, 2, 4} {
-		got := deriveDefaultCgroupCompactionMemoryLimit(detected, maxConcurrent)
-		if got == "" {
-			t.Fatalf("maxConcurrent=%d: got empty memory limit", maxConcurrent)
-		}
-		var share uint64
-		if _, err := fmt.Sscanf(got, "%dB", &share); err != nil {
-			t.Fatalf("maxConcurrent=%d: invalid derived limit %q: %v", maxConcurrent, got, err)
-		}
-		effectiveConcurrent := maxConcurrent
-		if effectiveConcurrent <= 0 {
-			effectiveConcurrent = 2
-		}
-		compactionLimit := uint64(float64(detected) * defaultCompactionBudgetFraction)
-		if total := share * uint64(effectiveConcurrent); total > compactionLimit {
-			t.Errorf("maxConcurrent=%d: aggregate compaction budget %d exceeds 20%% of %d", maxConcurrent, total, detected)
-		}
-		databaseLimit := uint64(float64(detected) * defaultDatabaseMemoryFraction)
-		combinedLimit := uint64(float64(detected) * duckdbDefaultMemoryFraction)
-		if total := databaseLimit + share*uint64(effectiveConcurrent); total > combinedLimit {
-			t.Errorf("maxConcurrent=%d: combined DuckDB budget %d exceeds 80%% of %d", maxConcurrent, total, detected)
+// TestLoad_CgroupMemoryDefaultLeavesHeadroom: under a 3 GiB cgroup, Load sets
+// database.memory_limit to 1.5 GiB and leaves compaction sizing exactly as main
+// had it (#1369 review: never derived from the main database's derived value).
+func TestLoad_CgroupMemoryDefaultLeavesHeadroom(t *testing.T) {
+	withSystemMemory(t, 3*gib, sysmem.SourceCgroupV2, true)
+	cfg := loadInEmptyDir(t, "", "")
+	if want := formatDuckDBBytes(1536 * mib); cfg.Database.MemoryLimit != want {
+		t.Errorf("database.memory_limit = %q, want %q", cfg.Database.MemoryLimit, want)
+	}
+	if want := mainCompactionShare(3*gib, 2); cfg.Compaction.MemoryLimit != want {
+		t.Errorf("compaction.memory_limit = %q, want main's %q", cfg.Compaction.MemoryLimit, want)
+	}
+}
+
+// TestLoad_CompactionSizingUnchangedByDerivedLimit compares, for every cgroup
+// size and max_concurrent, the compaction limit Load resolves with the
+// database limit's formula against main's formula.
+func TestLoad_CompactionSizingUnchangedByDerivedLimit(t *testing.T) {
+	for _, l := range []uint64{256 * mib, 1 * gib, 2 * gib, 3 * gib, 8 * gib, 64 * gib} {
+		for _, mc := range []string{"0", "1", "2", "4"} {
+			withSystemMemory(t, l, sysmem.SourceCgroupV2, true)
+			t.Chdir(t.TempDir())
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("ARC_DATABASE_MEMORY_LIMIT", "")
+			t.Setenv("ARC_COMPACTION_MEMORY_LIMIT", "")
+			t.Setenv("ARC_COMPACTION_MAX_CONCURRENT", mc)
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("L=%d mc=%s: %v", l, mc, err)
+			}
+			var n int
+			fmt.Sscanf(mc, "%d", &n)
+			if want := mainCompactionShare(l, n); cfg.Compaction.MemoryLimit != want {
+				t.Errorf("L=%d MiB mc=%s: compaction.memory_limit = %q, want main's %q", l/mib, mc, cfg.Compaction.MemoryLimit, want)
+			}
 		}
 	}
 }
 
+// TestLoad_ExplicitDatabaseMemoryLimitStillWins: an operator's value is used
+// as is, compaction divides it as before, and nothing is probed.
 func TestLoad_ExplicitDatabaseMemoryLimitStillWins(t *testing.T) {
+	var detections int
 	original := systemMemoryLimitFn
 	t.Cleanup(func() { systemMemoryLimitFn = original })
-	var detections int
 	systemMemoryLimitFn = func() (uint64, sysmem.Source, bool) {
 		detections++
-		return 3 << 30, sysmem.SourceCgroupV2, true
+		return 3 * gib, sysmem.SourceCgroupV2, true
 	}
-
-	t.Chdir(t.TempDir())
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("ARC_DATABASE_MEMORY_LIMIT", "2GB")
-	t.Setenv("ARC_COMPACTION_MEMORY_LIMIT", "")
-	t.Setenv("ARC_COMPACTION_MAX_CONCURRENT", "2")
-
-	cfg, err := Load()
-	if err != nil {
-		t.Fatalf("Load() error = %v", err)
-	}
+	cfg := loadInEmptyDir(t, "2GB", "")
 	if cfg.Database.MemoryLimit != "2GB" {
-		t.Errorf("database.memory_limit = %q, want explicit value 2GB", cfg.Database.MemoryLimit)
+		t.Errorf("database.memory_limit = %q, want explicit 2GB", cfg.Database.MemoryLimit)
 	}
 	if cfg.Compaction.MemoryLimit != "1GB" {
-		t.Errorf("compaction.memory_limit = %q, want existing explicit-limit derivation 1GB", cfg.Compaction.MemoryLimit)
+		t.Errorf("compaction.memory_limit = %q, want 2GB / 2 = 1GB", cfg.Compaction.MemoryLimit)
 	}
 	if detections != 0 {
-		t.Errorf("system memory detected %d times with an explicit database.memory_limit; want no probe", detections)
+		t.Errorf("system memory probed %d times with an explicit database.memory_limit; want 0", detections)
 	}
 }
 
+// TestLoad_ExplicitCompactionMemoryLimitStillWins: an explicit compaction
+// limit is kept next to a derived database limit.
 func TestLoad_ExplicitCompactionMemoryLimitStillWins(t *testing.T) {
-	original := systemMemoryLimitFn
-	t.Cleanup(func() { systemMemoryLimitFn = original })
-	systemMemoryLimitFn = func() (uint64, sysmem.Source, bool) {
-		return 3 << 30, sysmem.SourceCgroupV2, true
-	}
-
-	t.Chdir(t.TempDir())
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("ARC_DATABASE_MEMORY_LIMIT", "")
-	t.Setenv("ARC_COMPACTION_MEMORY_LIMIT", "256MB")
-
-	cfg, err := Load()
-	if err != nil {
-		t.Fatalf("Load() error = %v", err)
-	}
-	if cfg.Database.MemoryLimit != formatDuckDBBytes(uint64(3<<30)*3/5) {
-		t.Errorf("database.memory_limit = %q, want the cgroup-derived default", cfg.Database.MemoryLimit)
+	withSystemMemory(t, 3*gib, sysmem.SourceCgroupV2, true)
+	cfg := loadInEmptyDir(t, "", "256MB")
+	if want := formatDuckDBBytes(1536 * mib); cfg.Database.MemoryLimit != want {
+		t.Errorf("database.memory_limit = %q, want the derived %q", cfg.Database.MemoryLimit, want)
 	}
 	if cfg.Compaction.MemoryLimit != "256MB" {
-		t.Errorf("compaction.memory_limit = %q, want explicit value 256MB", cfg.Compaction.MemoryLimit)
+		t.Errorf("compaction.memory_limit = %q, want explicit 256MB", cfg.Compaction.MemoryLimit)
 	}
 }
 
+// TestLoad_WithoutCgroupKeepsDuckDBDatabaseDefault: on a host, database.
+// memory_limit stays empty and compaction keeps main's host-derived share.
 func TestLoad_WithoutCgroupKeepsDuckDBDatabaseDefault(t *testing.T) {
-	original := systemMemoryLimitFn
-	t.Cleanup(func() { systemMemoryLimitFn = original })
-	detected := uint64(3 << 30)
-	systemMemoryLimitFn = func() (uint64, sysmem.Source, bool) {
-		return detected, sysmem.SourceMemInfo, true
-	}
-
-	t.Chdir(t.TempDir())
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("ARC_DATABASE_MEMORY_LIMIT", "")
-	t.Setenv("ARC_COMPACTION_MEMORY_LIMIT", "")
-	t.Setenv("ARC_COMPACTION_MAX_CONCURRENT", "2")
-
-	cfg, err := Load()
-	if err != nil {
-		t.Fatalf("Load() error = %v", err)
-	}
+	withSystemMemory(t, 3*gib, sysmem.SourceMemInfo, true)
+	cfg := loadInEmptyDir(t, "", "")
 	if cfg.Database.MemoryLimit != "" {
 		t.Errorf("database.memory_limit = %q, want empty without a cgroup limit", cfg.Database.MemoryLimit)
 	}
-	wantCompaction := formatDuckDBBytes(uint64(float64(detected)*duckdbDefaultMemoryFraction) / 3)
-	if cfg.Compaction.MemoryLimit != wantCompaction {
-		t.Errorf("compaction.memory_limit = %q, want legacy host-derived value %q", cfg.Compaction.MemoryLimit, wantCompaction)
-	}
-}
-
-func TestLoad_SmallCgroupKeepsDuckDBDatabaseDefault(t *testing.T) {
-	original := systemMemoryLimitFn
-	t.Cleanup(func() { systemMemoryLimitFn = original })
-	systemMemoryLimitFn = func() (uint64, sysmem.Source, bool) {
-		return 128 << 20, sysmem.SourceCgroupV2, true
-	}
-
-	t.Chdir(t.TempDir())
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("ARC_DATABASE_MEMORY_LIMIT", "")
-	t.Setenv("ARC_COMPACTION_MEMORY_LIMIT", "")
-	t.Setenv("ARC_COMPACTION_MAX_CONCURRENT", "2")
-
-	cfg, err := Load()
-	if err != nil {
-		t.Fatalf("Load() error = %v", err)
-	}
-	if cfg.Database.MemoryLimit != "" {
-		t.Errorf("database.memory_limit = %q, want empty below the 128 MiB useful limit", cfg.Database.MemoryLimit)
-	}
-	cgroupLimit := uint64(128 << 20)
-	wantCompaction := formatDuckDBBytes(uint64(float64(cgroupLimit)*duckdbDefaultMemoryFraction) / 3)
-	if cfg.Compaction.MemoryLimit != wantCompaction {
-		t.Errorf("compaction.memory_limit = %q, want legacy fallback %q", cfg.Compaction.MemoryLimit, wantCompaction)
+	if want := mainCompactionShare(3*gib, 2); cfg.Compaction.MemoryLimit != want {
+		t.Errorf("compaction.memory_limit = %q, want main's %q", cfg.Compaction.MemoryLimit, want)
 	}
 }
 

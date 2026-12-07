@@ -1,12 +1,20 @@
 // Package sysmem reports the machine's memory and how much of it this process
 // may actually use.
 //
-// Arc uses a detected cgroup limit to size the main DuckDB database and its
-// compaction subprocesses. DuckDB defaults to 80% of its detected cgroup limit;
-// Arc uses this package to set a lower main-database budget that leaves room for
-// Go allocations, and to divide the compaction budget across subprocesses in the
-// same cgroup. The host-memory fallback remains available for compaction sizing
-// when no cgroup limit is present.
+// Limit has two consumers in internal/config.
+//
+// The compaction subprocess budget: those are separate processes in the SAME
+// cgroup, and if each one fell back to DuckDB's own default they would take 80%
+// of the whole container each, so a main process plus two subprocesses would
+// budget 240% of the box. Dividing a share requires a concrete number, and that
+// is what this package supplies.
+//
+// The main database's default under a cgroup limit (#1367). DuckDB performs its
+// own cgroup-aware detection (duckdb::CGroups::GetMemoryLimit is in the linked
+// library) and defaults to 80% of the detected limit, which left a 3 GiB reader
+// too little for the memory DuckDB does not account. Under a cgroup limit Arc
+// sets the limit minus a fixed reserve instead; without one, DuckDB's own
+// default stands. The Source is what tells the two apart.
 //
 // Physical exists for telemetry, which reports the machine's memory beside the
 // usable limit, the way it reports logical_cores beside usable_cores (#1412).
