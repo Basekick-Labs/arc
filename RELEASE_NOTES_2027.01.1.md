@@ -26,8 +26,9 @@ memory DuckDB does not count; the Go runtime was under 0.2 GiB of it), while
 
 - **It is headroom, not a bound.** DuckDB's limit is a budget for its buffer
   manager; the memory outside it kept growing slowly in our runs. Below 3 GiB
-  the reserve is half the container, less than what we measured outside
-  DuckDB, so give readers at least 3 GiB or set the limit yourself. The
+  the reserve is half the container, so under 1.5 GiB, and below about
+  2.2 GiB it is less than the 1.1 GiB we measured outside DuckDB, so give
+  readers at least 3 GiB or set the limit yourself. The
   example manifest in `deploy/kubernetes/` sets 2Gi. The reserve was measured
   at 3 GiB; the 3–7.5 GiB rows are extrapolated.
 - **Object storage with the external file cache on is not fixed.** With
