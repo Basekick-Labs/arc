@@ -140,11 +140,14 @@ func (c *Coordinator) stagedObject() bool {
 }
 
 // CompactionInputLookup describes path as the cluster manifest lists it, for
-// a staged job: false unless it is a hot registered file no staged job owns.
+// a staged job: false unless it is a hot registered file no staged job or
+// re-home job owns. The FSM refuses to stage a job over a re-home job's path
+// anyway; refusing it here keeps such a job from being written at all
+// (#2022).
 func (c *Coordinator) CompactionInputLookup(path string) (int64, string, bool) {
 	fsm := c.raftNode.FSM()
 	e, ok := fsm.GetFile(path)
-	if !ok || (e.Tier != "" && e.Tier != "hot") || fsm.StagedCompactionOwns(path) {
+	if !ok || (e.Tier != "" && e.Tier != "hot") || fsm.StagedCompactionOwns(path) || fsm.RehomeOwns(path) {
 		return 0, "", false
 	}
 	return e.SizeBytes, e.SHA256, true
@@ -163,7 +166,9 @@ func (s stagedCommitter) outcome(err error) (compaction.StagedOutcome, error) {
 	switch raft.CompactionConflictReason(err) {
 	case raft.CompactionCommitted:
 		return compaction.StagedCommitted, err
-	case raft.CompactionPaused, raft.CompactionFull, raft.CompactionHolders:
+	case raft.CompactionFull:
+		return compaction.StagedFull, err
+	case raft.CompactionPaused, raft.CompactionHolders:
 		return compaction.StagedRetry, err
 	case "":
 		// Not a conflict: the FSM refused the command outright (a job id or
@@ -271,8 +276,8 @@ func (s stagedCommitter) Status(job compaction.StagedJob) compaction.StagedStatu
 func (s stagedCommitter) SyncManifest(ctx context.Context) error { return s.c.SyncManifest(ctx) }
 
 func (s stagedCommitter) Registered(path string) bool {
-	_, ok := s.c.raftNode.FSM().GetFile(path)
-	return ok
+	// HasFile: no entry copy (the backlog checks every waiting job's inputs).
+	return s.c.raftNode.FSM().HasFile(path)
 }
 
 func (s stagedCommitter) HoldsRegistration(path string) bool {
@@ -303,6 +308,12 @@ func (s stagedCommitter) ForcePull(job compaction.StagedJob) {
 	if e, ok := s.c.raftNode.FSM().GetFile(job.Output.Path); ok && s.c.puller != nil {
 		s.c.puller.PullOwn(e)
 	}
+}
+
+func (s stagedCommitter) WakeFinisher() { s.c.wakeFinisher() }
+
+func (s stagedCommitter) StagedFree() int {
+	return s.c.raftNode.FSM().StagedCompactionFree()
 }
 
 func (s stagedCommitter) OwnStaged() []string {

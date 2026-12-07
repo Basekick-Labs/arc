@@ -52,7 +52,14 @@ func TestQueryExecutionOutcomeInvariant(t *testing.T) {
 				}
 			}
 			check("SELECT 1", 200, true)
-			check("SELECT missing_column FROM range(1)", 500, false)
+			// A statement DuckDB rejects is the caller's (#1969): 400 on the Arrow
+			// paths. The plain database/sql path, used only without the Arrow
+			// query function, does not classify and keeps 500.
+			statementStatus := 400
+			if tc.plain {
+				statementStatus = 500
+			}
+			check("SELECT missing_column FROM range(1)", statementStatus, false)
 			const q = "SELECT COUNT(*) FROM db1.cpu WHERE time >= '2026-10-20 08:00:00' AND time < '2026-10-20 12:00:00' AND arc_test_remove_once(v)"
 			check(q, 200, true)
 			arm("11")

@@ -221,7 +221,10 @@ func (b *ArrowBuffer) claimedRecordSubs(i int, rec ClaimedRecord, r ClaimedRepla
 			Int("rows", total).
 			Msg("Replayed stream record: dropped columns whose names cannot be stored; the rows are written without them")
 	}
-	typed, _, err := b.convertColumnsToTyped(r.Measurement, columns)
+	typed, _, nulled, err := b.convertColumnsToTypedReplay(r.Measurement, columns)
+	if err == nil && len(nulled) > 0 {
+		b.logReplayDecimalNulls(r.Database, r.Measurement, nulled)
+	}
 	if err != nil {
 		return nil, bad(fmt.Errorf("convert columns: %w", err))
 	}

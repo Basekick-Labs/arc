@@ -170,6 +170,32 @@ The identity needs `roles/storage.objectAdmin` on the bucket, plus
 bucket without hierarchical namespace or requester pays, and turn soft delete
 off: compaction deletes continuously.
 
+### Offline licence file (air-gapped clusters)
+
+Arc can verify an offline licence file from disk, with no activation calls to the licence server. Use it **instead of** `license.key`: Arc uses the file and ignores any key, so the chart refuses both.
+
+```bash
+# Recommended: keep the file in a Secret you manage.
+kubectl -n arc create secret generic arc-license-file --from-file=license.json=./arc-license.json
+helm install arc-ent helm/arc-enterprise -n arc \
+  --set license.file.existingSecret=arc-license-file \
+  --set cluster.sharedSecret.value=$(openssl rand -hex 32)
+
+# Or let the chart create the Secret. The file is then also stored in the Helm release.
+helm install arc-ent helm/arc-enterprise -n arc --set-file license.file.content=./arc-license.json ...
+```
+
+- **It must be an unbound (site) licence file.** A file bound to one machine checks a fingerprint (MAC addresses, CPU count) that differs on every pod, so it cannot verify on Kubernetes. With `license.file.content`, the chart refuses a bound file at render time. With `existingSecret` it cannot see the file. Expiry is Arc's to judge: a paid licence keeps working through its grace period.
+- The file is mounted read-only at `/etc/arc/license/<secretKey>` (default `license.json`) on writers, readers and the compactor, with mode `0444`.
+- **Arc reads it once, at start.** Renewing `license.file.content` rolls the pods. After updating an `existingSecret`, run `kubectl -n arc rollout restart statefulset -l app.kubernetes.io/instance=arc-ent`.
+- **Check it took.** `GET /health` shows `"license": {"status": "active", "source": "file", ...}`; in a paid licence's grace period after expiry, the status is `grace_period` or `writes_stopped`. A licence that fails leaves `"status": "unlicensed"`.
+  - On a multi-writer shared cluster, Arc then stops.
+  - On local storage or a single-writer shared cluster, the pod still goes Ready and runs standalone, outside the cluster.
+- **Switching from a key to a file** with `--reuse-values`: clear the key in the same upgrade, with `--set license.key= --set license.existingSecret= --set license.file.existingSecret=arc-license-file`.
+  - That upgrade deletes the chart's key Secret while the old pods are still being replaced.
+  - A pod of the old revision that has to restart in that window fails with `CreateContainerConfigError: secret "<release>-arc-enterprise-license" not found`, and the rollout waits on it.
+  - Delete that pod (`kubectl delete pod <name>`); it comes back with the file.
+
 ### Authentication (admin token + cluster replication)
 
 ```yaml
@@ -349,6 +375,27 @@ rolling upgrade does not trip it.
 Only the pod with ordinal `-0` bootstraps Raft on first install; the other
 writers join via the seed list.
 
+#### Starting writers in parallel
+
+By default writers start one at a time (`OrderedReady`): writer-1 waits until writer-0 is Ready. `writer.podManagementPolicy: Parallel` starts them together, which shortens a fresh install or a scale-up. It is safe for Raft: only writer-0 bootstraps, and the others keep retrying their join until it is up. Restarts from a change to the pod template stay one pod at a time either way.
+
+What changes with `Parallel`:
+
+- **Writers are never scaled down under `Parallel`; the chart refuses it.**
+  - `writer.replicas` is also in every writer's seed list, so changing it restarts a remaining writer.
+  - Under `Parallel`, that restart and the removal of the dropped writers happen at the same moment, and the stopping voters can take the Raft quorum with them.
+  - To scale down, switch to `OrderedReady` first (below), then scale down.
+- **Kubernetes cannot change the policy on an existing StatefulSet.** The chart refuses the upgrade and prints the migration:
+  1. Upgrade to this chart version, keeping the current policy. Pod labels carry the chart version, so this rolls the writers anyway.
+  2. Run `kubectl delete statefulset <release>-arc-enterprise-writer --cascade=orphan`. The pods and volumes stay.
+  3. Upgrade again with the same chart version, the new policy, and **every other value unchanged, `writer.replicas` included**. The new StatefulSet adopts the running pods without restarting them. While the StatefulSet is missing, the chart refuses any other writer count.
+
+  Between steps 2 and 3, nothing replaces a writer that stops, and the writer PodDisruptionBudget blocks drains. Do not drain nodes, and keep the window short.
+
+`helm rollback` across a switch fails half-way: Kubernetes refuses the policy change, and the chart's checks do not run on a rollback. Switch back with the same three steps instead.
+
+All of these checks read the cluster, so they do not run under `helm template` or Argo CD. There, Kubernetes rejects a policy change with `updates to statefulset spec for fields other than ... are forbidden`, and a scale-down under `Parallel` is not refused.
+
 ## Operations
 
 ### Check cluster status
@@ -363,6 +410,59 @@ curl http://localhost:8000/api/v1/cluster | jq
 ```bash
 helm upgrade arc-ent helm/arc-enterprise --reuse-values --set reader.replicas=4
 ```
+
+### Node drains and PodDisruptionBudgets
+
+The chart creates one PodDisruptionBudget per role (`<release>-arc-enterprise-writer`, `-reader`, `-compactor`), each allowing one pod of that role to be evicted at a time. `kubectl drain`, managed node-group upgrades and the cluster autoscaler respect them. Writers are the Raft voters: with three, two evicted at once would stop ingest and every cluster-wide change.
+
+```yaml
+podDisruptionBudget:
+  enabled: true                 # all three; or per role: writer.enabled: false
+  writer:
+    maxUnavailable: 1           # or minAvailable; an integer or a percentage, not both
+  unhealthyPodEvictionPolicy: "" # Kubernetes 1.27+; AlwaysAllow is not recommended for writers
+```
+
+A writer budget must keep a quorum: with `n` writers (3 or more), at most `(n-1)/2` evictions at once. The chart refuses anything looser, rounding percentages up as Kubernetes does. Two settings block every voluntary eviction of a role, so a drain of a node running one of its pods never finishes:
+- `maxUnavailable: 0`;
+- a `minAvailable` at or above the role's replica count, including `minAvailable: 1` with one replica.
+
+**A budget is necessary, not sufficient.** Kubernetes counts Ready pods. A writer that restarts reports Ready before it is a Raft voter again ([#2000](https://github.com/Basekick-Labs/arc/issues/2000)), so the budget can allow the next eviction too early. Drain one node at a time, and between drains check that every writer votes.
+
+Only the Raft leader's view of the membership is authoritative. A reader's or follower's view can lag, and only the leader accepts the hand-over below. Node ids are pod names, so find the leader and talk to it:
+
+```bash
+kubectl -n arc port-forward svc/arc-ent-arc-enterprise-reader 8000:8000 &
+LEADER=$(curl -s -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:8000/api/v1/cluster | jq -r .raft.leader_id)
+kubectl -n arc port-forward "pod/$LEADER" 8001:8000 &
+
+curl -s -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:8001/api/v1/cluster \
+  | jq '.raft.membership.voting_servers'    # equals writer.replicas
+```
+
+**Draining the primary writer's node costs an ingest gap** with local storage, or with shared storage and `storage.shared.multiWriter=false`. These figures are worked out from the defaults, not measured:
+- a few seconds when the primary is a Raft follower;
+- about 30 s when it is also the Raft leader. Followers ignore a leave sent by the leader, so the cluster detects the primary as lost the slow way: missed heartbeats, then failed health checks, then the failover manager's own confirmation (the "about 30 s at defaults" in `internal/cluster/ingest_fence.go`);
+- up to a minute longer within a minute of a previous failover;
+- without the `writer_failover` licence feature, no automatic replacement at all: ingest stops until the pod returns or someone demotes it.
+
+Hand the role over first, then drain. The primary's id is `primary_writer_id` on `GET /api/v1/cluster`; send the demote to the leader:
+
+```bash
+PRIMARY=$(curl -s -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:8001/api/v1/cluster | jq -r .primary_writer_id)
+curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
+  "http://localhost:8001/api/v1/cluster/writers/$PRIMARY/demote"
+``` [#2001](https://github.com/Basekick-Labs/arc/issues/2001) tracks doing this automatically at shutdown. Multi-writer shared storage (the default) has no primary and no gap.
+
+**A drain now waits** while a pod of the role is not Ready, for example a writer stuck Pending because its EBS volume is in a zone with no node. A managed node-group upgrade can then time out (`PodEvictionFailure` on EKS). Fix the unready pod; do not force the drain.
+
+**Your own PDB for Arc's pods.** Earlier documentation advised one. A pod selected by two budgets cannot be evicted at all. So on `helm install`, `helm upgrade`, and `--dry-run=server`, the chart refuses to proceed while another PodDisruptionBudget in the namespace selects a role's pods, through `matchLabels` or `matchExpressions`. Delete yours, or set `podDisruptionBudget.<role>.enabled=false` to keep it.
+
+The check reads the cluster, so it does not run under `helm template`, a client-side `--dry-run`, or GitOps tools that render with `helm template` (Argo CD). There, check for a second budget yourself (`kubectl get pdb -n <namespace>`).
+
+It also means the identity running Helm needs `list` on `poddisruptionbudgets` in the namespace. With `podDisruptionBudget.enabled=false` it does not.
+
+The bundled SeaweedFS has no budget, because it runs one replica. Draining its node stops shared-storage reads and writes for every role until it is back.
 
 ### Upgrade Arc version
 

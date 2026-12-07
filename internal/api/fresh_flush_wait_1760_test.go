@@ -347,8 +347,8 @@ func TestFreshFlush_ExitTable(t *testing.T) {
 			r.qh.SetLifetime(ctx)
 			w.fn = func(wctx context.Context) error { cancel(); return untilDone(wctx) }
 		}, status: 503, reason: "shutdown", delta: counts{1, 1, 0}, waited: true},
-		{name: "flushed, then the query fails", path: "/api/v1/query", sql: "SELECT no_such_column FROM sample.cpu", status: 500, reason: "query_error", delta: counts{1, 1, 0}, waited: true},
-		{name: "flushed, then the msgpack query fails", path: "/api/v1/query/msgpack", sql: "SELECT no_such_column FROM sample.cpu", status: 500, reason: "query_error", delta: counts{1, 1, 0}, waited: true},
+		{name: "flushed, then the query fails", path: "/api/v1/query", sql: "SELECT no_such_column FROM sample.cpu", status: 400, reason: "query_error", delta: counts{1, 1, 0}, waited: true},
+		{name: "flushed, then the msgpack query fails", path: "/api/v1/query/msgpack", sql: "SELECT no_such_column FROM sample.cpu", status: 400, reason: "query_error", delta: counts{1, 1, 0}, waited: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

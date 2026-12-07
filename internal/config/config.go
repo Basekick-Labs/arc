@@ -284,6 +284,12 @@ type AuthConfig struct {
 	MaxCacheSize   int    // Maximum number of cached tokens
 	BootstrapToken string // Pre-set admin token value (env: ARC_AUTH_BOOTSTRAP_TOKEN). Used on first run instead of generating a random token.
 	ForceBootstrap bool   // Add a recovery admin token without removing existing tokens (env: ARC_AUTH_FORCE_BOOTSTRAP). Recovery path when locked out.
+	// PlatformToken is the value of the arc-platform admin token, applied at
+	// every start and protected from the API (env: ARC_AUTH_PLATFORM_TOKEN,
+	// #2028): the credential a managed host keeps for a standalone instance.
+	// Standalone only, environment only (refused in the config file). Empty =
+	// off.
+	PlatformToken string
 	// MetricsPublic serves /metrics and /api/v1/metrics without a token
 	// while auth is on (env: ARC_AUTH_METRICS_PUBLIC). Off by default: they
 	// then need a valid token, read-only included.
@@ -1542,6 +1548,7 @@ func Load() (*Config, error) {
 			MetricsPublic:  v.GetBool("auth.metrics_public"),
 			BootstrapToken: v.GetString("auth.bootstrap_token"),
 			ForceBootstrap: v.GetBool("auth.force_bootstrap"),
+			PlatformToken:  v.GetString("auth.platform_token"),
 		},
 		EdgeSync: EdgeSyncConfig{
 			Enabled:                   v.GetBool("edge_sync.enabled"),
@@ -2228,6 +2235,16 @@ func Load() (*Config, error) {
 	if w != nil {
 		cfg.Warnings = append(cfg.Warnings, *w)
 	}
+	w, err = normalizePlatformToken(&cfg.Auth)
+	if err != nil {
+		return nil, err
+	}
+	if w != nil {
+		cfg.Warnings = append(cfg.Warnings, *w)
+	}
+	if err := validatePlatformToken(cfg.Auth, cfg.Cluster.Enabled); err != nil {
+		return nil, err
+	}
 
 	// Iceberg export runs on a local or an S3 primary backend (#939). The reconciler walks the
 	// single configured storage backend and publishes through iceberg-go's FileIO, which Arc
@@ -2358,6 +2375,14 @@ func Load() (*Config, error) {
 	if v.InConfig("edge_sync.spoke.secret") || v.InConfig("edge_sync.spoke.shared_secret") {
 		return nil, fmt.Errorf("edge_sync.spoke.secret must not be set in the configuration file; " +
 			"supply it via the ARC_EDGE_SYNC_SPOKE_SECRET environment variable so a write credential " +
+			"is not stored in a file that gets copied, backed up, and committed")
+	}
+	// #2028: the managed host's admin credential, under the same rule. A
+	// value in arc.toml would also be copied into every backup that includes
+	// the configuration.
+	if v.InConfig("auth.platform_token") {
+		return nil, fmt.Errorf("auth.platform_token must not be set in the configuration file; " +
+			"supply it via the ARC_AUTH_PLATFORM_TOKEN environment variable so an admin credential " +
 			"is not stored in a file that gets copied, backed up, and committed")
 	}
 	if v.InConfig("edge_sync.spoke.hub_token") {
@@ -2803,6 +2828,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("auth.metrics_public", false)    // /metrics and /api/v1/metrics need a token while auth is on
 	v.SetDefault("auth.bootstrap_token", "")      // Empty = generate one on first start
 	v.SetDefault("auth.force_bootstrap", false)
+	v.SetDefault("auth.platform_token", "") // Empty = no platform token (#2028)
 
 	// Compaction defaults
 	// Edge sync: the hub receive side is OFF by default. Enabling it exposes
@@ -3265,13 +3291,70 @@ func validateBootstrapToken(auth AuthConfig) (*LoadWarning, error) {
 		return nil, fmt.Errorf("auth.bootstrap_token (ARC_AUTH_BOOTSTRAP_TOKEN) is %d bytes after surrounding whitespace is removed; it must be at least %d. Set a longer token (for example `openssl rand -hex 32`), or unset the key to have Arc generate one", len(auth.BootstrapToken), MinBootstrapTokenLength)
 	}
 	if auth.ForceBootstrap && auth.BootstrapToken == "" {
+		msg := "auth.force_bootstrap adds a recovery token only together with auth.bootstrap_token (ARC_AUTH_BOOTSTRAP_TOKEN); without one, Arc generates an admin token only when the auth database has no tokens, and otherwise does nothing"
+		if strings.TrimSpace(auth.PlatformToken) != "" {
+			// With auth.platform_token set Arc never generates one (#2028).
+			msg = "auth.force_bootstrap adds a recovery token only together with auth.bootstrap_token (ARC_AUTH_BOOTSTRAP_TOKEN); without one it does nothing (with auth.platform_token set, Arc does not generate a first-run admin token either)"
+		}
 		return &LoadWarning{
 			Key:     "auth.force_bootstrap",
 			Value:   "true",
-			Message: "auth.force_bootstrap adds a recovery token only together with auth.bootstrap_token (ARC_AUTH_BOOTSTRAP_TOKEN); without one, Arc generates an admin token only when the auth database has no tokens, and otherwise does nothing",
+			Message: msg,
 		}, nil
 	}
 	return nil, nil
+}
+
+// normalizePlatformToken trims surrounding whitespace from
+// auth.platform_token (ARC_AUTH_PLATFORM_TOKEN, #2028), for the reason
+// normalizeBootstrapToken does: a value read from a file usually ends in a
+// newline, which no header can carry. Unlike the bootstrap token, the trimmed
+// value is applied at every start, so the trim needs no recovery story: the
+// stored value follows the configured one. The value is never shown.
+func normalizePlatformToken(auth *AuthConfig) (*LoadWarning, error) {
+	raw := auth.PlatformToken
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == raw {
+		return nil, nil
+	}
+	auth.PlatformToken = trimmed
+	if !auth.Enabled {
+		return nil, nil
+	}
+	if trimmed == "" {
+		return nil, fmt.Errorf("auth.platform_token (ARC_AUTH_PLATFORM_TOKEN) is set but contains only whitespace: set a token of at least %d characters, or unset the key", MinBootstrapTokenLength)
+	}
+	return &LoadWarning{
+		Key:     "auth.platform_token",
+		Value:   "(not shown)",
+		Message: "auth.platform_token (ARC_AUTH_PLATFORM_TOKEN) had surrounding whitespace, such as the newline at the end of a file it was read from: it was removed, and the trimmed value is the token clients must present",
+	}, nil
+}
+
+// validatePlatformToken refuses, at load, an auth.platform_token Arc cannot
+// apply (#2028). It runs after both tokens are trimmed. With auth disabled
+// the key is never read. No message carries the value.
+//
+//   - Shorter than MinBootstrapTokenLength: the auth package refuses it, and
+//     the host would be left without its credential.
+//   - With cluster.enabled: cluster auth is replicated through Raft, and the
+//     platform token is applied to this node's database only. Standalone only.
+//   - Equal to auth.bootstrap_token: two rows would hold one secret, and the
+//     unprotected one could be expired or downgraded through the API.
+func validatePlatformToken(auth AuthConfig, clusterEnabled bool) error {
+	if !auth.Enabled || auth.PlatformToken == "" {
+		return nil
+	}
+	if len(auth.PlatformToken) < MinBootstrapTokenLength {
+		return fmt.Errorf("auth.platform_token (ARC_AUTH_PLATFORM_TOKEN) is %d bytes after surrounding whitespace is removed; it must be at least %d. Set a longer token (for example `openssl rand -hex 32`)", len(auth.PlatformToken), MinBootstrapTokenLength)
+	}
+	if clusterEnabled {
+		return fmt.Errorf("auth.platform_token (ARC_AUTH_PLATFORM_TOKEN) is for standalone instances and cannot be used with cluster.enabled=true: unset one of the two")
+	}
+	if auth.PlatformToken == auth.BootstrapToken {
+		return fmt.Errorf("auth.platform_token (ARC_AUTH_PLATFORM_TOKEN) and auth.bootstrap_token (ARC_AUTH_BOOTSTRAP_TOKEN) have the same value: use a different value for each, or unset auth.bootstrap_token")
+	}
+	return nil
 }
 
 // refuseGCSInFIPSBuild refuses a "gcs" backend at key in the FIPS build, which

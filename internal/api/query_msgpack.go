@@ -160,7 +160,7 @@ func executeArrowMsgPackQuery(
 			onFail(err.Error())
 		}
 		h.logger.Error().Err(err).Str("format", "msgpack").Str("sql", sqlutil.ForLog(convertedSQL)).Msg("Arrow MsgPack query failed")
-		_ = respondError(c, fiber.StatusInternalServerError, clientErrText(h.logger, err), timestamp, start)
+		_ = respondError(c, queryFailureStatusCode(err), clientErrText(h.logger, err), timestamp, start)
 		return -1, true
 	}
 
@@ -241,7 +241,7 @@ func executeArrowMsgPackQuery(
 		}
 		h.logger.Error().Err(drainErr).Str("format", "msgpack").
 			Str("sql", sqlutil.ForLog(convertedSQL)).Msg("Arrow MsgPack drain failed")
-		_ = respondError(c, fiber.StatusInternalServerError, clientErrText(h.logger, drainErr), timestamp, start)
+		_ = respondError(c, queryFailureStatusCode(drainErr), clientErrText(h.logger, drainErr), timestamp, start)
 		return -1, true
 	}
 
@@ -690,6 +690,8 @@ func encodeColumn(ctx context.Context, enc *msgpack.Encoder, batches []arrow.Rec
 		return encodeLargeStringColumn(ctx, enc, batches, colIdx)
 	case *array.Binary:
 		return encodeBinaryColumn(ctx, enc, batches, colIdx)
+	case *array.Null:
+		return encodeNullColumn(ctx, enc, batches, colIdx)
 	default:
 		return encodeFallbackColumn(ctx, enc, batches, colIdx)
 	}
@@ -1062,6 +1064,25 @@ func encodeBinaryColumn(ctx context.Context, enc *msgpack.Encoder, batches []arr
 	return nil
 }
 
+// encodeNullColumn writes a NULL-typed column: nil for every row. The array
+// has no validity bitmap, so IsNull is false for every row and the fallback
+// below would send ValueStr's "(null)" as a string under the type name
+// "null" (#1970).
+func encodeNullColumn(ctx context.Context, enc *msgpack.Encoder, batches []arrow.Record, colIdx int) error {
+	for _, batch := range batches {
+		if err := ctxCanceled(ctx); err != nil {
+			return err
+		}
+		n := batch.Column(colIdx).Len()
+		for i := 0; i < n; i++ {
+			if err := enc.EncodeNil(); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // encodeFallbackColumn handles Arrow types that don't have a typed
 // encoder above. Uses Arrow's ValueStr to render each cell as a string;
 // loses the type-fidelity wins of the typed path but keeps the wire
@@ -1074,7 +1095,9 @@ func encodeFallbackColumn(ctx context.Context, enc *msgpack.Encoder, batches []a
 		c := batch.Column(colIdx)
 		n := c.Len()
 		for i := 0; i < n; i++ {
-			if c.IsNull(i) {
+			// logicalNull, not IsNull: a dictionary, run-end-encoded or union
+			// value can be null where c's own bitmap says it is not (#1973).
+			if logicalNull(c, i) {
 				if err := enc.EncodeNil(); err != nil {
 					return err
 				}

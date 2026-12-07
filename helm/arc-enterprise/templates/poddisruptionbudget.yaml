@@ -1,0 +1,28 @@
+{{- /*
+One PodDisruptionBudget per role (#1994): at most one writer, reader or
+compactor is evicted at a time by default. Writers are the Raft voters, so a
+drain that took two of three would stop the cluster. A budget is necessary,
+not sufficient: see "Node drains" in the chart README.
+Checks (both fields set, writer quorum, overlapping budgets) run in
+arc-enterprise.validate.
+*/ -}}
+{{- range $role := include "arc-enterprise.pdbRoles" . | fromJsonArray }}
+{{- $s := include "arc-enterprise.pdbSpec" (dict "ctx" $ "role" $role) | fromJson }}
+{{- if $s.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include (printf "arc-enterprise.%sName" $role) $ }}
+  labels:
+    {{- include "arc-enterprise.roleLabels" (dict "ctx" $ "role" $role) | nindent 4 }}
+spec:
+  {{ $s.field }}: {{ if kindIs "string" $s.value }}{{ $s.value | quote }}{{ else }}{{ int $s.value }}{{ end }}
+  selector:
+    matchLabels:
+      {{- include "arc-enterprise.roleSelectorLabels" (dict "ctx" $ "role" $role) | nindent 6 }}
+  {{- with ($.Values.podDisruptionBudget | default dict).unhealthyPodEvictionPolicy }}
+  unhealthyPodEvictionPolicy: {{ . }}
+  {{- end }}
+{{- end }}
+{{- end }}

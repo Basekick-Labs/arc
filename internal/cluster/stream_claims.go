@@ -37,7 +37,7 @@ func (c *Coordinator) localCapabilities() []string {
 	// Compaction commit (#1207 d2) needs nothing of the node: every build
 	// that applies its rules advertises it.
 	// Cluster policies (#1324) likewise.
-	caps := []string{raft.CapabilityCompactionCommit, CapabilityForwardIdentity, CapabilityForwardReadQueries, CapabilityForwardDatabaseCreate, raft.CapabilityClusterPolicies, raft.CapabilityClusterRetention, raft.CapabilityClusterCQ, raft.CapabilityClusterGovernance, raft.CapabilityColdMark, raft.CapabilityIcebergNotice, raft.CapabilityIcebergDatabaseDropped}
+	caps := []string{raft.CapabilityCompactionCommit, CapabilityForwardIdentity, CapabilityForwardReadQueries, CapabilityForwardDatabaseCreate, CapabilityForwardDatabaseDelete, raft.CapabilityClusterPolicies, raft.CapabilityClusterRetention, raft.CapabilityClusterCQ, raft.CapabilityClusterGovernance, raft.CapabilityColdMark, raft.CapabilityIcebergNotice, raft.CapabilityIcebergDatabaseDropped, raft.CapabilityDatabaseRegistry, raft.CapabilityNodeLocalTokens}
 	// Re-home (#1825) applies its rules in every build; whether this node's
 	// configuration lets a job run is its own capability.
 	caps = append(caps, raft.CapabilityRehome)

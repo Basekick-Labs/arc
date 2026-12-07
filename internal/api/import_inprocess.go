@@ -296,7 +296,11 @@ func (h *ImportHandler) importCSV(c *fiber.Ctx, database, measurement string, up
 	if err != nil {
 		return nil, err
 	}
+	// Read the measurement's stored column types if this process has not
+	// (#2013): a CSV value a DATE or TIMESTAMP column cannot take is then
+	// refused by the write, not written as NULL by the flush.
 	defer release()
+	h.arrowBuffer.StoredColumnTypes(writeCtx, database, measurement)
 
 	// Validation pass.
 	reader, header, ierr := newImportCSVReader(upload, opts)
@@ -397,6 +401,21 @@ func (h *ImportHandler) handleParquetImport(c *fiber.Ctx) error {
 	if handled, err := refuseWaitVisible(c); handled {
 		return err
 	}
+	nativeTypes, terr := parseImportTypes(c.Query("types", ""))
+	if terr == nil && nativeTypes && (h.router != nil || h.clusterMode) {
+		terr = &importError{StatusCode: fiber.StatusBadRequest, Message: "types=native is not available on a cluster in this release"}
+	}
+	if terr == nil && nativeTypes && h.arrowBuffer != nil {
+		// Checked before the file is read (no I/O); DeclareNativeColumns
+		// checks again.
+		if err := h.arrowBuffer.NativeTypesAvailable(); err != nil {
+			terr = &importError{StatusCode: fiber.StatusConflict, Message: err.Error()}
+		}
+	}
+	if terr != nil {
+		h.totalErrors.Add(1)
+		return h.importErrorResponse(c, terr)
+	}
 	if handled, err := h.forwardWriteIfNeeded(c); handled {
 		return err
 	}
@@ -417,9 +436,10 @@ func (h *ImportHandler) handleParquetImport(c *fiber.Ctx) error {
 	}
 
 	opts := importOptions{
-		format:     "parquet",
-		timeColumn: c.Query("time_column", "time"),
-		timeFormat: c.Query("time_format", ""),
+		format:      "parquet",
+		timeColumn:  c.Query("time_column", "time"),
+		timeFormat:  c.Query("time_format", ""),
+		nativeTypes: nativeTypes,
 	}
 
 	upload, uerr := importUploadFrom(c)
@@ -581,8 +601,9 @@ func readParquetBatches(rr parquetBatchReader, fn func(rec arrow.RecordBatch, fi
 }
 
 // importParquet imports Parquet bytes in two passes over row batches. The
-// validation pass reads only the time column and checks it; nothing is
-// written if it fails. The write pass converts each batch and writes it,
+// validation pass reads the time column, the binary columns whose kind only
+// their values tell, and the columns ingest.decimal_columns declares, and
+// checks them; nothing is written if it fails. The write pass converts each batch and writes it,
 // paced to the flushes, so memory does not grow with the file (#1070
 // follow-up). Column types come from the schema, so the first batch fails on
 // an unsupported one before anything is written. An error is an
@@ -607,10 +628,33 @@ func (h *ImportHandler) importParquet(ctx fiberContext, database, measurement st
 	if herr != nil {
 		return nil, herr
 	}
+	// The DATE and TIMESTAMP columns of the file, and what the measurement
+	// already stores them as (#2013): stored types win at the flush, so a
+	// file column that cannot take its stored type is refused here.
+	fileTemporal := parquetTemporalColumns(schema, opts.timeColumn)
+	stored := h.arrowBuffer.StoredColumnTypes(ctx, database, measurement)
+	if serr := storedTemporalColumnError(schema, opts.timeColumn, measurement, stored); serr != nil {
+		return nil, serr
+	}
+	dayColumns := midnightColumns(fileTemporal, stored)
+	// Read again by the validation pass: DATE columns (each day must fit
+	// epoch microseconds) and timestamps into a DATE column (midnight only).
+	checkTemporal := map[string]bool{}
+	for name, t := range fileTemporal {
+		if t.ID() == arrow.DATE32 || dayColumns[name] {
+			checkTemporal[name] = true
+		}
+	}
+	if derr := decimalScaleColumnError(schema); derr != nil {
+		return nil, derr
+	}
 	binaryKinds, berr := parquetBinaryKinds(fr, schema, h.arrowBuffer.KnownTextBinaryColumns(database, measurement))
 	if berr != nil {
 		return nil, berr
 	}
+	// Columns ingest.decimal_columns declares are stored at their spec, as
+	// line protocol stores them (#2013); checked in the validation pass.
+	decimalSpecs := importDecimalSpecs(schema, opts.timeColumn, h.arrowBuffer.DecimalColumns(measurement))
 	var undecided []string
 	for name, kind := range binaryKinds {
 		if kind == binaryUndecided {
@@ -628,9 +672,10 @@ func (h *ImportHandler) importParquet(ctx fiberContext, database, measurement st
 		return tm, nil
 	}
 
-	// Validation pass: the time column, and the binary columns whose kind
-	// only their values can tell (#440), so a column is text or binary for
-	// the whole file before anything is written: the leaf columns of a flat
+	// Validation pass: the time column, the columns ingest.decimal_columns
+	// declares (every value must fit the spec, #2013), and the binary columns
+	// whose kind only their values can tell (#440), so a column is text or
+	// binary for the whole file before anything is written: the leaf columns of a flat
 	// schema, every column when they cannot be told apart.
 	var readCols []int
 	md := fr.ParquetReader().MetaData()
@@ -642,6 +687,26 @@ func (h *ImportHandler) importParquet(ctx fiberContext, database, measurement st
 			} else {
 				readCols = nil // read everything
 				break
+			}
+		}
+		for name := range decimalSpecs {
+			if readCols == nil {
+				break
+			}
+			if l := md.Schema.ColumnIndexByName(name); l >= 0 {
+				readCols = append(readCols, l)
+			} else {
+				readCols = nil // read everything
+			}
+		}
+		for name := range checkTemporal {
+			if readCols == nil {
+				break
+			}
+			if l := md.Schema.ColumnIndexByName(name); l >= 0 {
+				readCols = append(readCols, l)
+			} else {
+				readCols = nil // read everything
 			}
 		}
 	}
@@ -657,6 +722,36 @@ func (h *ImportHandler) importParquet(ctx fiberContext, database, measurement st
 			return &importError{StatusCode: fiber.StatusBadRequest, Message: fmt.Sprintf("failed to parse time column %q", opts.timeColumn), Err: err}
 		}
 		stats.add(tm)
+		for name, spec := range decimalSpecs {
+			ci := rec.Schema().FieldIndices(name)
+			if len(ci) == 0 {
+				continue
+			}
+			col := arrow.NewColumnFromArr(rec.Schema().Field(ci[0]), rec.Column(ci[0]))
+			_, _, err := decimalColumnToTyped(&col, spec)
+			col.Release()
+			if err != nil {
+				return decimalImportError(name, spec, fmt.Errorf("in the %d rows from row %d (row numbers below count from there): %w", rec.NumRows(), firstRow+1, err))
+			}
+		}
+		// DATE and TIMESTAMP columns: every value fits epoch microseconds,
+		// and a column stored as DATE gets whole days only (#2013).
+		for name := range checkTemporal {
+			ci := rec.Schema().FieldIndices(name)
+			if len(ci) == 0 {
+				continue
+			}
+			col := arrow.NewColumnFromArr(rec.Schema().Field(ci[0]), rec.Column(ci[0]))
+			vals, valid, err := arrowColumnToTyped(&col)
+			col.Release()
+			if err == nil && dayColumns[name] {
+				err = notMidnightError(vals.([]int64), valid)
+			}
+			if err != nil {
+				return &importError{StatusCode: fiber.StatusBadRequest, Message: fmt.Sprintf("column %q cannot be imported", name),
+					Err: fmt.Errorf("in the %d rows from row %d (row numbers below count from there): %w", rec.NumRows(), firstRow+1, err)}
+			}
+		}
 		for _, name := range undecided {
 			if nonText[name] {
 				continue
@@ -679,6 +774,11 @@ func (h *ImportHandler) importParquet(ctx fiberContext, database, measurement st
 	}
 	if stats.rows == 0 {
 		return nil, &importError{StatusCode: fiber.StatusBadRequest, Message: "file contains no rows"}
+	}
+	if opts.nativeTypes {
+		if nerr := h.declareNativeColumns(ctx, database, measurement, fileTemporal); nerr != nil {
+			return nil, nerr
+		}
 	}
 
 	// Write pass.
@@ -706,7 +806,9 @@ func (h *ImportHandler) importParquet(ctx fiberContext, database, measurement st
 			var vals interface{}
 			var valid []bool
 			var conv error
-			if kind, ok := binaryKinds[name]; ok {
+			if spec, ok := decimalSpecs[name]; ok {
+				vals, valid, conv = decimalColumnToTyped(&col, spec) // checked by the validation pass
+			} else if kind, ok := binaryKinds[name]; ok {
 				vals, valid, conv = binaryColumnToTyped(&col, kind)
 			} else {
 				vals, valid, conv = arrowColumnToTyped(&col)
@@ -1278,18 +1380,26 @@ func arrowColumnToTyped(col *arrow.Column) (interface{}, []bool, error) {
 		}
 		return res, validity, nil
 	case *array.Decimal128:
-		// Arc's ingest pipeline only carries decimals when a measurement has an
-		// explicit DecimalSpec configured; imports don't. Convert to float64
-		// (DECIMAL -> DOUBLE), the same type CSV infers for decimal values. Lossy
-		// for very high-precision decimals but matches how imports are queried.
+		// A column with an ingest.decimal_columns spec goes through
+		// decimalColumnToTyped instead (#2013); every other DECIMAL column is
+		// stored as float64 (DECIMAL -> DOUBLE), the same type CSV infers for decimal
+		// values, rounded to the nearest float64 (#2014). Lossy for very
+		// high-precision decimals but matches how imports are queried.
 		res := make([]float64, length)
 		idx := 0
 		for _, chunk := range chunks {
 			a := chunk.(*array.Decimal128)
 			scale := a.DataType().(*arrow.Decimal128Type).Scale
+			if err := checkDecimal128Scale(scale); err != nil {
+				return nil, nil, err
+			}
 			for i := 0; i < a.Len(); i++ {
 				if !a.IsNull(i) {
-					res[idx] = a.Value(i).ToFloat64(scale)
+					value, err := decimal128ToFloat64(a.Value(i), scale)
+					if err != nil {
+						return nil, nil, fmt.Errorf("convert decimal at row %d: %w", idx+1, err)
+					}
+					res[idx] = value
 				}
 				idx++
 			}
@@ -1303,6 +1413,25 @@ func arrowColumnToTyped(col *arrow.Column) (interface{}, []bool, error) {
 			unit := a.DataType().(*arrow.TimestampType).Unit
 			for i := 0; i < a.Len(); i++ {
 				res[idx] = arrowTimestampToMicros(int64(a.Value(i)), unit)
+				idx++
+			}
+		}
+		return res, validity, nil
+	case *array.Date32, *array.Date64:
+		// A DATE column (#2012): epoch microseconds at midnight UTC, the
+		// form a TIMESTAMP column takes; written as BIGINT, or as DATE when
+		// the measurement stores it so or types=native asked (#2013).
+		res := make([]int64, length)
+		idx := 0
+		for _, chunk := range chunks {
+			for i := 0; i < chunk.Len(); i++ {
+				if !chunk.IsNull(i) {
+					us, err := dateValueToMicros(chunk, i)
+					if err != nil {
+						return nil, nil, fmt.Errorf("row %d: %w", idx+1, err)
+					}
+					res[idx] = us
+				}
 				idx++
 			}
 		}
@@ -1328,6 +1457,31 @@ func parquetColumnToTimeMicros(col *arrow.Column, timeFormat string) ([]int64, e
 					return nil, fmt.Errorf("null value in time column at row %d", len(out)+1)
 				}
 				out = append(out, arrowTimestampToMicros(int64(a.Value(i)), unit))
+			}
+		case *array.Date32:
+			// A DATE time column (#2012): midnight UTC of the day, whatever
+			// time_format says (the type states the unit).
+			for i := 0; i < a.Len(); i++ {
+				if a.IsNull(i) {
+					return nil, fmt.Errorf("null value in time column at row %d", len(out)+1)
+				}
+				d := int64(a.Value(i))
+				if d > maxDateDays || d < -maxDateDays {
+					return nil, fmt.Errorf("time value out of range at row %d", len(out)+1)
+				}
+				out = append(out, d*microsPerDay)
+			}
+		case *array.Date64:
+			// Milliseconds since the epoch, a whole day by the Arrow spec.
+			for i := 0; i < a.Len(); i++ {
+				if a.IsNull(i) {
+					return nil, fmt.Errorf("null value in time column at row %d", len(out)+1)
+				}
+				ms := int64(a.Value(i))
+				if ms > math.MaxInt64/1_000 || ms < math.MinInt64/1_000 {
+					return nil, fmt.Errorf("time value out of range at row %d", len(out)+1)
+				}
+				out = append(out, ms*1_000)
 			}
 		case *array.Int64:
 			for i := 0; i < a.Len(); i++ {
@@ -1476,6 +1630,12 @@ func floatTimeToMicros(f float64, timeFormat string) int64 {
 	}
 	return epochToMicros(f, timeFormat)
 }
+
+// microsPerDay converts a DATE (days since the epoch) to epoch microseconds.
+const microsPerDay = 86_400 * 1_000_000
+
+// maxDateDays is the largest day count whose microseconds fit an int64.
+const maxDateDays = math.MaxInt64 / microsPerDay
 
 func arrowTimestampToMicros(v int64, unit arrow.TimeUnit) int64 {
 	switch unit {

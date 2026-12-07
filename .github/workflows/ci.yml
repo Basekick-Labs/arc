@@ -314,3 +314,21 @@ jobs:
 
       - name: Flight SQL listener in both charts (off by default, ports when on)
         run: bash scripts/test_helm_flight_sql.sh
+
+      # One PodDisruptionBudget per role whose selector is the StatefulSet's,
+      # and the render-time refusals: both fields, a writer budget that loses
+      # quorum, unhealthyPodEvictionPolicy below Kubernetes 1.27 (#1994).
+      - name: Enterprise chart PodDisruptionBudgets
+        run: bash scripts/test_enterprise_pdb.sh helm/arc-enterprise
+
+      # Offline licence file: mounted on every Arc role with
+      # ARC_LICENSE_FILE_PATH and no ARC_LICENSE_KEY, and the refusals
+      # (key and file, a machine-bound file, extraEnv) (#1996).
+      - name: Enterprise chart offline licence file
+        run: bash scripts/test_enterprise_license_file.sh helm/arc-enterprise
+
+      # writer.podManagementPolicy: OrderedReady rendered as no field,
+      # Parallel when asked, and the live-StatefulSet check (switching an
+      # installed release, scale-down under Parallel) (#1995).
+      - name: Enterprise chart writer podManagementPolicy
+        run: bash scripts/test_enterprise_writer_pod_management.sh helm/arc-enterprise

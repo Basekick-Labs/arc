@@ -54,9 +54,17 @@ type DatabasesHandler struct {
 	flusher DeleteFlusher
 	pending DatabasePendingRegistrations
 	// router forwards the listings from a node that cannot serve queries (a
-	// compactor) to one that can, and a create from a node that does not
-	// ingest to the writer; nil outside a cluster.
+	// compactor) to one that can, a create from a node that does not ingest
+	// to the writer and from a standby writer to the primary (#1985), and a
+	// delete from any node but the primary writer to it (#1986); nil outside
+	// a cluster.
 	router *cluster.Router
+	// createAdmission says whether a create may be made on this node's own
+	// storage (#1985); nil outside a cluster.
+	createAdmission DatabaseCreateAdmission
+	// registry is the cluster database registry (#1988); nil outside a
+	// cluster.
+	registry DatabaseRegistry
 	// warehouse names the Iceberg warehouse's directories in the storage root,
 	// which are not databases (#1626); nil when Iceberg export is off.
 	warehouse WarehouseDirs
@@ -98,8 +106,8 @@ func warehouseDatabaseError(name string) string {
 	return fmt.Sprintf("database name %q is reserved for the Iceberg warehouse", name)
 }
 
-// SetRouter installs the cluster router the listings and creates forward
-// through.
+// SetRouter installs the cluster router the listings, creates and deletes
+// forward through.
 func (h *DatabasesHandler) SetRouter(r *cluster.Router) { h.router = r }
 
 // forwardListing forwards a listing from a node that cannot serve queries;
@@ -168,6 +176,133 @@ func (h *DatabasesHandler) SetCoordinator(c DatabaseDeleteCoordinator) {
 		return
 	}
 	h.coordinator = c
+}
+
+// DatabaseCreateAdmission says whether this node may make a database create
+// on its own storage (*cluster.Coordinator.MayCreateDatabase).
+type DatabaseCreateAdmission interface {
+	MayCreateDatabase() bool
+}
+
+// SetCreateAdmission wires the check a node that ingests makes before it
+// creates a database itself (#1985): a standby writer of a local-storage
+// cluster forwards the create to the primary or refuses it, never creates it
+// on its own disk. A nil interface is ignored, as in SetCoordinator.
+func (h *DatabasesHandler) SetCreateAdmission(a DatabaseCreateAdmission) {
+	if a == nil {
+		return
+	}
+	h.createAdmission = a
+}
+
+// registeredAfterSync reports whether name is registered once this node has
+// caught up with the leader (#1988). A create answers once the node that
+// took it applied the entry; a client reading right after through another
+// node (a load balancer) would otherwise get 404 from one that has not yet.
+// Only a would-be 404 pays the sync, bounded by registrySyncBudget, and a
+// failed sync answers what this node has: without a reachable leader a 404
+// must not wait out the barrier timeout.
+func (h *DatabasesHandler) registeredAfterSync(ctx context.Context, name string) bool {
+	if h.registry == nil || !h.registry.DatabaseRegistryActive() {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, registrySyncBudget)
+	defer cancel()
+	if err := h.registry.SyncDatabaseRegistry(ctx); err != nil {
+		h.logger.Debug().Err(err).Str("database", name).Msg("Could not sync with the leader before answering 404")
+		return false
+	}
+	return h.registry.DatabaseRegistered(name)
+}
+
+// registrySpellingError refuses, on a volume that folds letter case (#1509),
+// a create whose name differs only in case from a registered database
+// (#1988). databaseSpellingError asks the disk, and a database known only to
+// the registry (made on an earlier primary) has no directory here to find.
+func (h *DatabasesHandler) registrySpellingError(name string) error {
+	if h.registry == nil {
+		return nil
+	}
+	if f, ok := h.storage.(interface{ CaseFolds() bool }); !ok || !f.CaseFolds() {
+		return nil
+	}
+	for _, other := range h.registry.RegisteredDatabases() {
+		if other != name && strings.EqualFold(other, name) {
+			return fmt.Errorf("database %q differs only in letter case from the existing database %q, which this storage cannot tell apart", name, other)
+		}
+	}
+	return nil
+}
+
+// registrySyncBudget bounds the catch-up a would-be 404 makes (#1988).
+const registrySyncBudget = 3 * time.Second
+
+// DatabaseRegistry is the cluster database registry (#1988,
+// *cluster.Coordinator): database existence kept in the cluster state, so a
+// database with no files yet is found on every node, and after a failover.
+type DatabaseRegistry interface {
+	// DatabaseRegistryActive: the registry's flag is on (every node
+	// supports it).
+	DatabaseRegistryActive() bool
+	// DatabaseRegistryDecides: the registry and the files alone say which
+	// databases exist; a marker no longer does (storage per node, once
+	// backfilled).
+	DatabaseRegistryDecides() bool
+	DatabaseRegistered(name string) bool
+	RegisteredDatabases() []string
+	// SyncDatabaseRegistry catches this node up with the leader within ctx.
+	SyncDatabaseRegistry(ctx context.Context) error
+	RegisterDatabase(ctx context.Context, name string) error
+	UnregisterDatabase(ctx context.Context, name string) error
+}
+
+// SetDatabaseRegistry wires the cluster database registry. A nil interface is
+// ignored, as in SetCoordinator.
+func (h *DatabasesHandler) SetDatabaseRegistry(r DatabaseRegistry) {
+	if r == nil {
+		return
+	}
+	h.registry = r
+}
+
+// LocalMarkedDatabases returns the databases holding a marker on this node's
+// storage, the Iceberg warehouse's directories and reserved names left out:
+// what the primary writer backfills the registry from (#1988).
+func (h *DatabasesHandler) LocalMarkedDatabases(ctx context.Context) ([]string, error) {
+	dirs, err := h.listDatabases(ctx)
+	if err != nil {
+		if storage.IsStoreNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	candidates := make([]string, 0, len(dirs))
+	for _, db := range dirs {
+		if !storage.IsReservedRootDir(db) && !h.isWarehouseDir(db) && !reservedDatabaseNames[strings.ToLower(db)] {
+			candidates = append(candidates, db)
+		}
+	}
+	var failed atomic.Bool
+	answers := checkDatabases(candidates, func(db string) (bool, error) {
+		ok, err := h.storage.Exists(ctx, db+"/.arc-database")
+		if err != nil && !storage.IsStoreNotFound(err) {
+			failed.Store(true)
+			return false, err
+		}
+		return ok, nil
+	})
+	if failed.Load() {
+		// A partial listing would backfill without a database the next try
+		// would find: the backfill is once per cluster.
+		return nil, errors.New("listing database markers failed")
+	}
+	out := make([]string, 0, len(answers))
+	for _, db := range candidates {
+		if answers[db] {
+			out = append(out, db)
+		}
+	}
+	return out, nil
 }
 
 // SetFieldSchema installs the field schema registry so deleting a database
@@ -427,8 +562,9 @@ func (h *DatabasesHandler) handleList(c *fiber.Ctx) error {
 // handleCreate handles POST /api/v1/databases
 func (h *DatabasesHandler) handleCreate(c *fiber.Ctx) error {
 	// A node that does not ingest (a reader or compactor) sends the create to
-	// the writer, where the database's writes land. Before the body is read,
-	// as every forwarded write: the writer validates it.
+	// the writer, where the database's writes land; a standby writer, to the
+	// primary (#1985). Before the body is read, as every forwarded write: the
+	// writer validates it.
 	if handled, err := h.forwardCreate(c); handled {
 		return err
 	}
@@ -467,6 +603,9 @@ func (h *DatabasesHandler) handleCreate(c *fiber.Ctx) error {
 	if err := databaseSpellingError(h.storage, req.Name); err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 	}
+	if err := h.registrySpellingError(req.Name); err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+	}
 
 	// Check if database already exists
 	exists, err := h.databaseExists(ctx, req.Name)
@@ -478,6 +617,16 @@ func (h *DatabasesHandler) handleCreate(c *fiber.Ctx) error {
 	}
 
 	if exists {
+		// Found by its marker but not in the cluster registry (#1988): before
+		// the registry's one backfill, a marker still counts, and a create
+		// whose registration failed or could not be confirmed leaves one. The
+		// repeat records it, so the database does not depend on the backfill
+		// listing it.
+		if h.registry != nil && h.registry.DatabaseRegistryActive() && !h.registry.DatabaseRegistered(req.Name) {
+			if err := h.registry.RegisterDatabase(ctx, req.Name); err != nil {
+				h.logger.Warn().Err(err).Str("database", req.Name).Msg("Existing database could not be recorded in the cluster registry")
+			}
+		}
 		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
 			"error": "Database '" + req.Name + "' already exists",
 		})
@@ -495,6 +644,21 @@ func (h *DatabasesHandler) handleCreate(c *fiber.Ctx) error {
 		})
 	}
 
+	// Recorded in the cluster (#1988), after the marker and only then reading
+	// the flag: a create that finds it off left a marker the primary's
+	// backfill lists. A failure keeps the marker, as the entry may still
+	// commit: a retry either finds the database (409) or, where the registry
+	// decides, creates it again and registers it.
+	if h.registry != nil && h.registry.DatabaseRegistryActive() {
+		if err := h.registry.RegisterDatabase(ctx, req.Name); err != nil {
+			h.logger.Warn().Err(err).Str("database", req.Name).Msg("Database marker written but recording it in the cluster failed or could not be confirmed")
+			c.Set(fiber.HeaderRetryAfter, "5")
+			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
+				"error": "Database create could not be confirmed in the cluster; retry (a retry answers 409 if it was created)",
+			})
+		}
+	}
+
 	h.logger.Info().Str("database", req.Name).Msg("Created database")
 
 	return c.Status(fiber.StatusCreated).JSON(DatabaseInfo{
@@ -505,10 +669,14 @@ func (h *DatabasesHandler) handleCreate(c *fiber.Ctx) error {
 }
 
 // forwardCreate forwards a create to the writer when this node does not
-// ingest. handled=false: create locally — no cluster, a node that ingests,
-// or a writer too old to accept it (cluster.ErrNoCapablePeer).
+// ingest, and to the primary when this node is a standby writer (#1985).
+// handled=false: create locally — no cluster, a node that may create
+// (forwardStandbyCreate), or, on a reader or compactor, a writer too old to
+// accept it (cluster.ErrNoCapablePeer).
 func (h *DatabasesHandler) forwardCreate(c *fiber.Ctx) (bool, error) {
 	switch WriteForwardDecision(h.router, c) {
+	case ForwardLocal:
+		return h.forwardStandbyCreate(c)
 	case ForwardAlreadyForwarded:
 		return true, RespondAlreadyForwarded(c)
 	case ForwardToPeer:
@@ -539,6 +707,116 @@ func (h *DatabasesHandler) forwardCreate(c *fiber.Ctx) (bool, error) {
 	return false, nil
 }
 
+// forwardStandbyCreate runs on a node that ingests. A standby writer of a
+// local-storage cluster forwards the create to the primary writer (#1985):
+// made here, the database would exist only on this node's disk, invisible to
+// the primary and the readers and deletable from nowhere. With no primary to
+// forward to (a failover window, a primary too old to accept it, a create
+// already forwarded here by a reader before this node lost the role), it is
+// refused with 503, never made here. A node that may create
+// (MayCreateDatabase: the primary, every writer in shared storage, a
+// standalone node) creates it itself, as before. handled=false: create
+// locally.
+func (h *DatabasesHandler) forwardStandbyCreate(c *fiber.Ctx) (bool, error) {
+	// One hop at most: a create a peer forwarded here is never sent on.
+	if h.router != nil && c.Get(ForwardedByHeader) == "" {
+		if node, ok := h.router.StandbyDatabaseCreateTarget(); ok {
+			// The router's lifetime, as forwardCreate (#1629).
+			fctx := h.router.Lifetime()
+			req, release, err := BuildHTTPRequest(c, fctx)
+			if err != nil {
+				h.logger.Error().Err(err).Msg("Failed to build database create request for forwarding")
+				return true, c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+					"error": "Failed to prepare request for forwarding",
+				})
+			}
+			defer release()
+			resp, err := h.router.ForwardWriteTo(fctx, node, req)
+			if err != nil {
+				return true, h.respondCreateForwardError(c, err)
+			}
+			return true, CopyResponse(c, resp)
+		}
+	}
+	if h.createAdmission != nil && !h.createAdmission.MayCreateDatabase() {
+		// At most once a minute: a client retrying through a failover window
+		// would otherwise log a line per attempt.
+		if logEvery(&lastCreateRefusedLog) {
+			h.logger.Warn().Bool("forwarded", c.Get(ForwardedByHeader) != "").
+				Msg("Database create refused: this node is not the primary writer and has no primary to forward it to (logged at most once a minute)")
+		}
+		c.Set(fiber.HeaderRetryAfter, "5")
+		return true, c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
+			"error": "Database not created: this node is not the primary writer and cannot reach one to forward it to; nothing was created, retry",
+		})
+	}
+	return false, nil
+}
+
+// forwardDelete sends a database delete that reached a node that is not the
+// primary writer to the primary (#1986), sent once and never retried
+// (Router.RouteDatabaseDelete). It is refused with 503, as before, when the
+// delete was already forwarded here (one hop at most: a node that lost the
+// role between the hops refuses rather than bouncing it), when no primary can
+// be addressed, or when the primary is too old to accept it.
+func (h *DatabasesHandler) forwardDelete(c *fiber.Ctx, name string) error {
+	role := h.coordinator.Role()
+	// retry: only for a delete already forwarded here, from a node whose view
+	// of the primary was a moment old. With no primary known, or one on an
+	// older build, the answer is the one older builds gave, without
+	// Retry-After: on a cluster that can never name a primary from here it
+	// would invite retrying for ever.
+	refuse := func(retry bool) error {
+		if logEvery(&lastDeleteRefusedLog) {
+			h.logger.Warn().Str("database", name).Str("role", role).
+				Msg("Database deletion rejected: this node is not the primary writer and did not forward it (logged at most once a minute)")
+		}
+		if retry {
+			c.Set(fiber.HeaderRetryAfter, "5")
+		}
+		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
+			"error": fmt.Sprintf("database delete rejected: node role %q is not primary writer; route to the primary writer", role),
+			"role":  role,
+		})
+	}
+	if c.Get(ForwardedByHeader) != "" {
+		return refuse(true)
+	}
+	if h.router == nil {
+		return refuse(false)
+	}
+	// The router's lifetime, as forwardCreate (#1629).
+	fctx := h.router.Lifetime()
+	req, release, err := BuildHTTPRequest(c, fctx)
+	if err != nil {
+		h.logger.Error().Err(err).Str("database", name).Msg("Failed to build database delete request for forwarding")
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+			"error": "Failed to prepare request for forwarding",
+		})
+	}
+	defer release()
+	resp, err := h.router.RouteDatabaseDelete(fctx, req)
+	switch {
+	case err == nil:
+		return CopyResponse(c, resp)
+	case errors.Is(err, cluster.ErrNoWriterAvailable), errors.Is(err, cluster.ErrNoCapablePeer):
+		return refuse(false)
+	case errors.Is(err, cluster.ErrWriteForwardUnavailable):
+		h.logger.Warn().Err(err).Str("database", name).Msg("Database delete could not be forwarded to the primary writer")
+		c.Set(fiber.HeaderRetryAfter, "5")
+		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
+			"error": "Database not deleted: the primary writer could not be reached; nothing was deleted, retry",
+		})
+	case errors.Is(err, cluster.ErrWriteForwardAmbiguous):
+		h.logger.Warn().Err(err).Str("database", name).Msg("Database delete forwarded to the primary writer got no answer")
+		return c.Status(fiber.StatusGatewayTimeout).JSON(fiber.Map{
+			"error": "Database delete forwarded to the primary writer got no answer; it may have been deleted (a retry answers 404 if so)",
+		})
+	}
+	h.logger.Error().Err(err).Str("database", name).Msg("Failed to route database delete request")
+	return HandleRoutingError(c, err)
+}
+
 // respondCreateForwardError answers a forwarded create that failed. The
 // statuses are a forwarded write's (respondWriteForwardError), the wording a
 // create's, and without the ingest-fence header: this is not an ingest
@@ -564,6 +842,18 @@ func (h *DatabasesHandler) respondCreateForwardError(c *fiber.Ctx, err error) er
 }
 
 var lastCreateNoCapableLog atomic.Int64
+
+// Refusals of a create on a standby writer (#1985) and of a delete on a node
+// that is not the primary writer (#1986), logged at most once a minute each.
+var lastCreateRefusedLog, lastDeleteRefusedLog atomic.Int64
+
+// logEvery reports whether a line rate-limited by last may be logged now, at
+// most once every noCapablePeerLogEvery, and claims the slot if so.
+func logEvery(last *atomic.Int64) bool {
+	now := time.Now().UnixNano()
+	prev := last.Load()
+	return now-prev >= int64(noCapablePeerLogEvery) && last.CompareAndSwap(prev, now)
+}
 
 // warnCreateNoCapableWriter logs, at most once a minute, that creates are
 // made locally because the writer does not accept them forwarded yet.
@@ -626,6 +916,9 @@ func (h *DatabasesHandler) handleGet(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 			"error": "Failed to check database",
 		})
+	}
+	if !exists {
+		exists = h.registeredAfterSync(ctx, name)
 	}
 
 	if !exists {
@@ -817,6 +1110,19 @@ func (h *DatabasesHandler) handleDelete(c *fiber.Ctx) error {
 			"error": "Cannot delete reserved database '" + name + "'",
 		})
 	}
+	// Only the primary writer deletes, as the row delete API and retention
+	// (#1094); any other node forwards the delete to it (#1986). Checked
+	// before the tier reservation, and whether or not tiering runs here: in a
+	// local-storage cluster without replication a writer's tiering is
+	// ungated, so BeginDatabaseDelete alone would admit a standby writer
+	// (#1599). And before the re-home block and the nested-warehouse check:
+	// a node that forwards holds no re-home block of its own, and the primary
+	// makes both checks itself. The checks above (delete.enabled, the name,
+	// confirm, reserved names and warehouse directories) run here first, from
+	// this node's configuration, and again on the primary.
+	if h.coordinator != nil && !h.coordinator.IsPrimaryWriter() {
+		return h.forwardDelete(c, name)
+	}
 	// Kept apart from a re-home job on a file of this database (#1825): the
 	// delete would remove the file the job is moving, or the files it writes,
 	// under it. Held for the whole delete, so no job begins meanwhile.
@@ -839,20 +1145,6 @@ func (h *DatabasesHandler) handleDelete(c *fiber.Ctx) error {
 				"error": "Cannot delete database '" + name + "': it contains the Iceberg warehouse '" + rel + "' (iceberg.warehouse); move the warehouse first",
 			})
 		}
-	}
-	// Refuse a node that is not the primary writer, as the row delete API and
-	// retention do (#1094). Checked before the tier reservation, and whether
-	// or not tiering runs here: in a local-storage cluster without
-	// replication a writer's tiering is ungated, so BeginDatabaseDelete alone
-	// would admit a standby writer (#1599).
-	if h.coordinator != nil && !h.coordinator.IsPrimaryWriter() {
-		role := h.coordinator.Role()
-		h.logger.Warn().Str("database", name).Str("role", role).
-			Msg("Database deletion rejected: this node is not the primary writer")
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
-			"error": fmt.Sprintf("database delete rejected: node role %q is not primary writer; route to the primary writer", role),
-			"role":  role,
-		})
 	}
 	if h.tieringManager != nil {
 		release, err := h.tieringManager.BeginDatabaseDelete()
@@ -1108,6 +1400,23 @@ func (h *DatabasesHandler) handleDelete(c *fiber.Ctx) error {
 		// the same name.
 		if err := h.fieldSchema.DeleteDatabase(ctx, name); err != nil {
 			h.logger.Warn().Err(err).Str("database", name).Msg("Failed to delete field schema anchors with the database")
+		}
+	}
+	if f, ok := h.flusher.(interface{ ForgetDatabase(string) }); ok && len(deleteErrors) == 0 {
+		// Column types remembered for the deleted database's measurements
+		// (#2013) must not apply to a new database of the same name.
+		f.ForgetDatabase(name)
+	}
+
+	// Out of the cluster registry (#1988) before the marker goes, as the
+	// manifest before storage: an entry that fails to go keeps the marker,
+	// and a retry finds the database and finishes. In the registry the
+	// database is gone from every node, a marker an earlier primary keeps
+	// included.
+	if len(deleteErrors) == 0 && h.registry != nil && h.registry.DatabaseRegistryActive() {
+		if err := h.registry.UnregisterDatabase(ctx, name); err != nil {
+			h.logger.Warn().Err(err).Str("database", name).Msg("Failed to remove the database from the cluster registry; its marker is kept, retry the delete")
+			deleteErrors = append(deleteErrors, "cluster database registry: "+err.Error())
 		}
 	}
 
@@ -1444,6 +1753,20 @@ func (h *DatabasesHandler) listDatabasesWithMeasurementCounts(ctx context.Contex
 		}
 	}
 
+	// Databases in the cluster registry (#1988): created on another node,
+	// or with no files yet. Before the visible filter, like every name.
+	if h.registry != nil {
+		for _, db := range h.registry.RegisteredDatabases() {
+			if storage.IsReservedRootDir(db) || h.isWarehouseDir(db) {
+				continue
+			}
+			if dbMeasurements[db] == nil {
+				dbMeasurements[db] = make(map[string]bool)
+			}
+			hasContent[db] = true
+		}
+	}
+
 	if visible != nil {
 		for db := range dbMeasurements {
 			if !visible(db) {
@@ -1632,6 +1955,18 @@ func databaseSpellingError(backend storage.Backend, name string) error {
 }
 
 func (h *DatabasesHandler) databaseExists(ctx context.Context, name string) (bool, error) {
+	// In a cluster the database registry answers first, from memory (#1988):
+	// a database registered with no files yet, on any node.
+	if h.registry != nil && h.registry.DatabaseRegistered(name) {
+		return true, nil
+	}
+	// Once the registry decides (storage per node, backfilled), a marker is
+	// not a database: an earlier primary's marker, left on its own disk by a
+	// delete that ran elsewhere, must not bring one back. The files still
+	// are: a database written by ingest has no marker and no entry.
+	if h.registry != nil && h.registry.DatabaseRegistryDecides() {
+		return h.databaseHasContent(ctx, name)
+	}
 	// Optimized: Check for database marker file directly instead of listing all databases.
 	// A database exists if it has a .arc-database marker file OR has any content.
 	//
@@ -1666,9 +2001,10 @@ var (
 //     directory, or no marker, file, cold-tier row or manifest entry (404);
 //   - any other error: the check itself failed (500).
 //
-// It looks only at this node: on a cluster that keeps data per node, a
-// database created through POST /api/v1/databases is a marker on the
-// writer's disk, which a reader or compactor does not see.
+// On a cluster with the database registry (#1988) a database created on
+// another node is found too; without it (a node on an older build in the
+// cluster), a database with no files is a marker on the writer's disk,
+// which a reader or compactor does not see.
 func (h *DatabasesHandler) CheckDatabase(ctx context.Context, name string) error {
 	if !isSafeStoragePathSegment(name) {
 		return ErrInvalidDatabaseName

@@ -528,13 +528,28 @@ func (c *Coordinator) sweepStagedObjects(ctx context.Context) {
 		c.logger.Debug().Err(err).Msg("Listing staged compaction objects failed")
 		return
 	}
+	// One barrier for the sweep, before the first candidate (#2015): a job
+	// cannot be staged after it for an object this old (the watcher stages
+	// nothing whose manifest CreatedAt is older than stagedObjectMaxAge, far
+	// below objectStagedSweepAge; this assumes clocks within hours of each
+	// other), and a stale view only keeps an object a job already ended.
+	synced := false
 	for _, o := range objects {
 		rest := strings.TrimPrefix(o.Path, raft.StagedCompactionRoot+"/")
 		job, _, found := strings.Cut(rest, "/")
 		if !found || job == "" || time.Since(o.LastModified) < objectStagedSweepAge {
 			continue
 		}
-		if err := c.SyncManifest(ctx); err != nil {
+		if !synced {
+			if err := c.SyncManifest(ctx); err != nil {
+				return
+			}
+			synced = true
+		}
+		// The sweep runs on the leader, whose view is live; one that lost
+		// leadership mid-sweep stops rather than trust a view that may stop
+		// advancing.
+		if !c.raftNode.IsLeader() {
 			return
 		}
 		if _, staged := c.raftNode.FSM().StagedCompactionByJob(job); staged {

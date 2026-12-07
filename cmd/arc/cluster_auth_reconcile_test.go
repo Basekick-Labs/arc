@@ -70,6 +70,10 @@ func TestBootReconcileWaitsForTheLeaderSync(t *testing.T) {
 	if fsm.reconciler == nil {
 		t.Error("no reconciler installed for snapshot installs")
 	}
+	// A freed token name may reconcile at once only from now on (#1987).
+	if !am.ClusterReconcileNowInstalled() {
+		t.Error("the freed-name reconcile was not installed after the boot reconcile")
+	}
 }
 
 // A node that never catches up never reconciles against its stale FSM.
@@ -90,6 +94,9 @@ func TestBootReconcileNeverRunsAgainstAStaleFSM(t *testing.T) {
 	}
 	if got := fsm.runs.Load(); got != 0 {
 		t.Fatalf("reconciled %d times without ever syncing with the leader", got)
+	}
+	if am.ClusterReconcileNowInstalled() {
+		t.Fatal("a freed token name could reconcile against a stale FSM (#1987)")
 	}
 }
 

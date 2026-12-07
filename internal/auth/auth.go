@@ -81,6 +81,10 @@ type TokenInfo struct {
 	// on every authentication.
 	NodeLocal bool   `json:"node_local,omitempty"`
 	NodeID    string `json:"node_id,omitempty"`
+	// Platform marks, in the admin list and get, the token auth.platform_token
+	// manages (#2028): the API refuses every write to it. Unset everywhere
+	// else, including on every authentication.
+	Platform bool `json:"platform,omitempty"`
 }
 
 // TokenFingerprint is the hex SHA-256 of a token's stored hash: what
@@ -131,6 +135,11 @@ const lastUsedBufferSize = 256
 
 // AuthManager handles API token authentication with SQLite storage
 type AuthManager struct {
+	// reconcileNow: SetClusterReconcileNow (#1987).
+	reconcileNow atomic.Pointer[clusterTokenReconcileNow]
+	// nodeLocalChanged: SetNodeLocalTokensChanged (#1992).
+	nodeLocalChanged atomic.Pointer[func()]
+
 	db           *sql.DB
 	dbPath       string
 	cacheTTL     time.Duration
@@ -189,6 +198,10 @@ type AuthManager struct {
 	// take it for read.
 	proposer   RaftProposer
 	proposerMu sync.RWMutex
+
+	// platformID is the arc-platform row's ID while auth.platform_token is
+	// set, 0 otherwise (#2028). See platformTokenID.
+	platformID atomic.Int64
 }
 
 // Logger returns the auth component logger.
@@ -883,6 +896,9 @@ func (am *AuthManager) insertToken(hash, prefix, name, description, permissions 
 // kept consistent across both paths for callers (Gemini #451 round-3
 // review).
 func (am *AuthManager) CreateToken(ctx context.Context, name, description, permissions string, expiresAt *time.Time) (string, error) {
+	if err := am.refuseReservedName(name); err != nil {
+		return "", err // #2028
+	}
 	token, err := generateToken()
 	if err != nil {
 		return "", fmt.Errorf("failed to generate token: %w", err)
@@ -904,7 +920,12 @@ func (am *AuthManager) CreateToken(ctx context.Context, name, description, permi
 	// node (including this one) and writes to local SQLite via the apply
 	// callback. The plaintext token value never lands in the Raft log —
 	// only the bcrypt hash and prefix. Returned to the caller out of band.
-	if am.getProposer() != nil {
+	if p := am.getProposer(); p != nil {
+		// A name a row the cluster does not manage holds here: the token
+		// would commit and never be usable on this node (#1987).
+		if err := am.localNameRefusal(p, name, 0); err != nil {
+			return "", err
+		}
 		var expiresAtNano int64
 		if expiresAt != nil {
 			expiresAtNano = expiresAt.UnixNano()
@@ -930,9 +951,15 @@ func (am *AuthManager) CreateToken(ctx context.Context, name, description, permi
 			// that refusal ErrNameConflict. Report it as the standalone path
 			// does.
 			if errors.Is(err, ErrNameConflict) {
+				if nerr := nodeLocalNameRefusal(p, name); nerr != nil {
+					return "", nerr // a node-local token on some node (#1992)
+				}
 				return "", errTokenNameExists(name)
 			}
 			return "", fmt.Errorf("create token: %w", err)
+		}
+		if err := am.confirmMaterialised(ctx, p, name, hash, true); err != nil {
+			return "", err
 		}
 		am.logger.Info().
 			Str("name", name).
@@ -1163,6 +1190,7 @@ func (am *AuthManager) ListTokens() ([]TokenInfo, error) {
 			Enabled:     enabled,
 		}
 		labeler.label(&info, &tokenWriteRow{id: id, name: name, hash: hash, createdAt: createdAt, enabled: enabled, marked: marked.Int64 == 1})
+		info.Platform = am.IsPlatformToken(id)
 		if permissions.Valid && permissions.String != "" {
 			info.Permissions = strings.Split(permissions.String, ",")
 		}
@@ -1246,6 +1274,7 @@ func (am *AuthManager) GetTokenByID(id int64) (*TokenInfo, error) {
 		CreatedAt:   createdAt,
 		Enabled:     enabled,
 		Fingerprint: tokenFingerprint(tokenHash),
+		Platform:    am.IsPlatformToken(id),
 	}
 	if permissions.Valid && permissions.String != "" {
 		info.Permissions = strings.Split(permissions.String, ",")
@@ -1280,7 +1309,9 @@ func errTokenNameExists(name string) error {
 
 // ErrTokenRevoked tags a rotate of a revoked token. Revocation is permanent:
 // no route re-enables a token, so a rotated secret could never authenticate.
-// The rotate handler maps it to 409. #1625.
+// The rotate handler maps it to 409. #1625. (The one re-enable is at start,
+// not through a route: ApplyPlatformToken restores the arc-platform row, with
+// the configured value, and the API cannot rotate that row. #2028.)
 var ErrTokenRevoked = errors.New("token is revoked")
 
 // errTokenRevoked is the error RotateToken returns for a revoked token.
@@ -1327,6 +1358,16 @@ func (am *AuthManager) UpdateToken(ctx context.Context, id int64, name, descript
 // round-3 review. On a cluster node a token the cluster does not manage is
 // updated in this node's SQLite only, when opts names this node (#1630).
 func (am *AuthManager) UpdateTokenScoped(ctx context.Context, id int64, name, description, permissions *string, expiresAt *time.Time, opts TokenWriteOptions) (TokenWriteResult, error) {
+	// #2028: the platform token takes no change at all, an empty one
+	// included; no other token may take its name.
+	if err := am.RefuseProtectedTokenWrite(id, "changed"); err != nil {
+		return TokenWriteResult{}, err
+	}
+	if name != nil {
+		if err := am.refuseReservedName(*name); err != nil {
+			return TokenWriteResult{}, err
+		}
+	}
 	// Cluster mode: propose via Raft with a ChangedFields list so the FSM
 	// applier knows which fields are "leave alone" vs "set to empty".
 	if p := am.getProposer(); p != nil {
@@ -1368,9 +1409,17 @@ func (am *AuthManager) UpdateTokenScoped(ctx context.Context, id int64, name, de
 		if len(changed) == 0 {
 			return t.result(), nil
 		}
+		if name != nil && *name != t.row.name {
+			if err := am.localNameRefusal(p, *name, id); err != nil {
+				return TokenWriteResult{}, err
+			}
+		}
 		payload.ChangedFields = changed
 		if err := am.proposeCommand(ctx, ProposalCommandUpdateToken, payload); err != nil {
 			if name != nil && errors.Is(err, ErrNameConflict) {
+				if nerr := nodeLocalNameRefusal(p, *name); nerr != nil {
+					return TokenWriteResult{}, nerr // #1992
+				}
 				return TokenWriteResult{}, errTokenNameExists(*name)
 			}
 			return TokenWriteResult{}, fmt.Errorf("update token: %w", err)
@@ -1497,6 +1546,10 @@ func (am *AuthManager) updateNodeLocalToken(p RaftProposer, t *tokenWriteTarget,
 	am.InvalidateCache()
 	am.tokenRowChanged(t.row.id)
 	am.logLocalWrite(t, "update")
+	if name != nil && *name != t.row.name {
+		am.reconcileFreed(t.row.name, 0)  // #1987: the ID stays this row's
+		am.NotifyNodeLocalTokensChanged() // #1992
+	}
 	return t.result(), nil
 }
 
@@ -1512,6 +1565,9 @@ func (am *AuthManager) DeleteToken(ctx context.Context, id int64) error {
 // node a token the cluster does not manage is deleted from this node's SQLite
 // only, when opts names this node (#1630).
 func (am *AuthManager) DeleteTokenScoped(ctx context.Context, id int64, opts TokenWriteOptions) (TokenWriteResult, error) {
+	if err := am.RefuseProtectedTokenWrite(id, "deleted"); err != nil {
+		return TokenWriteResult{}, err // #2028
+	}
 	if p := am.getProposer(); p != nil {
 		t, err := am.resolveTokenWrite(p, id, opts)
 		if err != nil {
@@ -1560,6 +1616,9 @@ func (am *AuthManager) RevokeToken(ctx context.Context, id int64) error {
 // opts names this node (#1630): it then stops authenticating here on the next
 // request, and keeps working on any other node that holds a copy.
 func (am *AuthManager) RevokeTokenScoped(ctx context.Context, id int64, opts TokenWriteOptions) (TokenWriteResult, error) {
+	if err := am.RefuseProtectedTokenWrite(id, "revoked"); err != nil {
+		return TokenWriteResult{}, err // #2028
+	}
 	if p := am.getProposer(); p != nil {
 		t, err := am.resolveTokenWrite(p, id, opts)
 		if err != nil {
@@ -1611,6 +1670,11 @@ func (am *AuthManager) RotateToken(ctx context.Context, id int64) (string, error
 // rotated in this node's SQLite only, when opts names this node (#1630): the
 // new value authenticates on this node only.
 func (am *AuthManager) RotateTokenScoped(ctx context.Context, id int64, opts TokenWriteOptions) (string, TokenWriteResult, error) {
+	// #2028: the host rotates the platform token by restarting with a new
+	// auth.platform_token, never through the API.
+	if err := am.RefuseProtectedTokenWrite(id, "rotated"); err != nil {
+		return "", TokenWriteResult{}, err
+	}
 	// Checked before a value is generated, in both modes: an unknown or
 	// revoked token is refused without the cost of a new secret. In cluster
 	// mode the FSM drops a rotate of an unknown ID and applies a rotate of a
@@ -1802,6 +1866,8 @@ func (am *AuthManager) ensureFirstToken(ctx context.Context, tokenValue, descrip
 	if am.getProposer() != nil {
 		payload := struct {
 			Token clusterTokenEntryWire `json:"token"`
+			// Exempt from the node-local name check (#1992): see raft.CreateTokenPayload.
+			ExemptNodeLocal bool `json:"exempt_node_local,omitempty"`
 		}{
 			Token: clusterTokenEntryWire{
 				Name:              "admin",
@@ -1812,6 +1878,7 @@ func (am *AuthManager) ensureFirstToken(ctx context.Context, tokenValue, descrip
 				CreatedAtUnixNano: time.Now().UnixNano(),
 				Enabled:           true,
 			},
+			ExemptNodeLocal: true,
 		}
 		// Cluster bootstrap can race a Raft leader-flap window: WaitForLeader
 		// in main.go observed an election, but by the time we ship the
@@ -1830,6 +1897,9 @@ func (am *AuthManager) ensureFirstToken(ctx context.Context, tokenValue, descrip
 		for attempt := 0; attempt < maxAttempts; attempt++ {
 			err = am.proposeCommand(ctx, ProposalCommandCreateToken, payload)
 			if err == nil {
+				// Reported, not withdrawn: the secret works on every node
+				// but one where a local row holds the name or ID (#1987).
+				_ = am.confirmMaterialised(ctx, am.getProposer(), "admin", hash, false)
 				return tokenValue, nil
 			}
 			if strings.Contains(err.Error(), "already exists") {
@@ -1854,11 +1924,26 @@ func (am *AuthManager) ensureFirstToken(ctx context.Context, tokenValue, descrip
 	// Standalone / OSS: direct SQLite path.
 	// Use a single atomic statement: INSERT only if the table is empty.
 	// This eliminates the COUNT→INSERT race when multiple nodes start simultaneously.
-	result, err := am.db.Exec(`
+	//
+	// While auth.platform_token is set, the platform row does not count
+	// (#2028): it is the host's credential, not the customer's first token,
+	// so a fresh instance with both settings installs both. With the setting
+	// off, a leftover arc-platform row counts like any other token.
+	query := `
 		INSERT OR IGNORE INTO api_tokens (name, token_hash, token_prefix, description, permissions)
 		SELECT 'admin', ?, ?, ?, 'read,write,delete,admin'
 		WHERE NOT EXISTS (SELECT 1 FROM api_tokens)
-	`, hash, prefix, description)
+	`
+	args := []interface{}{hash, prefix, description}
+	if pid := am.platformTokenID(); pid != 0 {
+		query = `
+		INSERT OR IGNORE INTO api_tokens (name, token_hash, token_prefix, description, permissions)
+		SELECT 'admin', ?, ?, ?, 'read,write,delete,admin'
+		WHERE NOT EXISTS (SELECT 1 FROM api_tokens WHERE id <> ?)
+	`
+		args = append(args, pid)
+	}
+	result, err := am.db.Exec(query, args...)
 	if err != nil {
 		return "", fmt.Errorf("failed to create initial token: %w", err)
 	}
@@ -1879,6 +1964,11 @@ func (am *AuthManager) ensureFirstToken(ctx context.Context, tokenValue, descrip
 // abort cleanly when the process is being torn down — relevant when
 // the Raft cluster never achieves leader election (Gemini #451 review).
 func (am *AuthManager) EnsureInitialToken(ctx context.Context) (string, error) {
+	// With auth.platform_token set the host already holds a credential, so
+	// no random token is minted and nothing needs printing (#2028).
+	if am.PlatformTokenConfigured() {
+		return "", nil
+	}
 	token, err := generateToken()
 	if err != nil {
 		return "", fmt.Errorf("failed to generate token: %w", err)
@@ -1899,8 +1989,17 @@ func (am *AuthManager) EnsureInitialToken(ctx context.Context) (string, error) {
 // The context bounds the cluster-mode Raft proposal wait. Gemini #451
 // round-3 review.
 func (am *AuthManager) CreateTokenWithValue(ctx context.Context, tokenValue, name, description, permissions string, expiresAt *time.Time) (string, error) {
+	return am.createTokenWithValue(ctx, tokenValue, name, description, permissions, expiresAt, false)
+}
+
+// createTokenWithValue is CreateTokenWithValue; exemptNodeLocal skips the
+// cluster's node-local name check (#1992), for the recovery token only.
+func (am *AuthManager) createTokenWithValue(ctx context.Context, tokenValue, name, description, permissions string, expiresAt *time.Time, exemptNodeLocal bool) (string, error) {
 	if len(tokenValue) < 32 {
 		return "", fmt.Errorf("bootstrap token must be at least 32 characters long")
+	}
+	if err := am.refuseReservedName(name); err != nil {
+		return "", err // #2028
 	}
 
 	hash, err := am.hashToken(tokenValue)
@@ -1912,13 +2011,19 @@ func (am *AuthManager) CreateTokenWithValue(ctx context.Context, tokenValue, nam
 	permissions = storePermissions(permissions)
 
 	// Cluster mode: propose via Raft — same shape as CreateToken.
-	if am.getProposer() != nil {
+	if p := am.getProposer(); p != nil {
+		// The recovery token (its only caller) is neither refused nor
+		// withdrawn for a local row here (#1987): an operator recovering
+		// access needs it on the nodes where it works, and is told below
+		// when this is not one of them.
 		var expiresAtNano int64
 		if expiresAt != nil {
 			expiresAtNano = expiresAt.UnixNano()
 		}
 		payload := struct {
 			Token clusterTokenEntryWire `json:"token"`
+			// Exempt from the node-local name check (#1992): see raft.CreateTokenPayload.
+			ExemptNodeLocal bool `json:"exempt_node_local,omitempty"`
 		}{
 			Token: clusterTokenEntryWire{
 				Name:              name,
@@ -1930,10 +2035,12 @@ func (am *AuthManager) CreateTokenWithValue(ctx context.Context, tokenValue, nam
 				ExpiresAtUnixNano: expiresAtNano,
 				Enabled:           true,
 			},
+			ExemptNodeLocal: exemptNodeLocal,
 		}
 		if err := am.proposeCommand(ctx, ProposalCommandCreateToken, payload); err != nil {
 			return "", fmt.Errorf("create token with value: %w", err)
 		}
+		_ = am.confirmMaterialised(ctx, p, name, hash, false)
 		am.logger.Info().
 			Str("name", name).
 			Str("permissions", permissions).
@@ -1987,7 +2094,7 @@ func (am *AuthManager) ForceAddRecoveryToken(ctx context.Context, tokenValue str
 
 	am.logger.Warn().Msg("ARC_AUTH_FORCE_BOOTSTRAP=true: adding recovery admin token (existing tokens preserved)")
 
-	token, err := am.CreateTokenWithValue(ctx, tokenValue, recoveryTokenName, "Recovery admin token added via ARC_AUTH_FORCE_BOOTSTRAP", "read,write,delete,admin", nil)
+	token, err := am.createTokenWithValue(ctx, tokenValue, recoveryTokenName, "Recovery admin token added via ARC_AUTH_FORCE_BOOTSTRAP", "read,write,delete,admin", nil, true)
 	if err != nil {
 		if strings.Contains(err.Error(), "already exists") {
 			am.explainExistingRecoveryToken(tokenValue)

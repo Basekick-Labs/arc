@@ -528,6 +528,9 @@ func TestArrowToIceberg(t *testing.T) {
 		// Arc's `time`: UTC-adjusted timestamp MUST become timestamptz, not timestamp.
 		{"timestamp_utc", arrow.FixedWidthTypes.Timestamp_us, iceberg.PrimitiveTypes.TimestampTz},
 		{"timestamp_naive", &arrow.TimestampType{Unit: arrow.Microsecond}, iceberg.PrimitiveTypes.Timestamp},
+		// A DATE column in a measurement failed the whole export (#2013).
+		{"date32", arrow.FixedWidthTypes.Date32, iceberg.PrimitiveTypes.Date},
+		{"decimal", &arrow.Decimal128Type{Precision: 15, Scale: 2}, iceberg.DecimalTypeOf(15, 2)},
 	}
 	for _, tt := range tests {
 		got, err := arrowToIceberg(tt.in)

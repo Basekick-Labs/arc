@@ -152,7 +152,9 @@ func TestArrowTypeName_NilIsSentinelNotPanic(t *testing.T) {
 // payload is opaque. If someone adds a typed name without a matching
 // encoder case, this fails.
 func TestArrowTypeName_NoTypedNameWithoutEncoderCase(t *testing.T) {
-	// Types encodeColumn handles with a typed (non-string) encoding.
+	// Types encodeColumn handles with a typed (non-string) encoding. The
+	// JSON encoder (appendValue) must have the same set, since the names
+	// are shared: TestJSONKindPerArrowType_1967 checks that side.
 	typedOK := map[string]bool{
 		"int8": true, "int16": true, "int32": true, "int64": true,
 		"uint8": true, "uint16": true, "uint32": true, "uint64": true,
@@ -162,7 +164,9 @@ func TestArrowTypeName_NoTypedNameWithoutEncoderCase(t *testing.T) {
 		// String-family types are genuinely strings on the wire, so a
 		// string-shaped name is honest for them.
 		"utf8": true, "large_utf8": true, "binary": true, "large_binary": true,
-		// null carries no values at all.
+		// null carries no values at all. This list checks names only: that
+		// a null column's values really go out as nil/null on both wires
+		// is pinned by TestNullTypeColumn{JSON,Msgpack}_1970.
 		"null": true,
 	}
 	// Names that self-describe as opaque.
@@ -196,7 +200,7 @@ func TestArrowTypeName_NoTypedNameWithoutEncoderCase(t *testing.T) {
 	for _, dt := range all {
 		name := arrowTypeName(dt)
 		if !typedOK[name] && !opaque(name) {
-			t.Errorf("arrowTypeName(%s) = %q: a typed-looking name with no encodeColumn case — "+
+			t.Errorf("arrowTypeName(%s) = %q: a typed-looking name with no encodeColumn/appendValue case — "+
 				"values would ship as strings under a numeric-looking type. Use string_encoded, "+
 				"or add the encoder case.", dt, name)
 		}

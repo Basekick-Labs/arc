@@ -360,9 +360,9 @@ type Target struct {
 const DefaultOperationTimeout = 2 * time.Hour
 
 // destinationProbeTimeout bounds the destination operations whose payload is
-// small and fixed: the reachability probe, the manifest and config writes, and
+// small and fixed: the reachability probe, the manifest and config writes,
 // every metadata read the manager makes (listings, manifest reads, existence
-// checks).
+// checks), and the compensating delete after a failed backup write (#1110).
 //
 // It is NOT applied to a bulk data copy. A multi-gigabyte Parquet file over a
 // slow link legitimately takes longer than any constant that would also be a

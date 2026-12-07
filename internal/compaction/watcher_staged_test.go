@@ -31,6 +31,16 @@ type fakeCommitter struct {
 	// afterStage: the status once a stage applies (a commit by an earlier
 	// run of this job).
 	afterStage *StagedStatus
+	// free: StagedFree's answer; nil is plenty.
+	free *int
+	// lagCommit: a commit applies on the leader only; this node's view
+	// takes it at its next SyncManifest (#2015).
+	lagCommit bool
+	lagged    *StagedStatus
+	// unlink: InputUnlink's answer per path (absent: DeleteHere); every
+	// question is recorded in asked.
+	unlink map[string]InputUnlinkDecision
+	asked  []string
 }
 
 func (f *fakeCommitter) Stage(_ context.Context, job StagedJob) (StagedOutcome, error) {
@@ -45,6 +55,13 @@ func (f *fakeCommitter) Stage(_ context.Context, job StagedJob) (StagedOutcome, 
 }
 func (f *fakeCommitter) Commit(_ context.Context, job StagedJob) (StagedOutcome, error) {
 	f.calls = append(f.calls, "commit "+job.JobID)
+	if (f.commitOut == StagedOK || f.commitOut == StagedCommitted) && f.lagCommit {
+		f.lagged = &StagedStatus{Committed: true, Finalizing: job.Object}
+		for _, in := range job.Inputs {
+			delete(f.registered, in.Path)
+		}
+		return f.commitOut, nil
+	}
 	if f.commitOut == StagedOK || f.commitOut == StagedCommitted {
 		f.status = StagedStatus{Committed: true, Finalizing: job.Object}
 		for _, in := range job.Inputs {
@@ -58,10 +75,19 @@ func (f *fakeCommitter) Abort(_ context.Context, job, reason string) error {
 	f.status.Staged = false
 	return nil
 }
-func (f *fakeCommitter) Status(StagedJob) StagedStatus      { return f.status }
-func (f *fakeCommitter) SyncManifest(context.Context) error { return f.syncErr }
-func (f *fakeCommitter) Registered(p string) bool           { return f.registered[p] }
-func (f *fakeCommitter) HoldsRegistration(p string) bool    { return f.held[p] }
+func (f *fakeCommitter) Status(StagedJob) StagedStatus { return f.status }
+func (f *fakeCommitter) SyncManifest(context.Context) error {
+	if f.syncErr == nil && f.lagged != nil {
+		f.status, f.lagged = *f.lagged, nil
+	}
+	return f.syncErr
+}
+func (f *fakeCommitter) Registered(p string) bool        { return f.registered[p] }
+func (f *fakeCommitter) HoldsRegistration(p string) bool { return f.held[p] }
+func (f *fakeCommitter) InputUnlink(_ context.Context, p string) InputUnlinkDecision {
+	f.asked = append(f.asked, p)
+	return f.unlink[p]
+}
 func (f *fakeCommitter) Adopt(ctx context.Context, job StagedJob) error {
 	f.calls = append(f.calls, "adopt "+job.JobID)
 	if f.adoptErr != nil {
@@ -71,6 +97,13 @@ func (f *fakeCommitter) Adopt(ctx context.Context, job StagedJob) error {
 }
 func (f *fakeCommitter) ForcePull(job StagedJob) { f.calls = append(f.calls, "forcepull "+job.JobID) }
 func (f *fakeCommitter) OwnStaged() []string     { return f.own }
+func (f *fakeCommitter) WakeFinisher()           { f.calls = append(f.calls, "wake") }
+func (f *fakeCommitter) StagedFree() int {
+	if f.free == nil {
+		return 1 << 20
+	}
+	return *f.free
+}
 
 type stagedRig struct {
 	t         *testing.T
@@ -277,12 +310,20 @@ func TestStagedJobWaits(t *testing.T) {
 	if !r.manifestKept() || !r.exists(r.job.StagedKey) || r.calls() != "stage "+stagedJob+"|stage "+stagedJob+"|commit "+stagedJob {
 		t.Fatalf("calls %s", r.calls())
 	}
-	// A deferred stage under a pause is not retried: the job ends.
+	// A job the cluster never staged waits out a pause (#2011): nothing of
+	// it is in the cluster for a restore to strand, and ending it would cost
+	// a barrier per job of a large backlog. It stages once the pause ends.
 	r2 := newStagedRig(t)
 	r2.paused = true
 	r2.poll()
-	if r2.manifestKept() || strings.Contains(r2.calls(), "stage") {
+	if !r2.manifestKept() || !r2.exists(r2.job.StagedKey) || strings.Contains(r2.calls(), "stage") {
 		t.Fatalf("paused: %s", r2.calls())
+	}
+	r2.paused = false
+	r2.fc.stageOut = StagedOK
+	r2.poll()
+	if r2.calls() != "stage "+stagedJob {
+		t.Fatalf("after the pause: %s", r2.calls())
 	}
 }
 
@@ -402,10 +443,14 @@ func TestStagedEndRemovesInputsOthersRemoved(t *testing.T) {
 	if r.exists(r.job.Inputs[0].Path) || !r.exists(r.job.Inputs[1].Path) || r.manifestKept() {
 		t.Fatalf("input a %v, b %v, manifest %v", r.exists(r.job.Inputs[0].Path), r.exists(r.job.Inputs[1].Path), r.manifestKept())
 	}
-	// Not caught up with the manifest: nothing removed, retried.
+	// Not caught up with the manifest: nothing removed, retried. (The
+	// backlog's dead-job check is held off, so the job reaches the refused
+	// stage and endStaged's own barrier; a job the pass finds dead ends on
+	// the pass's barrier instead, TestBacklogDropsDeadJobsOnThePassBarrier.)
 	r2 := newStagedRig(t)
 	delete(r2.fc.registered, r2.job.Inputs[0].Path)
 	r2.fc.stageOut = StagedRefused
+	r2.w.lastBacklogInputCheck = time.Now()
 	calls := 0
 	r2.fc.syncErr = nil
 	r2.w.cfg.Staged = &syncFailsAfter{fakeCommitter: r2.fc, n: 1, calls: &calls}

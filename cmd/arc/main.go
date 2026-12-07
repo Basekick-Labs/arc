@@ -1065,17 +1065,24 @@ func main() {
 	// lists data files: the registry is what keeps compaction, DELETE and
 	// retention off a job's files and tells reads which side of a swap to
 	// leave out. A journal that cannot be read stops the start: guessing
-	// would let compaction merge a file with the files replacing it. The
+	// would let compaction merge a file with the files replacing it. A
+	// bucket that does not exist yet is not that: nothing writes the journal
+	// on an object store, and Seed reads a missing one as empty (#2004; see
+	// Seed for why that is safe). The
 	// jobs are taken up further down (rehomeHandler.Recover).
 	rehomeRegistry := rehome.NewRegistry(storageBackend)
 	// A few tries: on an object store this is one LIST of a prefix that is
 	// empty on every deployment today, and a blip must not stop the start.
+	// A missing bucket is not a blip and needs no retry: Seed accepts it.
 	var seedErr error
 	for try := 0; try < 5; try++ {
 		if try > 0 {
 			time.Sleep(time.Duration(try) * time.Second)
 		}
 		if seedErr = rehomeRegistry.Seed(context.Background()); seedErr == nil {
+			if rehomeRegistry.StoreMissing() {
+				log.Info().Msg("The storage bucket does not exist yet, so there are no re-home jobs to take up; the first write creates it on stores that allow that, and fails on stores that do not")
+			}
 			for _, s := range rehomeRegistry.ReplacedSkipped() {
 				log.Warn().Str("record", s).Msg("A waived re-home job's record under _rehome/replaced cannot be used and is left where it is; the Iceberg export's commit of that job's old file is not tied to its new files (#1845)")
 			}
@@ -1860,7 +1867,28 @@ func main() {
 			log.Warn().Err(err).Str("path", cfg.Auth.DBPath).Msg("Failed to set database file permissions")
 		}
 
+		// auth.platform_token (#2028): the managed host's admin credential,
+		// applied at every start before the first-run bootstrap (so the
+		// bootstrap does not count it as an existing token) and before any
+		// route is registered (so its protection is on from the first
+		// request). Standalone only: config refuses it with cluster.enabled.
+		// Fatal on failure: the setting exists so the host always has a
+		// working credential, and with it set no first-run token is
+		// generated either, so starting without it would leave an instance
+		// the host cannot reach. The value is never logged.
+		if cfg.Auth.PlatformToken != "" {
+			applyCtx, cancelApply := context.WithTimeout(context.Background(), 30*time.Second)
+			_, err := authManager.ApplyPlatformToken(applyCtx, cfg.Auth.PlatformToken)
+			cancelApply()
+			if err != nil {
+				log.Fatal().Err(err).Msg("Failed to apply auth.platform_token; not starting without the platform admin token")
+			}
+		}
+
 		// Create initial admin token on first run.
+		// With auth.platform_token set, EnsureInitialToken generates nothing
+		// (the host has its credential); a configured bootstrap token is
+		// still installed on a database with no other token.
 		// ARC_AUTH_BOOTSTRAP_TOKEN: use a known token value instead of generating a random one.
 		// ARC_AUTH_FORCE_BOOTSTRAP: add a recovery admin token without removing existing tokens (recovery path).
 		//
@@ -2280,16 +2308,12 @@ func main() {
 		if err != nil {
 			log.Warn().Err(err).Msg("Failed to initialize telemetry (continuing without it)")
 		} else {
-			telemetryCollector.Start()
+			// Started below, once the Iceberg export is decided, with the
+			// features this node runs (telemetryFeatures).
 			shutdownCoordinator.RegisterHook("telemetry", func(ctx context.Context) error {
 				telemetryCollector.Stop()
 				return nil
 			}, shutdown.PriorityTelemetry)
-
-			log.Info().
-				Str("instance_id", telemetryCollector.GetInstanceID()).
-				Dur("interval", time.Duration(cfg.Telemetry.IntervalSeconds)*time.Second).
-				Msg("Telemetry enabled")
 		}
 	} else {
 		log.Info().Msg("Telemetry is DISABLED (opt-out via ARC_TELEMETRY_ENABLED=false)")
@@ -2494,6 +2518,8 @@ func main() {
 								watcher.SetStagedSettled(compactionManager.MeasurementCompacted)
 								compactionManager.SetStagedCommit(clusterCoordinator.StagedCompactionMode,
 									clusterCoordinator.CompactionInputLookup, watcher.LocallyStagedInput)
+								compactionManager.SetStagedBacklog(watcher.StagedBacklog, watcher.StagedWaiting)
+								compactionManager.SetStagedDeadDropped(watcher.StagedDeadDropped)
 								// Crash recovery un-registers an output before
 								// it removes it from storage (#1811).
 								compactionManager.SetOutputRetractor(watcher.RetractOutput)
@@ -2675,6 +2701,11 @@ func main() {
 								if proposer != nil {
 									authManager.SetRaftProposer(proposer)
 									log.Info().Msg("Cluster auth state replication enabled — token writes now propagate via Raft")
+									// This node's node-local token names are published to
+									// the cluster, so no node issues a token under one
+									// (#1992).
+									clusterCoordinator.SetLocalTokenLister(nodeLocalTokenLister(authManager))
+									authManager.SetNodeLocalTokensChanged(clusterCoordinator.NudgeNodeLocalTokens)
 
 									// Phase A: NOW run the deferred bootstrap.
 									// The proposer is wired, the FSM has its
@@ -4248,6 +4279,7 @@ func main() {
 	// staging — see NewDeleteHandler below.)
 	importHandler := api.NewImportHandler(logger.Get("import"))
 	importHandler.SetArrowBuffer(arrowBuffer)
+	importHandler.SetClusterMode(cfg.Cluster.Enabled)
 	// Import write slots (#1429): set before the import routes serve, after
 	// the licence pinned GOMAXPROCS (the auto value reads it).
 	importSlots := api.ConfigureImports(cfg.Ingest.ImportWriteConcurrency,
@@ -4521,6 +4553,18 @@ func main() {
 					// Register governance API handler
 					governanceHandler := api.NewGovernanceHandler(governanceManager, authManager, licenseClient, logger.Get("governance-api"))
 					governanceHandler.RegisterRoutes(server.GetApp())
+
+					// #2028: the API refuses a new policy on the platform
+					// token, but one already on its ID (a row adopted by
+					// name, a restored database) still throttles the host's
+					// queries. Said once at start; deleting it stays allowed.
+					if authManager != nil && authManager.PlatformTokenConfigured() {
+						pid := authManager.PlatformTokenID()
+						if p, perr := governanceManager.GetPolicy(context.Background(), pid); perr == nil && p != nil {
+							log.Warn().Int64("token_id", pid).
+								Msgf("A query governance policy applies to the platform token (auth.platform_token) and limits its queries; delete it with DELETE /api/v1/governance/policies/%d if that is not intended", pid)
+						}
+					}
 
 					log.Info().
 						Bool("enabled", true).
@@ -4891,9 +4935,18 @@ func main() {
 		// every cold object under the database and the database's manifest
 		// entries for every node (#1599).
 		databasesHandler.SetCoordinator(clusterCoordinator)
+		// A node that ingests creates a database itself only if it may: a
+		// standby writer forwards it to the primary or refuses it (#1985).
+		databasesHandler.SetCreateAdmission(clusterCoordinator)
+		// Database existence in the cluster state (#1988): every node finds a
+		// database with no files yet, and the primary writer backfills the
+		// registry once from its own markers.
+		databasesHandler.SetDatabaseRegistry(clusterCoordinator)
+		clusterCoordinator.SetLocalDatabaseLister(databasesHandler.LocalMarkedDatabases)
 		// The listings forward from a node that cannot serve queries, as the
 		// query routes do; a create, from a node that does not ingest, to
-		// the writer.
+		// the writer; a delete, from any node but the primary writer, to it
+		// (#1986).
 		if router := clusterCoordinator.GetRouter(); router != nil {
 			databasesHandler.SetRouter(router)
 		}
@@ -6201,6 +6254,7 @@ func main() {
 	// tables (#939), so the export must see the cold tier from its first pass. Exporting without
 	// it would drop every migrated file from the tables, so an unavailable cold tier keeps the
 	// export from starting and the tables keep their last snapshot.
+	var icebergExportStarted bool // reported by telemetry
 	if icebergStart != nil {
 		startExport := true
 		if cfg.TieredStorage.Enabled && cfg.TieredStorage.Cold.Enabled {
@@ -6227,6 +6281,7 @@ func main() {
 		}
 		if startExport {
 			icebergStart()
+			icebergExportStarted = true
 		} else {
 			rehomeHandler.SetExportNotStarted("the Iceberg export is not started on this node: tiered_storage.cold is enabled and the export cannot track the cold tier (the server log has the reason)")
 		}
@@ -6238,6 +6293,18 @@ func main() {
 		rehomeHandler.SetTiering(tieringManager)
 	}
 	rehomeHandler.Wired()
+
+	// Telemetry starts here, once the Iceberg export above is decided: the
+	// first report says whether it started on this node, and a node that
+	// exits earlier on a bad configuration reports nothing.
+	if telemetryCollector != nil {
+		telemetryCollector.SetFeatures(telemetryFeatures(cfg, icebergExportStarted, clusterCoordinator != nil))
+		telemetryCollector.Start()
+		log.Info().
+			Str("instance_id", telemetryCollector.GetInstanceID()).
+			Dur("interval", time.Duration(cfg.Telemetry.IntervalSeconds)*time.Second).
+			Msg("Telemetry enabled")
+	}
 	// A node whose cold tier is configured and not running (no licence, or
 	// cold storage unreachable at start) would refuse every job's published
 	// step, holding each for 15 minutes before it reverts (#1869): it does not

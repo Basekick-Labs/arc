@@ -2,6 +2,326 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Feature: `auth.platform_token`, an admin token the API cannot change, for managed standalone instances ([#2028](https://github.com/Basekick-Labs/arc/issues/2028))
+
+**Who is affected:** hosts that run standalone Arc instances for others and must keep their own admin credential to each one, for health checks, restarts, credential rotation and restores. Without the new setting nothing changes, except that `401`s from `/api/v1/auth/verify` are now counted (below).
+
+`ARC_AUTH_PLATFORM_TOKEN` (`auth.platform_token`) installs an admin token named `arc-platform` and keeps it out of reach of the API:
+
+- **Set at every start, by name.** If a token named `arc-platform` exists, it is given the configured value; otherwise one is created. A start with the same value writes nothing. A start with a new value replaces the old one, which then gets `401`: this is how the host rotates it, and how an instance started from a copy of another's auth database (a restored snapshot) stops accepting the source's value. Each start also makes the token admin (`read,write,delete,admin`), enabled and non-expiring again, keeps its ID, and removes any team memberships it has. Any other enabled token that holds the same value, typically the first admin token from an `auth.bootstrap_token` with that value, is disabled, with a warning naming it: as an ordinary token it could otherwise be given an expiry or lower permissions through the API, and the value would stop working.
+- **Refused to every write through the API**, whichever token makes the request (the platform token itself, a customer's admin token, or `arc-recovery`), with `403` and a message naming `auth.platform_token`:
+  - `DELETE`, `PATCH` (any body, an empty or malformed one included), `rotate` and `revoke` on `/api/v1/auth/tokens/<id>`;
+  - adding it to or removing it from a team (`/api/v1/auth/tokens/<id>/teams`);
+  - creating a token named `arc-platform`, or renaming one to it (compared case-insensitively, ignoring surrounding spaces; this is not a check for every lookalike, so identify the token by `"platform": true` or its ID, not by its name, and a start warns about an existing token whose name differs only by case or spaces);
+  - creating or updating a query governance policy for it (`/api/v1/governance/policies`; without the governance licence these routes answer the licence's `403` first). Deleting one is still allowed, and a start warns when a policy applies to the token, for example one carried over in a restored database;
+  - restoring the configuration file (`POST /api/v1/backup/restore` with `restore_config: true`): on a managed instance the configuration belongs to the host. Data and metadata restores are allowed, and the next start applies the token again to a restored auth database.
+
+  The token is still listed by `GET /api/v1/auth/tokens`, with `"platform": true` and no value, as for any token.
+- **Not a customer token for the first start.** It does not count as "the auth database already has tokens", so a fresh instance with `auth.bootstrap_token` also set installs both. With the setting on, Arc never generates a random first admin token or prints its banner: the host already has its credential.
+- **Unset, nothing changes.** Removing the setting leaves the `arc-platform` token in place as an ordinary token: it can then be changed or deleted, it counts as an existing token for the first start, and its name is no longer reserved.
+- **Standalone and environment only.** Arc refuses to start with the setting and `cluster.enabled = true`, and refuses `platform_token` in `arc.toml`, as it refuses `edge_sync` credentials there: the file is copied into backups. It also refuses a value shorter than 32 characters (after surrounding whitespace, such as a mounted file's trailing newline, is removed, with a warning), and a value equal to `auth.bootstrap_token`. Use a random value (`openssl rand -hex 32`). If the token cannot be written at start, Arc stops instead of running without it. The value is never logged, and the load warning shows `(not shown)`.
+
+`GET /api/v1/auth/verify` stays public. A guessed token gets the same `401` from it as from every protected route, at the same cost (an indexed lookup, plus a hash check of each token stored before December 2025), so a token in front of it would add nothing; guessing a 32-byte random token is not feasible. Its `401`s now count in `auth_failures_total` (`/api/v1/metrics`) as every other route's do; before, they were not counted.
+
+## Fix: a staged compaction that ends without a commit leaves a re-home source, a DELETE's old file and another compaction's input to the jobs that hold them ([#2022](https://github.com/Basekick-Labs/arc/issues/2022), [#2024](https://github.com/Basekick-Labs/arc/issues/2024))
+
+**Who is affected:** clusters on local storage with replication, once compaction commit is on (the cluster turns it on when every node supports it), with file re-home in use, row `DELETE`s running while compaction jobs wait or are refused, or compaction jobs waiting on a node other than the one compacting.
+
+A compaction job that ends without a commit removes this node's copy of each input the cluster manifest no longer lists. It removed it at once, past two holds the cluster keeps on exactly such files:
+
+- **A re-home job's source.** A job waiting for a staging slot (#2011) can list a file a re-home job then takes (re-home refuses only files the cluster has staged). At the latch the waiting job can no longer stage, and dropping it unlinked the source while queries that started before the latch could still be reading it, and while the reads of a node that records the job still counted it. With the default `compaction.refuse_misfiled_inputs = true` this takes a daily job over a file filed in another hour of its day.
+- **A `DELETE` rewrite's old file.** A row `DELETE` replaces a file by a rewrite of it; this node keeps the old file until the rewrite has reached it, or its reads miss every row the `DELETE` kept. A compaction job over that file (waiting, or staged, whose commit the rewrite then refused) unlinked it at once when it ended, and until the rewrite arrived this node's queries returned none of those rows.
+
+Now the job leaves a re-home job's source to the job, which unlinks it once this node's reads from before its latch end, and hands a `DELETE` rewrite's old file to the delete workers, which keep it until the rewrite lands (a restart re-derives that wait from the stale-local journal, as it already did). Every other input (but the one below) is removed by the job as before, before its record, so a failed removal is still retried. A compaction job is also no longer written over a file a re-home job owns; the cluster refused to stage one already. The `DELETE` case needs `cluster.replication_catchup_enabled` (the stale-local journal), as the `DELETE` wait itself does.
+
+The same holds for an input another compaction job took ([#2024](https://github.com/Basekick-Labs/arc/issues/2024)): a job waiting on one node can list files that a compactor elsewhere compacts first (after the compactor role moves to another node, or on a cluster of standalone nodes, which all compact). A node that holds a staged copy of that job's output counts the input in its reads until the output is moved into place, and its delete workers keep the input until then (at most about 5 s); the ended job removed it at once, leaving that node's queries without the input's rows for that time. Now the ended job leaves it to the delete workers while they wait, and removes it itself once they would not. Like the `DELETE` case, this needs the stale-local journal.
+
+## Fix: DECIMAL values round correctly when converted to float64 ([#2014](https://github.com/Basekick-Labs/arc/issues/2014))
+
+A `DECIMAL` value with a fractional part is returned as the `float64` nearest to it. Before, some values came back one unit in the last place off: `SELECT 22225.35::DECIMAL(38,2)` answered `22225.350000000002` on `/api/v1/query`, `/api/v1/query/arrow`, `/api/v1/query/msgpack` and Flight SQL, and the Parquet import stored a `DECIMAL` column without an `ingest.decimal_columns` spec the same way. The conversion multiplied the unscaled value by a floating-point power-of-ten reciprocal, which is not correctly rounded; it now divides by the exact power of ten when the unscaled value's magnitude is below 2^53 and the scale at most 22, and otherwise parses the exact decimal text. `DECIMAL` columns of scale 0 are still returned as integers, and continuous queries already wrote the correctly rounded value (#2013).
+
+A Parquet file whose `DECIMAL` column declares a scale outside -38..38 (a malformed file: Parquet requires the scale to be at most the precision, but the reader does not check it) is refused with `422 unsupported parquet column "<name>": decimal scale <n> is outside the supported range -38..38` before anything is written. Before, converting its values panicked: the import answered `500` with the panic text and, when the first batches of the column held only NULLs, had already stored those rows; with `ingest.decimal_columns` declaring the column, the validation pass panicked the same way. Such a column holding only NULLs, which imported before, is refused too.
+
+Performance: a 5M-row result with two `DECIMAL` columns over `/api/v1/query/arrow` took 0.18 s, against 0.19 s before (median of 5, two alternating runs each). Thanks to @efegokdemir, who reported the cause and wrote the fix ([#2017](https://github.com/Basekick-Labs/arc/pull/2017)).
+
+## Fix: Parquet import takes a `DATE` time column and keeps `ingest.decimal_columns` as `DECIMAL` ([#2012](https://github.com/Basekick-Labs/arc/issues/2012), [#2013](https://github.com/Basekick-Labs/arc/issues/2013))
+
+**Who is affected:** Parquet imports (`POST /api/v1/import/parquet`) of files with `DATE` columns, deployments with `ingest.decimal_columns`, and continuous queries over `DECIMAL`, `DATE` or `TIMESTAMP` columns.
+
+- **A `DATE` time column imports.** `time_column` may now name a `DATE` (Parquet `DATE`, Arrow `date32`/`date64`) column; each row is stored at midnight UTC of its day. Before, the file was refused with `unsupported time column arrow type date32`.
+- **A `DATE` value column imports**, and with `types=native` it is stored as `DATE`: see the next section.
+- **`ingest.decimal_columns` is honoured by the Parquet import.** A column the configuration declares as `DECIMAL(p,s)` for the measurement is stored as `DECIMAL(p,s)`, as line protocol and MessagePack store it: a `DECIMAL` of another scale is rescaled without loss, integers, floats and decimal strings convert as line protocol converts them. Before, the import wrote that column as `DOUBLE`, and because a column that is `DECIMAL` in some files and `DOUBLE` in others reads as `DOUBLE`, every row of the column, the ones line protocol wrote included, read as `DOUBLE` from then on; compaction then made it permanent. `ingest.default_decimal_columns` applies to the import of a measurement without its own entry, as it does to line protocol. A `DECIMAL` value must fit the spec exactly; integers, floats and decimal strings are rounded to the spec's scale, as line protocol rounds them. A value the spec cannot hold (a `DECIMAL` with more decimal places than the spec, more digits than the precision, NaN or infinity, a string that is not a number, a column of another type such as a timestamp) refuses the import with `400` naming the column and row, before anything is written. Columns without a spec import as before (`DECIMAL` as `DOUBLE`). Data already stored is not rewritten: a column an earlier import wrote as `DOUBLE` keeps those files, and a measurement whose column mixes `DOUBLE` and `DECIMAL` files still reads it as `DOUBLE` until they are rewritten.
+- **A string infinity in a `DECIMAL` column no longer crashes Arc.** A line protocol, MessagePack or MQTT write whose value for a column `ingest.decimal_columns` declares was the string `inf`, `+inf`, `-inf`, `Inf`, `+Inf` or `-Inf`, or a number string with an exponent past about 700 million (`1e700000000`), panicked in the decimal conversion: over HTTP the request answered `500`, and over MQTT, where nothing recovered it, one message stopped the process. Those values now refuse the write like any value the column cannot hold, as other spellings (`Infinity`, `INF`, `NaN`, `nan`) and float infinities already did. A float `NaN`, which was stored as a meaningless number, is refused too: this is a change for line protocol, MessagePack and MQTT clients that sent `NaN` to a declared decimal column, which was accepted before. A number string with a very large exponent no longer costs memory in proportion to the exponent (`1e100000000` allocated about 120 MB per value): a large positive exponent is refused (`bitlen too large for decimal128`) and a large negative one stored as `0`, as before, without the allocation.
+  - A refusal drops every point of that measurement in the request or MQTT message, and only that measurement's: over HTTP the answer is `400 column value cannot be stored: … "inf" cannot be stored as a decimal` when the request held nothing else, and `400 partial write: N points dropped: N in "<measurement>": …; the other points were written` when it held other measurements, which are written. MQTT logs the refusal as it logs any value a declared column cannot hold.
+  - On WAL replay, and on the replay of a claimed or republished cluster stream record, a `NaN` or an infinity in a declared decimal column is stored as `NULL` instead (one `Error` line per replayed batch, `nulled_<column>`): an entry accepted by an earlier release, a float `NaN`, or a string infinity v26.09.x appended to the WAL before converting it, replays with the rest of its rows, and the WAL files after it replay as before. Before, replaying a string infinity panicked, at every start; a float infinity failed the entry's replay, which held back the rest of its file and every later file on that pass; a float `NaN` was replayed, and a stream record holding one published, with a meaningless value. Only `NaN` and infinities are nulled: any other value the declared spec cannot hold (a string that is not a number, a value past the precision, such as one written before the column was declared or before its spec was narrowed) still fails its entry as before, which stays in the WAL to be retried and, after repeated failures, quarantined with its bytes (`.wal.failed`). This includes an imported `DECIMAL` at the very top of a wide spec (for example `9999999999999999.99` in `DECIMAL(18,2)`): the WAL keeps decimals as float64, which rounds it past the precision, so its replay after a crash fails as it already did before this release. For the same reason, with the WAL on, an imported `DECIMAL` value with more than about 16 significant digits is stored exactly by the import but, if Arc crashes before it is flushed, replayed rounded to float64 precision (`1234567890123456789.0123456789` in `DECIMAL(38,10)` comes back as `1234567890123456822.7576610816`); before this release the import stored it as a `DOUBLE`, rounded either way.
+- **Continuous queries over `DECIMAL`, `DATE` and `TIMESTAMP` columns write their results.** A `DECIMAL` result is written as `DOUBLE` (the correctly rounded value) and a `DATE` or `TIMESTAMP` result as `BIGINT` epoch microseconds. Before, the run failed with `unsupported column type for '<column>': duckdb.Decimal` (or `time.Time`), for example `sum()` over a column `ingest.decimal_columns` declares.
+- **Iceberg export maps `DATE` columns** to Iceberg `date`; a measurement holding one failed the whole export with `unsupported Arrow type for Iceberg export: date32`.
+
+Performance: imports of measurements without configured decimal columns take the same path as before (1M-row Parquet import, median of 7 alternating runs: 1.141 s before, 1.157 s after, within run-to-run noise; same allocations). With a configured column, the validation pass also reads and converts that column, and `DECIMAL` values take 16 bytes instead of 8: the same import with one configured column took about 1.30–1.34 s instead of 1.13 s (+15–19 %) and allocated about 42 % more (849 MB instead of 599 MB per import), the cost of storing the column as `DECIMAL` instead of `DOUBLE`. Line protocol, MessagePack and MQTT writes to a column `ingest.decimal_columns` declares now check each value for NaN, infinity and a huge exponent before converting it: on an AMD Phenom II, converting 10,000 values took about 2 % longer for decimal strings, 4 % for strings with an exponent and 2–7 % for floats (about 5–60 ns per value; medians of 10 alternating runs against main), with the same allocations. Writes to columns without a decimal spec take the same path as before.
+
+## Parquet import: `DATE` value columns import, and `types=native` keeps `DATE` and `TIMESTAMP` columns ([#2012](https://github.com/Basekick-Labs/arc/issues/2012), [#2013](https://github.com/Basekick-Labs/arc/issues/2013))
+
+**Who is affected:** Parquet imports (`POST /api/v1/import/parquet`) of files with `DATE` or `TIMESTAMP` columns other than the time column, and writes to a measurement such an import made with `types=native`.
+
+- **A `DATE` value column imports.** Before, any file with one was refused (`unsupported arrow type date32`). Without `types=native` it is stored as imported `TIMESTAMP` columns always have been: `BIGINT` epoch microseconds, at midnight UTC of the day.
+- **`types=native` stores `DATE` and `TIMESTAMP` columns as those types.** `POST /api/v1/import/parquet?measurement=lineitem&types=native` stores a `DATE` column as `DATE` and a `TIMESTAMP` column as `TIMESTAMP` (or `TIMESTAMP WITH TIME ZONE` when the file's timestamp has a zone, stored in UTC), at microsecond precision, so `WHERE l_shipdate <= DATE '1998-12-01'` binds. Without the parameter (or with `types=legacy`) nothing changes for a new column. `DECIMAL` columns are not affected by the parameter: a column `ingest.decimal_columns` declares is stored as `DECIMAL` (see above), any other as `DOUBLE`.
+- **A column keeps the type it is stored with.** Once a measurement holds a column as `DATE` or `TIMESTAMP`, every later write keeps that type, with or without `types=native`, after a restart and on WAL replay: an import of a `DATE` or `TIMESTAMP` file column is written with the stored type (a timestamp into a `DATE` column must be midnight UTC, else `400`), and a file column of another type is refused with `400` naming the column. A column already stored with another type (for example `BIGINT`, by an earlier import) refuses `types=native` with `409 ... column "shipdate" is stored as BIGINT; import it without types=native`; existing data is never rewritten. A DuckDB read, compaction or `DELETE` over a column holding `BIGINT` in some files and `DATE` or `TIMESTAMP` in others fails, which is why a column's type does not change.
+- **Writes into a `DATE` or `TIMESTAMP` column** (line protocol, MessagePack, Prometheus, CSV import; MQTT logs the refusal as it logs any value a column cannot hold): an integer is read as epoch microseconds (for a `DATE` column it must be midnight UTC); a float, string, boolean or binary value is refused with `400 column type change refused: measurement "m" column "l_shipdate" is stored as DATE; ...`, before the WAL. That check uses the stored types this process has read. When it has not read them yet (writes to a measurement after a restart until the background read the first of them starts has finished, none starting while 8 are already running; a measurement the field schema registry evicted from memory, or while the background read of its field schema is failing; they are read in the background on that write, and by every import before it writes), such a value is accepted and then written as `NULL` by the flush, with an `Error` log naming the column and the count, rather than giving the column a second type. A WAL replay never refuses an entry; such a value in it is written as `NULL` the same way. An integer that is not midnight UTC that gets into a `DATE` column this way (written before the column became `DATE`, or replayed) is stored as its day, also logged at `Error`.
+- **When `types=native` is refused:** on a cluster (`cluster.enabled`) and with tiered storage, in this release (`400`/`409`); with `query.stable_schema = false` (`409`: the column types are recorded in the measurement's field schema); and when the import would add a column to a measurement whose field schema is incomplete, or missing while the measurement has files (`409`; common for measurements written before v26.09.2: rebuild the field schema with `POST /api/v1/databases/<db>/measurements/<m>/schema/rebuild`, which completes it for a measurement with at most `query.stable_schema_bootstrap_max_files` files, or import into a new measurement). A storage error while reading or recording the column types, a flush failure while the import waits for earlier rows to be written, or flushes that do not pause for 30 s (the import waits until no flush of the measurement, or of the few others that share its lock, is writing files: a long backfill or continuous heavy writes can keep it waiting) answers `503`: retry the import. Rows written to the measurement while a `types=native` import records its columns get the recorded types: integers are read as epoch microseconds (cut to the day for `DATE`, logged at `Error`), other values in those columns are stored as `NULL`; avoid writing to a measurement while it is being imported with `types=native`. Turning `query.stable_schema` off later does not change the stored types: they are still read and kept (one read of each measurement's field schema per process, also with `query.stable_schema = false`). While `query.stable_schema` is off, new files are not recorded in the field schema: do not use `types=native` on a measurement that was written with it off until its field schema is rebuilt.
+- **Known limits.** If a measurement's field schema cannot be read on the first flush after a restart (a storage error that lasts past one retry), and this process has not read it before, that flush writes such a column as `BIGINT`. Downgrading to an earlier release after a `types=native` import is not supported: an earlier release writes the column as `BIGINT`. In both cases the partition then holds the column as `BIGINT` beside `DATE` or `TIMESTAMP` files, and its reads, compaction and predicate `DELETE` fail until the `BIGINT` file is deleted or rewritten. A column made `DATE` or `TIMESTAMP` stays so: there is no way to change it back other than writing a new column. `types` applies to the Parquet import only.
+
+Performance: a flush reads the measurement's stored field types once per process (with `query.stable_schema` on, the read its field schema registration already made; with it off, one more read of the field schema per measurement) and then from memory, under a read lock it shares with a few other measurements. A write looks up one more map, beside the string/binary check. Write benchmarks with the field schema registry on and off, and flush and Parquet import benchmarks with it on, are within run-to-run noise (medians within 6 %, ranges overlap; a few more allocations per flush and import). A Parquet import reads `DATE` columns, and `TIMESTAMP` columns stored as `DATE`, twice (validation pass and write pass). Benchmarks in the PR.
+
+## Fix: on an object store, a compaction is reported finished only once it is ([#2015](https://github.com/Basekick-Labs/arc/issues/2015))
+
+On a cluster whose storage is an object store, a compactor that is not the Raft
+leader commits a compaction on the leader, and its own view of the manifest takes
+the commit a moment later. It read that view straight after the commit, still saw
+the job waiting to commit, and took it for finished: it removed the job's record,
+logged "Compaction committed" and ran the steps meant for the end of the job,
+among them the Iceberg export's catch-up for the measurement (#1722), before the
+finisher had copied the output into place. The Iceberg table then lagged until its
+next periodic reconcile.
+
+Now the compactor reads the job's state on its next pass, once its view holds the
+commit, and runs those steps when the finisher has ended the job. The finisher is
+woken at that point too; before, its wake-up came before the compactor's view held
+the commit, and the job waited for the finisher's next timed pass (up to 15 s). A
+committed job whose post-commit steps had not run when it ended runs them before
+its record is removed, unless the finisher reverted it; a reverted job is logged as
+such, not as committed.
+
+An object-store job's stage now counts against the free staged slots of the
+compactor's pass (#2011), as a local job's does.
+
+The sweep that removes staged objects no job owns now syncs the manifest once per
+sweep (when any object is old enough to be a candidate) rather than once per
+object, and stops if the node is no longer the Raft leader.
+## Fix: a large backlog of staged compactions drains instead of stalling ([#2011](https://github.com/Basekick-Labs/arc/issues/2011))
+
+On a cluster with compaction commit on, the cluster stages at most 1,024 compaction
+jobs at a time. A compactor holding many more staged jobs than that (a historical load
+of small files can make hundreds of thousands) stopped draining them: each poll walked
+every job with a Raft barrier per job and asked the cluster to stage every job that had
+no slot, each refusal (`compaction commit refused: full`) a Raft entry of its own. A
+pass over 412,000 jobs took hours and committed about 1,024, so the backlog would have
+taken about a month to drain, and commits reached the other nodes in bursts hours apart.
+
+Now each poll syncs the manifest once, finishes every job the cluster has staged or
+committed first, and asks for a slot only while the cluster has one free. Staged jobs
+are read from disk once, not on every poll. A waiting job that can no longer stage (an
+input a DELETE or retention removed, an object-store output past its 30-minute limit)
+is dropped while it waits, on the pass's manifest sync rather than a sync of its own;
+each pass spends at most 2 s dropping, so the jobs the cluster has staged keep
+committing and the counts below keep moving. Local copies of inputs that left the
+manifest are removed; the other inputs stay and a later cycle compacts them. One log
+line per pass reports the drops. The compactor starts no new compaction job while it
+holds 2,048 or more staged jobs. Under a cluster compaction pause, only jobs the cluster has staged are ended; the
+others wait for the pause to end. `GET /api/v1/compaction/stats` on the compactor
+gains `staged_backlog` (staged jobs on the node), `staged_waiting_slot` (those that
+waited for a slot in the last pass) and `staged_dead_dropped` (waiting jobs dropped
+because they could never stage, since start).
+
+The change is local to the compactor: nothing replicated changes, so a compactor with
+it runs next to writers and readers without it.
+
+**If a compactor has a large staged backlog today:** setting
+`compaction.hourly_enabled = false` and `compaction.daily_enabled = false` (restart)
+stops new jobs while commits continue; keep `compaction.max_files_per_batch` at its
+default (30) or above, since every job is a staged commit.
+
+## Fix: on a cluster, no node issues a token under a name another node's local token holds ([#1992](https://github.com/Basekick-Labs/arc/issues/1992))
+
+**Who is affected:** clusters where some nodes hold tokens the cluster does not manage (`"node_local": true`), typically nodes that ran standalone before joining.
+
+The #1987 fix below refuses a create or rename whose name a local token holds on the node taking the request. A local token on another node was invisible to it: the create answered 201, and the token never worked on that node.
+
+Each node now publishes the names of its local tokens to the cluster state, and the cluster refuses a create or rename of any of them, on whichever node it arrives:
+
+- The answer is **409** with code `name_held_by_node_local`, naming the node that holds the name (`node_id`) and its local token ID. A node that has not applied the publication yet answers the plain 409 duplicate-name error, as does a name a cluster token holds.
+- A node publishes within seconds of the feature turning on (or of its startup auth reconcile, whichever is later), again whenever its local tokens change (a `?node=` delete or rename, a reconcile, a cluster token deleted), and checks every 30 s. Deleting the local token with `?node=<node_id>` releases the name cluster-wide within moments.
+- A restart keeps a node's names reserved, under the same node ID. A node that comes back under another ID (the default `hostname-PID` one when `cluster.node_id` is not set) leaves its old names reserved under the old ID until it is removed with `DELETE /api/v1/cluster/nodes/:id`; the 409 then says the holder is no longer a member and gives that call.
+- A local token name over 256 bytes cannot be published; it is left out, and logged, without keeping the rest of that node's names from being published.
+- The cluster's bootstrap `admin` token and a recovery token from `ARC_AUTH_FORCE_BOOTSTRAP` are exempt, as in the #1987 fix: refusing them would lock an operator out of a converted cluster.
+- It turns on by itself once every node runs this release: `node_local_tokens_enabled` under `cluster_policies` in `GET /api/v1/cluster`, with the nodes keeping it off (listed on the leader). From then on a node on an older release cannot join.
+- Local token **names** (not secrets) now replicate to every node and appear in these 409 answers, which only admins can reach.
+- A colliding **ID** is still handled as in #1987: on the node taking the request only.
+
+## Fix: a config copy that a backup reports as failed is not left in the backup ([#1110](https://github.com/Basekick-Labs/arc/issues/1110))
+
+**Who is affected:** backups that copy `arc.toml`. The copy always goes to the default target. It is on by default only for a whole-instance backup when no configured backup target is remote; with any S3, Azure or GCS target configured, or for a backup scoped to databases, it is copied only when the request sets `include_config=true`. On a local default target a copy is left behind only when the directory sync fails after the write. The one-minute cleanup bound below applies to any backup write that fails on an S3, Azure or GCS target.
+
+When the config copy fails, the backup carries on without it and records `has_config: false`. If the copy had in fact landed and only the answer was lost (a dropped response, or the one-minute deadline firing just after the store committed), `arc.toml` stayed in the backup anyway: a file holding every target's credentials in a backup whose manifest says it has none. Restore never read it, but nothing told the operator it was there. Arc now deletes that key after a failed config copy on every kind of target, as #1101 does on remote targets for the other files a backup copies. The delete is best-effort and never fails the backup; if it fails too, a warning in the log names the backup that may still hold the file. It narrows the case rather than closing it: a delete that reaches the store before a late commit lands cannot remove it, and on a bucket with object versioning or soft delete the deleted copy stays as an old version.
+
+The cleanup after any failed backup write now gives up after one minute, so a stalled store can no longer hold a backup (and the lock that keeps other backups and restores out) for the rest of `backup.operation_timeout` while it cleans up. A failed config copy can now take up to two minutes (the write, then the cleanup) before the backup carries on.
+
+The backup manifest is deliberately not cleaned up the same way. On the default target it is written after every other target has committed, so a manifest that landed while its write reported an error belongs to a complete, restorable backup: the run reports failed, but the backup is listed and can be restored. On any other target the backup stops there without committing on the default target, so it is partial whether the manifest landed or not, and restore refuses it. The failure message and the `/status` error are unchanged; a new warning in the log (`backup_state` `complete_if_committed` or `partial`) says which case applies: on the default target, check the backup list before taking another; on any other target, delete the backup and take another.
+
+## Fix: audit log events that share a timestamp come back in the same order under every filter, and how to page the log ([#1983](https://github.com/Basekick-Labs/arc/issues/1983))
+
+**Who is affected:** clients of `GET /api/v1/audit/logs` (Enterprise audit logging, `audit_log.enabled`) that filter on `event_type`, `actor` or `database`, or that page through the log with `limit`/`offset`.
+
+Events are returned newest `timestamp` first, and events that share a `timestamp` highest `id` first, under every filter. Before, the order of such events was not specified: the unfiltered query returned them highest `id` first, but a query filtered on `event_type`, `actor` or `database` could return them lowest `id` first.
+
+Paging with `limit`/`offset` is approximate while Arc serves requests. An HTTP request's event carries the time the request started, but it is stored after the response, in batches of up to 100 or once a second. An event stored above the current offset shifts every later offset by one, so a row repeats at the next page boundary. That includes a slow request's event stamped older than events already returned, which the walk then never sees.
+
+Page by keyset instead: request the first page without `until`, then set `until` to the `timestamp` of the last row you got, exactly as returned (it is inclusive; a timestamp re-formatted at a coarser precision skips rows), skip the ids you have already seen, and stop when a page brings no new id. `limit` must be larger than the number of events that share one timestamp; otherwise a page of one timestamp brings no new id and the walk stops early. A keyset walk does not see an event stored after it passed that event's timestamp either. To catch late events, re-read with `since` set to the newest timestamp you saw minus a margin longer than your slowest request plus a second, and skip the ids you already have.
+
+Performance: unchanged. Unfiltered and `since`/`until` queries keep the same timestamp-index plan; filtered queries keep the sort they already had.
+
+## New: the `arc-enterprise` Helm chart creates PodDisruptionBudgets ([#1994](https://github.com/Basekick-Labs/arc/issues/1994))
+
+The chart now creates one PodDisruptionBudget per role (writer, reader, compactor), each allowing one pod to be evicted at a time. Before, a node drain, a managed node-group upgrade or the cluster autoscaler could evict two of three writers at once and stop the cluster: writers are the Raft voters.
+
+- Configure them under `podDisruptionBudget`: per role, `maxUnavailable` or `minAvailable` (an integer or a percentage), `enabled`, and `unhealthyPodEvictionPolicy` (Kubernetes 1.27+).
+- A writer budget that would let a Raft quorum be lost (more than `(n-1)/2` of `n ≥ 3` writers) is refused at render time.
+- `helm upgrade --reuse-values` from an earlier chart gets the defaults.
+
+**Action required on upgrade** if you created your own PodDisruptionBudget for Arc's pods, as earlier documentation advised (`minAvailable: 2` for writers). A pod selected by two budgets cannot be evicted at all, so `helm install` and `helm upgrade` are refused while one exists, naming it. The check reads the cluster, so it does not run under `helm template` or Argo CD; check there with `kubectl get pdb`. Delete it, or set `podDisruptionBudget.<role>.enabled=false` to keep it.
+
+**Drains can now wait.** A drain waits while a pod of the role is not Ready, for example a writer Pending on a zonal volume. An EKS managed node-group upgrade can then fail with `PodEvictionFailure` once its timeout runs out.
+
+A budget is necessary, not sufficient: drain one node at a time and check the Raft voter count between drains. The chart README's "Node drains and PodDisruptionBudgets" section has the procedure, and what draining the primary writer's node costs. Follow-ups: #2000, #2001, #2002.
+
+## New: the `arc-enterprise` Helm chart takes an offline licence file, for air-gapped clusters ([#1996](https://github.com/Basekick-Labs/arc/issues/1996))
+
+Arc has verified offline licence files (`license.file_path`) since 26.09.1, but the chart could only pass a key, so an air-gapped Kubernetes cluster had no way to license Arc. Set `license.file.existingSecret`, a Secret holding the file, or `--set-file license.file.content=<file>`. The chart then:
+- mounts the file read-only on writers, readers and the compactor;
+- sets `ARC_LICENSE_FILE_PATH`;
+- sets no `ARC_LICENSE_KEY`.
+
+It must be an unbound (site) licence file: a machine-bound file cannot verify on Kubernetes pods. With `content`, the chart refuses a bound file at render time, and renewing the file rolls the pods.
+
+The chart also refuses:
+- a key and a file together (Arc would ignore the key);
+- `ARC_LICENSE_*` in a role's `extraEnv`.
+
+**Action required on upgrade** if a role's `extraEnv` sets `ARC_LICENSE_KEY` or `ARC_LICENSE_FILE_PATH`, for example to point at a licence file baked into a custom image. The chart now refuses that. Move it to `license.key` / `license.existingSecret`, or to `license.file.*`.
+
+Installs that use a key render exactly as before. The chart's check for a missing licence now lives in one place. A second copy in `secret-shared-secret.yaml` refused every key-less install, whatever the first copy's `lookup` fallback found, so that fallback had never taken effect. It has been removed, and behaviour is unchanged.
+
+## New: `writer.podManagementPolicy` in the `arc-enterprise` Helm chart ([#1995](https://github.com/Basekick-Labs/arc/issues/1995))
+
+Writers start one at a time by default (`OrderedReady`), unchanged: the rendered manifest is identical to the previous chart. `writer.podManagementPolicy: Parallel` starts them together, for a faster fresh install or scale-up. Raft is still bootstrapped only by writer-0.
+
+Under `Parallel` the chart refuses to scale writers down. The removed writers would stop at the same moment as the remaining writer that the changed seed list restarts, and that can lose the Raft quorum. Switch back to `OrderedReady` to scale down.
+
+Kubernetes cannot change this field on an installed StatefulSet. Instead of letting the upgrade fail half-way, the chart refuses it and prints the three-step migration, which uses `kubectl delete statefulset --cascade=orphan` and keeps the pods. While the StatefulSet is missing, the chart refuses any change to the writer count. See the chart README.
+
+## New: the `arc-enterprise` Helm chart is published
+
+Releases used to ship only the OSS chart (`arc-<version>.tgz`). The Arc Enterprise chart, with writer, reader and compactor StatefulSets and both storage layouts, is now published as an OCI artifact at `oci://ghcr.io/basekick-labs/charts/arc-enterprise`, signed with cosign like the images, and attached to the release:
+
+```bash
+helm install arc oci://ghcr.io/basekick-labs/charts/arc-enterprise --version <chart version> \
+  -f values.yaml
+```
+
+The chart is published by the new `Publish arc-enterprise chart` workflow (`.github/workflows/chart-publish.yml`), run with a git ref and a chart version; a published version is never overwritten.
+## Fix: a token create no longer answers 201 for a token this node cannot use ([#1987](https://github.com/Basekick-Labs/arc/issues/1987))
+
+**Who is affected:** cluster nodes that hold tokens the cluster does not manage (`"node_local": true` in `GET /api/v1/auth/tokens`): tokens from before 26.06.1, tokens created while the node ran without its cluster, and the tokens of a standalone node restarted as a cluster member, its bootstrap `admin` among them.
+
+`POST /api/v1/auth/tokens` with the name of such a token answered 201 with a secret. The cluster only checks names against its own tokens, so the token was created, but this node could not store it, because its own token held the name. The new token's ID answered 404, the name answered 409 from then on, and the secret did not work on this node. A create that committed at an ID such a token holds here failed the same way.
+
+- A create, or a rename of a cluster token, whose name such a token holds on the node taking the request now answers **409** with code `name_held_by_node_local`, naming the local token's ID and the node. Nothing is created.
+- A create that commits at an ID such a token holds on this node (once this node has applied it, which the request waits up to 3 s for) is withdrawn from the cluster and answered **503** (`not_materialised_here`, `Retry-After: 5`). A retry gets another ID. If the withdrawal fails or cannot be confirmed, the answer is still 503 and no secret is returned; the message names the token ID to delete.
+- Deleting or renaming the local token with `?node=<node_id>` now writes the waiting cluster token on that node at once, with its team memberships, instead of at the next restart. That applies whether the local token held the cluster token's name or its ID. It runs this node's full cluster auth reconcile, as a restart does. A revoke does not free the name.
+- The bootstrap `admin` token of a cluster, and a recovery token from `ARC_AUTH_FORCE_BOOTSTRAP`, are still created when a local token holds the name or ID on a node. That node logs at `Error` how to remove the local one.
+- A local token on a different node than the one taking the request is not visible to it. That node logs the collision (`arc_cluster_auth_reconcile_collisions`), as before, and the token works there once the local row is deleted.
+
+`operations/pre-26.06.1-token-upgrade.md` is updated: re-issue a token under a new name, and delete the old one rather than revoking it.
+
+## Fix: on a cluster, a database with no data yet is found on every node, and survives a failover ([#1988](https://github.com/Basekick-Labs/arc/issues/1988))
+
+**Who is affected:** clusters that keep data per node (local storage with Raft, and a single bucket shared with `shared_storage_mode` off).
+
+`POST /api/v1/databases` records a database as a marker file on the primary writer's storage. That marker is not a data file, so replication never copied it. Until rows were written, standby writers and readers answered 404 to `GET /api/v1/databases/:name` and left the database out of `GET /api/v1/databases` and `SHOW DATABASES`. A failover lost it from the whole cluster: the new primary had no marker either. A client going through a load balancer (Terraform, arcli) saw the database it had just created disappear.
+
+Database existence now lives in the cluster state, as a registry replicated by Raft:
+
+- A create records the database there, after writing its marker. A delete removes it, before the marker goes.
+- Every node finds a registered database: `GET`, the listing and `SHOW DATABASES`. A `GET` that would answer 404 first catches up with the leader once, so a read right after a create made on another node finds it.
+- After a failover the new primary finds the database, and can delete it.
+- If the create cannot be confirmed in the cluster it answers 503 with `Retry-After: 5`, and the marker is kept. A retry answers 409 if the database was created (and records it if it was not yet), 201 if it was not.
+
+**Enabling, upgrading:**
+
+- The registry turns on by itself once every node runs this release; its state is under `cluster_policies` in `GET /api/v1/cluster`: `databases_enabled`, `databases_backfilled`, and the nodes keeping it off. From then on a node on an older release cannot join.
+- Once it is on, the primary writer records the databases whose markers it holds, once for the cluster.
+- After that, on storage per node, a marker alone no longer makes a database. One an earlier primary kept on its own disk after the database was deleted elsewhere is ignored, and a create of that name succeeds.
+- Empty databases created before the upgrade on a node that is not the primary at that moment are not recorded; write to them or create them again.
+- A database deleted while the registry is being enabled is not brought back by it. One deleted *before* the upgrade, while another node was primary, can reappear (empty) if the primary at upgrade time still holds its marker; delete it again.
+- With shared storage (`shared_storage_mode` on) the marker was already visible everywhere. The registry runs there too, and markers still count.
+
+## Fix: on a cluster, database create and delete reach the primary writer from any node ([#1985](https://github.com/Basekick-Labs/arc/issues/1985), [#1986](https://github.com/Basekick-Labs/arc/issues/1986))
+
+**Who is affected:** clusters where clients reach Arc through a load balancer or a Service that spreads requests across nodes (Terraform, arcli, scripts).
+
+- **Create on a standby writer (local storage, failover).** `POST /api/v1/databases` sent to a standby writer created the database on that standby's own disk. It answered 201, but the primary and the readers answered 404 for it, and nothing could delete it. A standby writer now forwards the create to the primary writer, as it forwards writes (#1270) and as a reader forwards a create. When it cannot (no primary reachable during a failover, or a primary on an older build), it answers 503 with `Retry-After: 5` and creates nothing. A primary that is giving up the role refuses a create the same way: once it has claimed its exit, or, with `cluster.stream_takeover` on, as soon as another writer is designated. The same applies on a single bucket shared by one primary and its standbys with `shared_storage_mode` off (#1603). There, a create on a standby used to reach the shared bucket and be visible everywhere; it now goes to the primary too, and during a failover window, or before a primary is first designated, it answers 503 instead of succeeding.
+- **Delete on any node but the primary writer.** `DELETE /api/v1/databases/:name` was refused with 503 everywhere except the primary writer (the Raft-leader writer with shared storage, the designated primary on local storage). Every other node now forwards it to the primary writer, with the caller's identity and the query string (`confirm`, `allow_unreachable`). The forward is sent once and never retried: a delete may have run before an error, and a retry answers 404. Answers:
+  - the primary's answer, copied through;
+  - 503 with `Retry-After: 5` and "nothing was deleted" when the primary could not be reached;
+  - 504 when the delete was sent but got no answer: it may have run;
+  - the previous 503 ("is not primary writer") when no primary is known or the primary runs an older build, as before without `Retry-After`; and with `Retry-After: 5` when the delete was already forwarded once (the forwarding node's view of the primary was a moment old).
+
+  The forwarding node still checks `delete.enabled`, the name, `confirm=true` and reserved names before it forwards. The primary checks them again, along with admin permission. A forwarded delete may take as long as the primary needs: it is bounded by `cluster.import_forward_timeout_ms` (default 1 h; `0` removes the bound), not the 60 s write-forward timeout. Forwarded creates and deletes are counted in `arc_cluster_writes_forwarded_total` with the forwarded writes, as forwarded creates from readers already were.
+
+A forwarded delete is authorised on the primary by the caller's token, asserted by the forwarding node under the cluster's shared secret (#1305), as forwarded writes, queries and creates already are; the primary checks that the token is still valid and has admin. A node holding `cluster.shared_secret` can therefore now ask the primary to delete a database on behalf of an admin token, where before it could forward only writes, queries and creates. Keep the secret to cluster members, as before.
+
+**Rolling upgrade:** a node forwards a create or delete only to a primary that advertises the new capability (`forward_database_create_v1`, `forward_database_delete_v1`). Until the primary is upgraded, a create on a standby writer answers 503 instead of landing on the standby, and a delete on any other node answers 503 as before.
+
+## New: telemetry reports whether a node runs the Iceberg export, and where it publishes
+
+The telemetry report (on by default; `telemetry.enabled = false` or
+`ARC_TELEMETRY_ENABLED=false` turns it off, as before) now carries a
+`features.iceberg` object. It holds configuration switches only, with no
+names, paths, regions or counts:
+
+```json
+"features": {"iceberg": {"configured": true, "export_started": true, "glue": false,
+  "rest_catalog": true, "layout": "colocated", "cluster_node": false}}
+```
+
+- `configured` is `iceberg.enabled`.
+- `export_started` is whether the export started on this node. A configured
+  export does not start when the cold tier it must track is unavailable.
+- `glue` and `rest_catalog` are the catalogs configured besides Arc's own.
+  Glue publishes only while the export runs; the REST catalog is served
+  either way.
+- `layout` is `iceberg.layout`.
+- `cluster_node` marks a node that joined a cluster. Every node of a cluster
+  reports the same configuration, and one node publishes.
+  `cluster.enabled` without a clustering licence runs standalone, so it
+  reports `false`.
+
+Telemetry now starts later in startup, once the Iceberg export is decided,
+so the first report says what the node runs. A node that exits on a bad
+configuration before then sends no report.
+
+## Fix: a column of Arrow type `null` is sent as nulls, not as the string `"(null)"` ([#1970](https://github.com/Basekick-Labs/arc/issues/1970))
+
+**Who is affected:** JSON and MessagePack query clients reading a result from an engine that emits Arrow's `null` type for a column (arcx serve could, for example from a Parquet column of the null logical type; DuckDB does not, it types a bare `NULL` as `int32`). Arrow IPC and Flight SQL were not affected.
+
+Such a column is named `null` in `types`, but its values went out as the string `"(null)"` on both wires: the column has no null bitmap, so Arc's encoders took every value for a non-null one and printed it. They now send `null` (JSON) and nil (MessagePack) for every row.
+
+## New: JSON query responses carry column types (`types`), as MessagePack does ([#1967](https://github.com/Basekick-Labs/arc/issues/1967))
+
+**Who is affected:** JSON clients of `POST /api/v1/query` and `GET /api/v1/query/:measurement` that need to know a column's type: a `TIMESTAMP` from a string, an `INT64` from a whole `DOUBLE`. The field is additive; a client that does not read it sees no change.
+
+The JSON envelope now has `"types"` right after `"columns"`, one name per column, the same names the MessagePack response carries for the same query:
+
+```json
+{"success":true,"columns":["time","host","usage"],"types":["timestamp[us]","utf8","float64"],"data":[...],...}
+```
+
+- **The names describe the column, not the JSON token.** In JSON, timestamps and dates are RFC 3339 strings in UTC (a `date32` is that day at `T00:00:00Z`; a year outside 0–9999, such as DuckDB's `infinity`, is written with more digits than RFC 3339 allows), and `binary` is base64. `string_encoded`, `list`, `struct`, `map` and `unknown:…` columns are strings, as they are in MessagePack. A float NaN or ±Inf is `null` in JSON, and so is every value of a `null` column. Integers are bare numbers, so an `int64` or `uint64` above 2^53 loses precision in a client that reads every number as a double.
+- **Decimals:** the names follow the conversion Arc already applies, so a `sum()` of an integer column reads `int64` and a scaled decimal `float64`, matching the values.
+- **Empty answers:** a measurement with no data yet answers `"columns":[],"types":[]`. A query with no matching rows names its columns and their types, with `"data":[]`.
+- **SHOW DATABASES / SHOW TABLES** in JSON carry the types they already sent in MessagePack.
+- **Treat it as optional.** It is absent on error responses (a stream that fails part way still has it, with `"truncated":true`), from a node older than this release (on a cluster, until every node is upgraded), and in the rare case where Arc answers without the Arrow path (a connection that cannot open an Arrow stream).
+- **Cost:** written once per response, a few bytes per column. Row encoding is unchanged.
+
 ## New: exact integer decimals for Arrow IPC and Flight SQL (`x-arc-decimals: exact`) ([#1784](https://github.com/Basekick-Labs/arc/issues/1784))
 
 **Who is affected:** Arrow IPC (`/api/v1/query/arrow`) and Flight SQL clients that need integer results beyond int64, for example `sum()` over a large `BIGINT` column. Nothing changes for a client that does not send the new header.
@@ -1046,7 +1366,12 @@ holds a job's files before they are moved into place; backup skips it.
 
 **Startup.** Every node now reads `_rehome/` in its storage root at start, on any
 storage: one listing of a prefix that is empty unless a job was left. A record there
-that cannot be read stops the start and names the file.
+that cannot be read stops the start and names the file. A bucket or container that
+does not exist holds no jobs and does not stop the start (#2004): a fresh install on a
+store that creates its bucket on the first write, such as the `arc-enterprise` chart's
+bundled SeaweedFS, starts as before. On a store that does not create it (AWS S3 with a
+mistyped bucket name, say), Arc starts and its writes fail until the bucket exists,
+as in 26.09.
 
 **Not in this release:** undoing a job by request, and metrics for jobs.
 
@@ -4973,6 +5298,26 @@ policy. It now stores its own copy too.
 Full technical detail will accompany the corresponding security advisory once
 it is published. Responsibly reported by **[@gablealder823](https://github.com/gablealder823)**.
 
+## Security: functions of the extensions Arc loads for object storage are refused in user SQL
+
+**Deployments on S3 or GCS storage (hot or cold tier), and S3-primary
+deployments with `query.enable_s3_cache = true`.** The DuckDB extensions Arc
+loads for these backends add SQL functions that read or change state the
+whole server shares, outside the caller's scope. Arc's checks on query text
+did not cover them, so any token that could run a query could call them. They
+are now refused with `400` on every query endpoint, in continuous queries and
+in `DELETE` predicates; Arc's own use of them is unaffected. Every function of
+the S3 cache extension is refused by name prefix, including any a newer build
+of the extension adds. The extension review test now loads each extension Arc
+loads itself and requires a decision on every function it adds.
+
+DuckDB's automatic extension loading and installing are also switched off
+once Arc's sandbox is active, as defence in depth: every extension Arc uses is
+loaded at startup, before then.
+
+Full technical detail will accompany the corresponding security advisory once
+it is published.
+
 ## Security: more DuckDB functions are refused in user SQL
 
 Some functions of the DuckDB release Arc links were not covered by the checks
@@ -7250,6 +7595,58 @@ negative or unparseable value is a startup error naming the value rather than
 an unbounded operation.
 
 ## Bug fixes
+
+### Fix: a query rejected by DuckDB no longer answers as a server failure ([#1969](https://github.com/Basekick-Labs/arc/issues/1969))
+
+The JSON, Arrow IPC, MessagePack and measurement query routes now answer `400`
+for statement errors, such as a missing column, invalid syntax or an unknown
+function, with the same body as before.
+
+- DuckDB storage and network errors, and out-of-memory errors, now answer
+  `503`.
+- Other failures keep `500`. That covers anything wrong with a file in
+  storage, which neither the query nor a retry can fix:
+  - a damaged Parquet file, whether the damage is in its footer or in a data
+    page the query reads;
+  - a column whose type conflicts across a measurement's files.
+- Flight SQL `DoGet` maps the query's `400` to `INVALID_ARGUMENT`, as its
+  prepare path already does, and `503` to `UNAVAILABLE`.
+- The estimate route and DELETE are unchanged.
+
+**What this changes for clients.** A published status code changes, so check
+anything that keys on the old `500`:
+
+- **Retries.** A query that fails on storage or memory now answers `503`,
+  which retry logic treats as worth retrying. The Python SDK retries `503` on
+  reads by default.
+  - That includes running out of memory, so a retry lands on a node that is
+    still short of it.
+  - It includes a file Arc expected to read that is gone, other than the case
+    Arc already answered with `503` and "retry the query".
+  - These new `503`s carry no `Retry-After`.
+- **Statement errors.** A misspelled column now answers `400`. Retrying it
+  can't help, and it no longer counts in a 5xx error rate.
+- **arc-mcp.** Current releases key on the old `500`. They lose the
+  out-of-memory hint and show only the first line of a statement error,
+  without DuckDB's candidate columns. The fix is tracked in
+  [Basekick-Labs/arc-mcp#50](https://github.com/Basekick-Labs/arc-mcp/issues/50).
+
+Contributed by [@efegokdemir](https://github.com/efegokdemir) in [#1974](https://github.com/Basekick-Labs/arc/pull/1974).
+### Fix: a null UNION value no longer arrives as the string "(null)" ([#1973](https://github.com/Basekick-Labs/arc/issues/1973))
+
+A query returning a DuckDB `UNION` column sent a null value as the string
+`"(null)"` on `/api/v1/query`, `/api/v1/query/:measurement` and
+`/api/v1/query/msgpack`, instead of `null`. DuckDB sends a union with the null in the selected member
+rather than on the column itself, and Arc's encoders checked only the
+column. They now find the null wherever it sits, so it arrives as JSON `null`
+or MessagePack nil. Non-null values are unchanged: a string under an
+`unknown:` type.
+
+The same fix covers two cases DuckDB doesn't produce but another engine may:
+a dictionary value that is null behind a valid index, and run-end-encoded
+columns. DuckDB sends `ENUM` as a dictionary with its nulls on the index,
+which was already correct. Arrow IPC and Flight SQL send the Arrow column as
+it is and were never affected.
 
 ### Cgroup memory defaults leave headroom for Go allocations (#1367)
 
@@ -12489,7 +12886,7 @@ the data path skips.
 Reaching this at all needs a file with a very long name dropped under
 `_compaction_state/`; Arc's own state keys are short and fixed-shape.
 
-### A failed write to a remote backup destination no longer leaves an object behind ([#1101](https://github.com/Basekick-Labs/arc/issues/1101))
+### A failed copy to a remote backup destination no longer leaves an object behind ([#1101](https://github.com/Basekick-Labs/arc/issues/1101))
 
 Backup cleanup only ran for a destination that stages its writes, which in
 practice means a local directory: it removed the `.part` file and stopped.
@@ -12500,14 +12897,17 @@ That is true and it was the wrong conclusion. Neither commits anything on a
 failed upload (the AWS SDK aborts its own multipart, and an Azure block-blob
 commit is atomic), but a commit that *succeeds* while its response is lost
 leaves an object that no backup references. Cleanup now deletes the
-destination key in that case, logs at debug if the delete itself fails, and
+destination key in that case (S3, Azure and GCS alike), logs at debug if the delete itself fails, and
 never fails the backup over it. The copy of the metadata database, which had
 no cleanup at all, is covered too.
 
-Nothing changes for you yet. A backup destination is still always a local
-directory, which does stage, so the new branch is unreachable until a backup
-can be sent to a named remote target. This lands now because that is the
-change it is a prerequisite for.
+This covers the files copied into a backup, not the backup manifest or the
+run index, which are deliberately never deleted after a failed write (#1110).
+A manifest that landed on the default target belongs to a complete backup; on
+any other target the run is partial either way and restore refuses it. The
+run index is overwritten in place and is the record that lets a listing find
+an aborted run's leftovers. The config copy gained a cleanup of its own in
+#1110, on every kind of target.
 
 Restore cleanup deliberately did not change: it is handed live data keys, and
 since a failed overwrite leaves the previous object intact, deleting there

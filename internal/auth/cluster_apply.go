@@ -303,6 +303,9 @@ func (am *AuthManager) ApplyRevokeToken(id int64) error {
 // NOT returned as an error — the desired post-state (no row) is the
 // same either way. Gemini #451 round-3 review.
 func (am *AuthManager) ApplyDeleteToken(id int64) error {
+	// A cluster token's row going may leave a name this node's publication
+	// had to count while the delete was between the FSM and SQLite (#1992).
+	defer am.NotifyNodeLocalTokensChanged()
 	defer am.tokenRowChanged(id) // RBAC's per-token cache reads this row (#1630)
 	if id == 0 {
 		return fmt.Errorf("ApplyDeleteToken: id required")

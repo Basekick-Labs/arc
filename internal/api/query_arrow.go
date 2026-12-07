@@ -915,7 +915,7 @@ func (h *QueryHandler) executeQueryArrow(c *fiber.Ctx) error {
 			h.queryRegistry.Fail(queryID, sqlutil.SanitizeErrText(err.Error()))
 		}
 		h.logger.Error().Err(err).Str("sql", sqlutil.ForLog(req.SQL)).Msg("Arrow query execution failed")
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+		return c.Status(queryFailureStatusCode(err)).JSON(fiber.Map{
 			"success": false,
 			"error":   clientErrText(h.logger, err),
 		})
@@ -1218,8 +1218,10 @@ func normalizeDecimalSchemaForMode(schema *arrow.Schema, mode string) *decimalCa
 	}
 }
 
-// castDecimalBatch replaces decimal columns in the batch with int64 or float64
-// using arrow-go's compute.CastArray (SIMD-optimized, handles nulls via bitmap).
+// castDecimalBatch replaces decimal columns in the batch with int64 or float64.
+// A Decimal128 column cast to float64 goes through castDecimal128ToFloat64,
+// which rounds each value to the nearest float64 (#2014); every other cast
+// uses arrow-go's compute.CastArray (handles nulls via bitmap).
 // The returned record must be Released by the caller.
 func castDecimalBatch(batch arrow.Record, info *decimalCastInfo) (arrow.Record, error) {
 	cols := make([]arrow.Array, batch.NumCols())
@@ -1232,7 +1234,17 @@ func castDecimalBatch(batch arrow.Record, info *decimalCastInfo) (arrow.Record, 
 			cols[i] = batch.Column(i)
 			continue
 		}
-		casted, err := compute.CastArray(ctx, batch.Column(i), compute.SafeCastOptions(target))
+		var casted arrow.Array
+		var err error
+		if target.ID() == arrow.FLOAT64 {
+			if values, ok := batch.Column(i).(*array.Decimal128); ok {
+				casted, err = castDecimal128ToFloat64(values)
+			} else {
+				casted, err = compute.CastArray(ctx, batch.Column(i), compute.SafeCastOptions(target))
+			}
+		} else {
+			casted, err = compute.CastArray(ctx, batch.Column(i), compute.SafeCastOptions(target))
+		}
 		if err != nil {
 			// Release any arrays we already allocated
 			for _, a := range toRelease {
@@ -1249,6 +1261,28 @@ func castDecimalBatch(batch arrow.Record, info *decimalCastInfo) (arrow.Record, 
 		a.Release()
 	}
 	return rec, nil
+}
+
+func castDecimal128ToFloat64(values *array.Decimal128) (*array.Float64, error) {
+	builder := array.NewFloat64Builder(memory.DefaultAllocator)
+	defer builder.Release()
+
+	scale := values.DataType().(*arrow.Decimal128Type).Scale
+	builder.Reserve(values.Len())
+	for i := 0; i < values.Len(); i++ {
+		if values.IsNull(i) {
+			builder.AppendNull()
+			continue
+		}
+
+		converted, err := decimal128ToFloat64(values.Value(i), scale)
+		if err != nil {
+			return nil, fmt.Errorf("convert decimal at row %d: %w", i+1, err)
+		}
+		builder.Append(converted)
+	}
+
+	return builder.NewFloat64Array(), nil
 }
 
 // sqlTypeToArrowType converts SQL type names to Arrow types

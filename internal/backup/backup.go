@@ -1235,16 +1235,54 @@ func (m *Manager) CreateBackup(ctx context.Context, opts BackupOptions) (*Backup
 			return nil, err
 		}
 		manifestPath := backupID + "/manifest.json"
-		// No cleanupPartialBackupWrite here, deliberately, and of the two
-		// uncompensated writes this is the one that matters most once a
-		// destination can be remote: ListBackups keys on manifest.json, so a
-		// committed-but-unreported manifest would make a failed run look like a
-		// complete backup. Left out only to keep #1101 to the WriteReader sites it
-		// was scoped to; tracked as #1110 with the config copy in backupConfig.
+		// No cleanupPartialBackupWrite here, deliberately and permanently
+		// (#1110). The only way a failed Write leaves a manifest behind is a
+		// commit that succeeded while the call reported an error: a lost
+		// response or a deadline that fired after the commit on S3, Azure or
+		// GCS, or a directory fsync failing after the rename on a local
+		// destination. Every other file of this leg landed before this write,
+		// and what such a manifest means depends on which leg it is:
+		//
+		//   - The DEFAULT leg commits last, so every other leg has already
+		//     committed: the backup is COMPLETE and restorable, in the same
+		//     state as a run whose finaliseRunIndex failed. Deleting the
+		//     manifest would turn it into an aborted run with all of its data
+		//     present and nothing a restore can read, to agree with an error
+		//     message.
+		//   - Any OTHER leg: the run stops here and the default leg never
+		//     commits, so the listing shows a partial run (its missing targets
+		//     named) and restore refuses it, manifest or not. Deleting this
+		//     one would gain nothing; DeleteBackup removes the run whole.
+		//
+		// TestManifestCommittedButFailedIsKept and
+		// TestRoutedManifestCommittedButFailedIsPartial pin both. (The run
+		// index is never compensated either: it is overwritten in place.)
+		//
+		// The run reports failed and run.fail marks this leg failed even when
+		// its manifest landed, so a Warn line says what the operator should
+		// check: on the default leg the backup may be complete, which "failed"
+		// must not hide; on any other leg it is partial either way. The log,
+		// not the error: the returned error and /status keep main's text
+		// (/status has carried the bare storage error since 26.09; the
+		// returned error is only logged). The line carries no Err: the
+		// caller (BackupHandler.CreateBackup) logs the returned error at Error
+		// already. Decided from the leg alone, with no Exists probe, so this
+		// diagnostic cannot add a failure of its own.
 		manifestCtx, cancelManifest := withDestinationTimeout(ctx)
 		err = leg.target.backend.Write(manifestCtx, manifestPath, manifestData)
 		cancelManifest()
 		if err != nil {
+			warn := m.logger.Warn().Str("backup_id", backupID)
+			if leg.target.name != "" {
+				warn.Str("target", leg.target.name)
+			}
+			if leg == run.def {
+				warn.Str("backup_state", "complete_if_committed").
+					Msg("Manifest write failed on the default target; if the store committed it before the error, the backup is complete and listed: check the backup list before taking another")
+			} else {
+				warn.Str("default_target", run.def.target.name).Str("backup_state", "partial").
+					Msg("Manifest write failed on a non-default target, so the backup never committed on the default target and is partial whether or not this manifest landed; restore refuses it: delete it and take another")
+			}
 			progress.Status = "failed"
 			progress.Error = err.Error()
 			run.fail(leg)
@@ -2264,9 +2302,10 @@ func (m *Manager) cleanupPartialWrite(ctx context.Context, backend storage.Backe
 // WHAT THAT INVARIANT ACTUALLY RESTS ON, corrected (#1085 stage B2b-1). An
 // earlier draft of this comment claimed the premise moved from the code to the
 // configuration once a destination could be remote. It did not. Every one of
-// the four call sites — the data copy, the SQLite copy, the sidecar and the
-// warehouse copy — passes a key of the form "<backupID>/…" for an ID this run
-// minted, and no other writer in Arc produces that shape, so the key
+// the call sites — the data copy, the SQLite copy, the sidecar, the warehouse
+// copy and the Iceberg version hint, plus deleteBackupKey's own call at the
+// config copy (#1110) — passes a key of the form "<backupID>/…" for an ID
+// this run minted, and no other writer in Arc produces that shape, so the key
 // NAMESPACE is what makes the Delete safe — and that is a property of the
 // code, unchanged by where the destination points or how many there are.
 //
@@ -2294,8 +2333,9 @@ func (m *Manager) cleanupPartialWrite(ctx context.Context, backend storage.Backe
 // What each backend actually leaves behind, established against the vendored
 // SDKs rather than assumed:
 //
-//   - LocalBackend stages: "<key>.part" exists and the key does not. Removed
-//     through DeleteStaged, exactly as before.
+//   - LocalBackend's WriteReader stages: "<key>.part" exists and the key does
+//     not. Removed through DeleteStaged, exactly as before. (Its Write is
+//     different; see below.)
 //   - S3 commits nothing on a failed write. A failed PutObject writes no
 //     object, and manager.Uploader defaults LeavePartsOnError to false, so a
 //     failed multipart calls AbortMultipartUpload itself
@@ -2304,35 +2344,70 @@ func (m *Manager) cleanupPartialWrite(ctx context.Context, backend storage.Backe
 //     then issues ONE CommitBlockList, or for a payload inside a single block
 //     one Upload (blockblob@v1.6.4 chunkwriting.go:146, :171). Uncommitted
 //     blocks are not readable and the service garbage-collects them.
+//   - GCS commits nothing either: the object appears only when the request
+//     carrying the reader's EOF finalises the upload (GCSBackend.writeReader).
+//
+// Two call sites use Write rather than WriteReader. On S3, Azure and GCS,
+// Write is WriteReader over the bytes. On LocalBackend, Write stages through
+// a temporary file it removes itself, so DeleteStaged finds nothing; the one
+// way it leaves a file behind is a directory fsync failing after the rename.
+// The Iceberg version hint comes here and leaves that file, in a run that
+// fails anyway and that DeleteBackup removes whole. The config copy does not
+// come here: the run survives its failure, so it calls deleteBackupKey on
+// every backend (see backupConfig).
 //
 // So the Delete below covers exactly one case: the commit SUCCEEDED and the
 // success never came back — a lost response, or a retry that reported the
 // error after the object had landed. That is the only way a committed object
-// sits at the key after WriteReader returned an error. It is cheap insurance
-// against that, and it is honest about what it does not reach: a Delete cannot
-// abort an abandoned S3 multipart upload (the SDK's own abort runs on the
-// failing context, so a CANCELLED one leaves parts behind — buckets taking
-// Arc backups want an AbortIncompleteMultipartUpload lifecycle rule), and it
-// cannot touch uncommitted Azure blocks.
+// sits at the key after a write returned an error on S3, Azure or GCS. It is
+// cheap insurance against that, and it is honest about what it does not
+// reach: a Delete cannot abort an abandoned S3 multipart upload (the SDK's
+// own abort runs on the failing context, so a CANCELLED one leaves parts
+// behind — buckets taking Arc backups want an AbortIncompleteMultipartUpload
+// lifecycle rule), and it cannot touch uncommitted Azure blocks.
 //
 // Best-effort, like the staging branch: logged at Debug and never fatal. The
 // write already failed and that error is the one the caller must surface.
+//
+// Bounded by destinationProbeTimeout, derived from the caller's context so a
+// shorter deadline there still wins (#1110). Callers hand in the run's
+// context, not the write's (which a deadline may be the very thing that
+// expired), and the run's is backup.operation_timeout (two hours by
+// default): an unbounded
+// Delete against a stalled store would hold the run and the operation lock
+// that long. That matters most at the config copy, whose failure the run
+// otherwise survives in a minute and then carries on.
 func (m *Manager) cleanupPartialBackupWrite(ctx context.Context, dest backupTarget, destPath string) {
-	if si, ok := dest.backend.(storage.StagingInspector); ok {
-		if err := si.DeleteStaged(ctx, destPath); err != nil {
+	si, ok := dest.backend.(storage.StagingInspector)
+	if !ok {
+		if err := m.deleteBackupKey(ctx, dest, destPath); err != nil {
 			m.logger.Debug().
 				Str("path", destPath).
 				Err(err).
-				Msg("Could not remove partial staging file after a failed backup write")
+				Msg("Could not remove the backup destination key after a failed write")
 		}
 		return
 	}
-	if err := dest.backend.Delete(ctx, destPath); err != nil {
+	ctx, cancel := withDestinationTimeout(ctx)
+	defer cancel()
+	if err := si.DeleteStaged(ctx, destPath); err != nil {
 		m.logger.Debug().
 			Str("path", destPath).
 			Err(err).
-			Msg("Could not remove the backup destination key after a failed write")
+			Msg("Could not remove partial staging file after a failed backup write")
 	}
+}
+
+// deleteBackupKey removes a key this run wrote, after a write to it failed:
+// the Delete branch of cleanupPartialBackupWrite, and the whole of the config
+// copy's compensation (see backupConfig). Safe for the same reason, the key
+// namespace: destPath is "<backupID>/..." for an ID this run minted. Bounded
+// and best-effort exactly as described above: it returns the Delete's error
+// for the caller to log at its own level, and never fails anything itself.
+func (m *Manager) deleteBackupKey(ctx context.Context, dest backupTarget, destPath string) error {
+	ctx, cancel := withDestinationTimeout(ctx)
+	defer cancel()
+	return dest.backend.Delete(ctx, destPath)
 }
 
 // backupSQLite copies the shared SQLite database into the backup. Always the
@@ -2417,8 +2492,8 @@ func (m *Manager) backupSQLiteFile(ctx context.Context, dest backupTarget, backu
 // SECURITY: arc.toml typically contains plaintext credentials (S3 secret key,
 // Azure account key, cluster shared secret). The backup storage must be treated
 // as secret material with the same access controls as the live config.
-// Operators who cannot secure backup storage should set backup.include_config
-// to false in arc.toml.
+// Operators who cannot secure backup storage should send include_config=false
+// with the backup request (the default when any backup target is remote).
 func (m *Manager) backupConfig(ctx context.Context, dest backupTarget, backupID string) error {
 	data, err := os.ReadFile(m.configPath)
 	if err != nil {
@@ -2426,8 +2501,6 @@ func (m *Manager) backupConfig(ctx context.Context, dest backupTarget, backupID 
 	}
 
 	destPath := backupID + "/config/arc.toml"
-	// No cleanupPartialBackupWrite here either; see the manifest write and
-	// #1110.
 	// Bounded: arc.toml is small and fixed-size, so a minute is generous and a
 	// stalled destination must not hold the operation lock for the whole run
 	// budget. See destinationProbeTimeout.
@@ -2435,6 +2508,32 @@ func (m *Manager) backupConfig(ctx context.Context, dest backupTarget, backupID 
 	err = dest.backend.Write(writeCtx, destPath, data)
 	cancel()
 	if err != nil {
+		// Compensated (#1110): the caller tolerates this failure and records
+		// has_config=false, so a copy that committed while the call reported
+		// an error would leave arc.toml, with every target's credentials in
+		// it, in a backup whose manifest says it holds none. Restore reads it
+		// only behind has_config, so the copy is inert, but nothing would
+		// ever tell the operator it is there. The parent context, not
+		// writeCtx: a deadline that fired after the commit is the likeliest
+		// way here, and writeCtx is then already done.
+		//
+		// deleteBackupKey on EVERY backend, not cleanupPartialBackupWrite:
+		// a Write never leaves a staging file, so that helper's local branch
+		// would do nothing, and LocalBackend.Write keeps a file whose
+		// directory fsync failed after the rename. Its reasons for keeping
+		// one (the only copy of ingested rows, or a fixed key whose previous
+		// version a delete would take too; local_durable.go) do not apply to
+		// a key no earlier run wrote, so here it goes as well.
+		// Warn, not Debug: if this Delete fails too, the backup may still hold
+		// the config file its manifest says it does not, which is the state
+		// this cleanup exists to prevent, and an operator should hear of it.
+		if derr := m.deleteBackupKey(ctx, dest, destPath); derr != nil {
+			m.logger.Warn().
+				Str("backup_id", backupID).
+				Str("path", destPath).
+				Err(derr).
+				Msg("Could not remove a config copy that failed to write; the backup may still hold arc.toml although its manifest records has_config=false")
+		}
 		return fmt.Errorf("failed to write the config backup to %s: %w", dest.describe(), err)
 	}
 

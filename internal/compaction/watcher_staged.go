@@ -55,6 +55,9 @@ type stagedJobState struct {
 	// observers ran (#1207 d2a2b).
 	committed bool
 	consumed  bool
+	// woke: the finisher was woken once this node's view showed the object
+	// job finalizing (#2015).
+	woke bool
 }
 
 // stagedRegistry is the watcher state other goroutines read: the jobs in
@@ -63,7 +66,11 @@ type stagedJobState struct {
 type stagedRegistry struct {
 	mu         sync.Mutex
 	committing map[string]bool
-	inputs     map[string]bool
+	// inputs: how many local staged manifests list each input (#2011: kept
+	// up to date as manifests come and go, not rebuilt per poll).
+	inputs map[string]int
+	// paths: the local staged manifests (PendingCommits skips them).
+	paths map[string]bool
 }
 
 func (w *CompletionWatcher) stagedState(job string) *stagedJobState {
@@ -82,7 +89,7 @@ func (w *CompletionWatcher) stagedState(job string) *stagedJobState {
 func (w *CompletionWatcher) LocallyStagedInput(path string) bool {
 	w.reg.mu.Lock()
 	defer w.reg.mu.Unlock()
-	return w.reg.inputs[path]
+	return w.reg.inputs[path] > 0
 }
 
 // HasStagedJob reports whether this node holds a completion manifest for job
@@ -93,23 +100,6 @@ func (w *CompletionWatcher) HasStagedJob(job string) bool {
 	}
 	_, err := os.Stat(filepath.Join(w.cfg.Dir, job+".json"))
 	return err == nil
-}
-
-// refreshStagedInputs records the inputs of the staged manifests listed now.
-func (w *CompletionWatcher) refreshStagedInputs(paths []string) {
-	inputs := map[string]bool{}
-	for _, p := range paths {
-		m, err := readCompletionManifest(p)
-		if err != nil || m.State != CompletionStateStaged {
-			continue
-		}
-		for _, in := range m.Inputs {
-			inputs[in.Path] = true
-		}
-	}
-	w.reg.mu.Lock()
-	w.reg.inputs = inputs
-	w.reg.mu.Unlock()
 }
 
 func (w *CompletionWatcher) setCommitting(job string, on bool) {
@@ -140,52 +130,57 @@ func stagedJobOf(m *CompletionManifest) (StagedJob, bool) {
 		Object: m.StagedObject, CreatedAt: m.CreatedAt}, true
 }
 
-// applyStaged drives one staged manifest one step.
-func (w *CompletionWatcher) applyStaged(ctx context.Context, path string, m *CompletionManifest) {
+// applyStaged drives one staged manifest one step, and reports how a Stage
+// it sent was answered (stagedNone when it sent none).
+//
+// The caller has synced the manifest in this poll (applyBacklog's one
+// barrier per pass, #2011): every command this node sent for the job went
+// out in an earlier pass, so the local view holds it. The steps that delete
+// local files barrier again themselves (commitStaged, endStaged), except a
+// waiting job the backlog pass found dead, which ends on the pass's view
+// (endStagedAs, synced).
+func (w *CompletionWatcher) applyStaged(ctx context.Context, path string, m *CompletionManifest) StagedOutcome {
 	sc := w.cfg.Staged
 	if sc == nil || w.cfg.Storage == nil {
 		w.logger.Warn().Str("job_id", m.JobID).Msg("A staged compaction manifest with no staged commit wired; leaving it")
-		return
+		return stagedNone
 	}
 	job, ok := stagedJobOf(m)
 	if !ok {
 		w.logger.Error().Str("job_id", m.JobID).Msg("Malformed staged compaction manifest; dropping the job (its inputs were never touched)")
-		w.endStaged(ctx, path, m.JobID, nil, "malformed manifest")
-		return
+		w.endStaged(ctx, path, StagedJob{JobID: m.JobID}, "malformed manifest")
+		return stagedNone
 	}
 	st := w.stagedState(job.JobID)
-	if err := sc.SyncManifest(ctx); err != nil {
-		w.manifestsNotLeader.Add(1)
-		return
-	}
 	if job.Object {
-		w.applyStagedObject(ctx, path, job, st)
-		return
+		return w.applyStagedObject(ctx, path, job, st)
 	}
 	status := sc.Status(job)
 	if status.Committed {
 		w.commitStaged(ctx, path, job, st)
-		return
+		return stagedNone
 	}
 	if w.pausedByGate() {
 		// A restore may replace the manifest: no job stays staged across it.
+		// (applyBacklog brings only cluster-staged jobs here under a pause;
+		// a job the cluster never staged waits for the pause to end, #2011.)
 		if status.Staged {
 			if err := sc.Abort(ctx, job.JobID, "compaction paused"); err != nil {
-				return
+				return stagedNone
 			}
 		}
-		w.endStaged(ctx, path, job.JobID, job.Inputs, "a compaction pause started")
-		return
+		w.endStaged(ctx, path, job, "a compaction pause started")
+		return stagedNone
 	}
 	now := time.Now()
 	if !status.Staged {
 		if st.staged {
-			w.endStaged(ctx, path, job.JobID, job.Inputs, "the cluster dropped the staged job")
-			return
+			w.endStaged(ctx, path, job, "the cluster dropped the staged job")
+			return stagedNone
 		}
 		if !w.verifyStaged(ctx, job, st) {
-			w.endStaged(ctx, path, job.JobID, job.Inputs, "the staged output is missing or damaged")
-			return
+			w.endStaged(ctx, path, job, "the staged output is missing or damaged")
+			return stagedNone
 		}
 		out, err := sc.Stage(ctx, job)
 		switch out {
@@ -194,11 +189,11 @@ func (w *CompletionWatcher) applyStaged(ctx context.Context, path string, m *Com
 		case StagedCommitted:
 			w.commitStaged(ctx, path, job, st)
 		case StagedRefused:
-			w.endStaged(ctx, path, job.JobID, job.Inputs, "the cluster refused to stage it: "+errText(err))
+			w.endStaged(ctx, path, job, "the cluster refused to stage it: "+errText(err))
 		default:
 			w.logger.Debug().Err(err).Str("job_id", job.JobID).Msg("Staging the compaction deferred; retrying")
 		}
-		return
+		return out
 	}
 	st.staged = true
 	if st.stagedAt.IsZero() {
@@ -208,18 +203,18 @@ func (w *CompletionWatcher) applyStaged(ctx context.Context, path string, m *Com
 		deadline := stagedHolderWait + time.Duration(job.Output.SizeBytes/stagedHolderRate)*time.Second
 		if now.Sub(st.stagedAt) > deadline {
 			if err := sc.Abort(ctx, job.JobID, "no node pulled the staged output in time"); err != nil {
-				return
+				return stagedNone
 			}
-			w.endStaged(ctx, path, job.JobID, job.Inputs, "no node pulled the staged output in time")
+			w.endStaged(ctx, path, job, "no node pulled the staged output in time")
 		}
-		return
+		return stagedNone
 	}
 	if !w.verifyStaged(ctx, job, st) {
 		if err := sc.Abort(ctx, job.JobID, "staged output missing"); err != nil {
-			return
+			return stagedNone
 		}
-		w.endStaged(ctx, path, job.JobID, job.Inputs, "the staged output is missing or damaged")
-		return
+		w.endStaged(ctx, path, job, "the staged output is missing or damaged")
+		return stagedNone
 	}
 	if !st.observed && w.cfg.BeforeCommit != nil {
 		w.cfg.BeforeCommit(job.Output.Path)
@@ -231,12 +226,13 @@ func (w *CompletionWatcher) applyStaged(ctx context.Context, path string, m *Com
 		w.commitStaged(ctx, path, job, st)
 	case StagedRefused:
 		if aerr := sc.Abort(ctx, job.JobID, "commit refused"); aerr != nil {
-			return
+			return stagedNone
 		}
-		w.endStaged(ctx, path, job.JobID, job.Inputs, "the cluster refused the commit: "+errText(err))
+		w.endStaged(ctx, path, job, "the cluster refused the commit: "+errText(err))
 	default:
 		w.logger.Debug().Err(err).Str("job_id", job.JobID).Msg("Committing the compaction deferred; retrying")
 	}
+	return stagedNone
 }
 
 // stagedObjectMaxAge: an object job's staged output older than this when it
@@ -251,61 +247,63 @@ const stagedObjectMaxAge = 30 * time.Minute
 // objects and ends the job; this node then drops its manifest. The input
 // objects are never deleted here: until the commit they are the data, after
 // it the finisher owns them.
-func (w *CompletionWatcher) applyStagedObject(ctx context.Context, path string, job StagedJob, st *stagedJobState) {
+func (w *CompletionWatcher) applyStagedObject(ctx context.Context, path string, job StagedJob, st *stagedJobState) StagedOutcome {
 	sc := w.cfg.Staged
 	status := sc.Status(job)
 	if status.Finalizing || status.Committed {
 		w.commitStagedObject(ctx, path, job, st, status)
-		return
+		return stagedNone
 	}
 	if st.committed {
 		// Committed here, and the job ended (finished, or its output left
-		// the manifest and the finisher cleaned up).
-		w.dropStagedObjectManifest(path, job, "finished")
-		return
+		// the manifest and the finisher cleaned up, or reverted).
+		w.endCommittedObject(ctx, path, job, st)
+		return stagedNone
 	}
 	if w.pausedByGate() {
 		// A restore may replace the manifest: no uncommitted job stays
 		// staged across it.
 		if status.Staged {
 			if err := sc.Abort(ctx, job.JobID, "compaction paused"); err != nil {
-				return
+				return stagedNone
 			}
 		}
 		w.endStagedObject(ctx, path, job, "a compaction pause started")
-		return
+		return stagedNone
 	}
+	stagedNow := false
 	if !status.Staged {
 		if st.staged {
 			w.endStagedObject(ctx, path, job, "the cluster dropped the staged job")
-			return
+			return stagedNone
 		}
 		if !job.CreatedAt.IsZero() && time.Since(job.CreatedAt) > stagedObjectMaxAge {
 			w.endStagedObject(ctx, path, job, "the staged output is too old to stage")
-			return
+			return stagedNone
 		}
 		ok, err := w.verifyStagedObject(ctx, job)
 		if err != nil {
 			w.logger.Debug().Err(err).Str("job_id", job.JobID).Msg("Checking the staged output failed; retrying")
-			return
+			return stagedNone
 		}
 		if !ok {
 			w.endStagedObject(ctx, path, job, "the staged output is missing or damaged")
-			return
+			return stagedNone
 		}
 		out, err := sc.Stage(ctx, job)
 		switch out {
 		case StagedOK:
 			st.staged, st.stagedAt = true, time.Now()
+			stagedNow = true
 		case StagedCommitted:
-			w.commitStagedObject(ctx, path, job, st, sc.Status(job))
-			return
+			w.markObjectCommitted(job, st)
+			return stagedNone
 		case StagedRefused:
 			w.endStagedObject(ctx, path, job, "the cluster refused to stage it: "+errText(err))
-			return
+			return stagedNone
 		default:
 			w.logger.Debug().Err(err).Str("job_id", job.JobID).Msg("Staging the compaction deferred; retrying")
-			return
+			return out
 		}
 	}
 	st.staged = true
@@ -316,15 +314,72 @@ func (w *CompletionWatcher) applyStagedObject(ctx context.Context, path string, 
 	out, err := sc.Commit(ctx, job)
 	switch out {
 	case StagedOK, StagedCommitted:
-		w.commitStagedObject(ctx, path, job, st, sc.Status(job))
+		w.markObjectCommitted(job, st)
 	case StagedRefused:
 		if aerr := sc.Abort(ctx, job.JobID, "commit refused"); aerr != nil {
-			return
+			return stagedNone
 		}
 		w.endStagedObject(ctx, path, job, "the cluster refused the commit: "+errText(err))
 	default:
 		w.logger.Debug().Err(err).Str("job_id", job.JobID).Msg("Committing the compaction deferred; retrying")
 	}
+	if stagedNow {
+		// The slot it took counts against the backlog pass's free slots.
+		return StagedOK
+	}
+	return stagedNone
+}
+
+// markObjectCommitted records that this node committed an object job (#2015).
+// Nothing reads the job's status in this pass: on a node that is not the Raft
+// leader the commit applied on the leader and may not have applied here yet,
+// and a stale view (still staged, not finalizing) reads as "the job ended".
+// The next pass syncs the manifest first and drives the job from there; the
+// job counts as committing meanwhile, so a pause waits for it.
+func (w *CompletionWatcher) markObjectCommitted(job StagedJob, st *stagedJobState) {
+	st.staged, st.committed = true, true
+	w.setCommitting(job.JobID, true)
+}
+
+// endCommittedObject ends an object job this node committed that the cluster
+// no longer lists as finalizing or committed (#2015). The job is over, so it
+// no longer counts as committing (a pause waits on nothing here). Its
+// consumed-inputs observer runs first if it has not (it failed, or the job
+// ended before this node saw it finalizing), unless the finisher reverted it:
+// its inputs are registered again (a Raft command, so the pass barrier's view
+// shows it) and were not compacted into anything. The compacted-into
+// observer does not run here: the output is not registered any more.
+func (w *CompletionWatcher) endCommittedObject(ctx context.Context, path string, job StagedJob, st *stagedJobState) {
+	w.setCommitting(job.JobID, false)
+	if st.consumed {
+		w.dropStagedObjectManifest(path, job, "finished")
+		return
+	}
+	sc := w.cfg.Staged
+	for _, in := range job.Inputs {
+		if sc.Registered(in.Path) {
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				w.logger.Warn().Err(err).Str("path", path).Msg("Could not remove the completion manifest; retrying")
+				return
+			}
+			delete(w.stagedJobs, job.JobID)
+			w.logger.Warn().Str("job_id", job.JobID).Str("input", in.Path).
+				Msg("Committed compaction was reverted (its inputs are registered again); nothing was compacted")
+			return
+		}
+	}
+	if w.cfg.OnCommitted != nil {
+		inputs := make([]string, 0, len(job.Inputs))
+		for _, in := range job.Inputs {
+			inputs = append(inputs, in.Path)
+		}
+		if err := w.cfg.OnCommitted(inputs); err != nil {
+			w.logger.Warn().Err(err).Str("job_id", job.JobID).Msg("Compaction committed and ended; its observers failed, retrying")
+			return
+		}
+	}
+	st.consumed = true
+	w.dropStagedObjectManifest(path, job, "finished")
 }
 
 // commitStagedObject: the object job is committed. Its observers run once
@@ -333,6 +388,14 @@ func (w *CompletionWatcher) applyStagedObject(ctx context.Context, path string, 
 func (w *CompletionWatcher) commitStagedObject(ctx context.Context, path string, job StagedJob, st *stagedJobState, status StagedStatus) {
 	st.committed = true
 	w.setCommitting(job.JobID, true)
+	// Wake the finisher once this node's view holds the commit: the wake at
+	// the commit itself is lost on a node that is not the Raft leader, whose
+	// finisher reads its local view (#2015). Before the observers, which may
+	// fail and retry.
+	if status.Finalizing && !st.woke {
+		st.woke = true
+		w.cfg.Staged.WakeFinisher()
+	}
 	if !st.consumed && w.cfg.OnCommitted != nil {
 		inputs := make([]string, 0, len(job.Inputs))
 		for _, in := range job.Inputs {
@@ -392,20 +455,31 @@ func (w *CompletionWatcher) verifyStagedObject(ctx context.Context, job StagedJo
 // while this node was down): its staged object and manifest. Its input
 // objects are the data and stay.
 func (w *CompletionWatcher) endStagedObject(ctx context.Context, path string, job StagedJob, why string) {
+	w.endStagedObjectAs(ctx, path, job, why, false)
+}
+
+// endStagedObjectAs is endStagedObject; quiet logs at Debug (the backlog
+// pass reports its drops in a summary). It reports whether the job ended.
+func (w *CompletionWatcher) endStagedObjectAs(ctx context.Context, path string, job StagedJob, why string, quiet bool) bool {
 	if err := w.cfg.Storage.Delete(ctx, job.StagedKey); err != nil && !storage.IsNotFound(err) {
 		w.logger.Warn().Err(err).Str("job_id", job.JobID).Msg("Could not remove the staged output; retrying")
-		return
+		return false
 	}
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		return
+		return false
 	}
 	delete(w.stagedJobs, job.JobID)
 	w.setCommitting(job.JobID, false)
 	if w.cfg.OnFinished != nil {
 		w.cfg.OnFinished()
 	}
+	if quiet {
+		w.logger.Debug().Str("job_id", job.JobID).Str("reason", why).Msg("Staged compaction ended without a commit by this node")
+		return true
+	}
 	w.logger.Warn().Str("job_id", job.JobID).Str("reason", why).
 		Msg("Staged compaction ended without a commit by this node; its inputs are untouched unless the cluster committed it")
+	return true
 }
 
 // verifyStaged checks the staged copy: its size every time, its checksum
@@ -495,37 +569,82 @@ func (w *CompletionWatcher) commitStaged(ctx context.Context, path string, job S
 
 // endStaged drops a job that did not commit: its staged copy and manifest.
 // An input the manifest no longer lists (and this node's outbox does not
-// own) was removed by someone else (a DELETE, retention, a commit of this
-// job before a crash); its local copy goes too, as its delete callback, lost
-// with the crash, would have done.
-func (w *CompletionWatcher) endStaged(ctx context.Context, path, job string, inputs []StagedInput, why string) {
+// own) was removed by someone else (a DELETE, retention, a re-home, a commit
+// of this job before a crash); its local copy goes too, as its delete
+// callback, lost with the crash, would have done. Not always here and now:
+// a re-home job's source is unlinked by the job once this node's reads from
+// before its latch end, a DELETE rewrite's old file by the delete workers
+// once the rewrite is on this node, and an input another compaction took by
+// the delete workers once that job's output is in place here; InputUnlink
+// says which (#2022, #2024).
+// The rest are removed before the job's manifest, so a failed removal is
+// retried with the job.
+//
+// A job the fresh view shows committed is not ended: it is finished instead
+// (#2011). Abort answers nil for a committed job, so a caller acting on an
+// older view (the pass barrier, a commit whose local apply is in flight)
+// would otherwise remove the staged directory, which may hold the output's
+// only copy.
+func (w *CompletionWatcher) endStaged(ctx context.Context, path string, sj StagedJob, why string) {
+	w.endStagedAs(ctx, path, sj, why, false)
+}
+
+// endStagedAs is endStaged; synced means the caller's view is fresh enough
+// for the local deletes without a barrier of its own, and reports the end in
+// a summary of its own (the backlog pass, for a waiting job it found dead:
+// the job was never staged, so it cannot be committed, and its inputs left
+// the manifest on that view; a path that left the manifest is not registered
+// again outside a pause). It reports whether the job ended.
+func (w *CompletionWatcher) endStagedAs(ctx context.Context, path string, sj StagedJob, why string, synced bool) bool {
+	job, inputs := sj.JobID, sj.Inputs
 	if len(inputs) > 0 {
 		sc := w.cfg.Staged
-		if err := sc.SyncManifest(ctx); err != nil {
-			return
+		if synced {
+			// A pause may have started since the pass looked: a restore
+			// could put inputs back.
+			if w.pausedByGate() {
+				return false
+			}
+		} else if err := sc.SyncManifest(ctx); err != nil {
+			return false
+		}
+		if sj.Output.Path != "" && sc.Status(sj).Committed {
+			w.commitStaged(ctx, path, sj, w.stagedState(job))
+			return false
 		}
 		for _, in := range inputs {
 			if sc.Registered(in.Path) || sc.HoldsRegistration(in.Path) {
 				continue
 			}
+			// Asked, not assumed: the input may have left the manifest
+			// for a re-home job or a DELETE rewrite whose own unlink waits
+			// for this node's reads (#2022).
+			if sc.InputUnlink(ctx, in.Path) != InputDeleteHere {
+				continue
+			}
 			if err := w.cfg.Storage.Delete(ctx, in.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return
+				return false
 			}
 		}
 	}
 	if mover, ok := w.cfg.Storage.(storage.ObjectMover); ok && validateJobID(job) == nil {
 		if err := mover.RemoveAll(ctx, StagedJobDir(job)); err != nil {
 			w.logger.Warn().Err(err).Str("job_id", job).Msg("Could not remove the staged directory; retrying")
-			return
+			return false
 		}
 	}
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		return
+		return false
 	}
 	delete(w.stagedJobs, job)
 	w.setCommitting(job, false)
+	if synced {
+		w.logger.Debug().Str("job_id", job).Str("reason", why).Msg("Staged compaction dropped")
+		return true
+	}
 	w.logger.Warn().Str("job_id", job).Str("reason", why).
-		Msg("Staged compaction dropped; its inputs are untouched and a later cycle compacts them")
+		Msg("Staged compaction dropped; its inputs stay unless they already left the cluster manifest, and a later cycle compacts them")
+	return true
 }
 
 // abortOrphanStaged aborts the uncommitted jobs this node staged and holds no

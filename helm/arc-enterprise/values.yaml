@@ -45,6 +45,22 @@ license:
   # named "license-key"). Otherwise the chart creates a Secret from `key`.
   existingSecret: ""
   key: ""                          # your ARC-ENT-... license key
+  # Offline licence file, for air-gapped clusters (#1996): verified from disk,
+  # no activation calls. It must be an unbound (site) licence file; a file
+  # bound to one machine cannot verify on Kubernetes. Set it INSTEAD of a key:
+  # Arc uses the file and ignores the key, and the chart refuses both.
+  #   - existingSecret: a Secret holding the file under `secretKey`
+  #       kubectl create secret generic arc-license-file --from-file=license.json=<file>
+  #   - content: the chart creates the Secret
+  #       helm install ... --set-file license.file.content=<file>
+  # Mounted read-only at /etc/arc/license (mode 0444). Arc reads it once at
+  # start: renewing content
+  # rolls the pods; after renewing an existingSecret, run
+  # kubectl rollout restart statefulset -l app.kubernetes.io/instance=<release>.
+  file:
+    existingSecret: ""
+    secretKey: license.json
+    content: ""
 
 # -----------------------------------------------------------------------------
 # Authentication — initial admin token
@@ -223,6 +239,16 @@ writer:
                                    # quorum once a single failure is absorbed. Arc logs a warning
                                    # while a cluster sits below 3 (#856). Drop to 1 only for a
                                    # single-node or development install, where HA is not expected.
+  # How the writer StatefulSet creates and removes pods (#1995):
+  #   OrderedReady (default): writer-N starts once writer-(N-1) is Ready.
+  #   Parallel: all writers start together, which shortens a fresh install
+  #     or a scale-up. Raft is still bootstrapped only by writer-0; the
+  #     others join it, retrying until it is up. Writers are never scaled
+  #     down under Parallel (the chart refuses it): switch back first.
+  # Kubernetes cannot change this on an existing StatefulSet: switching an
+  # installed release needs a `kubectl delete statefulset --cascade=orphan`;
+  # the chart refuses the upgrade and says how. See the README.
+  podManagementPolicy: OrderedReady
   resources:
     requests: { cpu: 500m, memory: 1Gi }
     limits:   { cpu: 4000m, memory: 8Gi }
@@ -343,6 +369,41 @@ securityContext:
   runAsUser: 1000
   seccompProfile:
     type: RuntimeDefault
+
+# -----------------------------------------------------------------------------
+# PodDisruptionBudgets (#1994): limit how many pods of a role a node drain, a
+# node-group upgrade or the cluster autoscaler may evict at once. By default
+# one per role (maxUnavailable: 1). Writers are the Raft voters: with three,
+# losing two stops ingest and every cluster-wide change. A budget is
+# necessary, not sufficient — drain one node at a time and see "Node drains"
+# in the README.
+#
+# Per role: set maxUnavailable OR minAvailable (an integer, or a percentage
+# such as "34%"), not both. A writer budget must keep a quorum: with n >= 3
+# writers, at most (n-1)/2 evictions at once, or the chart refuses it.
+# maxUnavailable: 0 blocks every voluntary eviction of that role.
+#
+# If you created your own PDB for Arc's pods (an earlier version of the docs
+# advised one), delete it, or set <role>.enabled: false: a pod selected by two
+# budgets cannot be evicted at all, and the chart refuses to install alongside
+# one.
+# -----------------------------------------------------------------------------
+podDisruptionBudget:
+  enabled: true
+  writer:
+    enabled: true
+    # maxUnavailable: 1
+  reader:
+    enabled: true
+    # maxUnavailable: 1
+  compactor:
+    enabled: true
+    # maxUnavailable: 1
+  # Kubernetes 1.27+. Unset uses the cluster default (IfHealthyBudget).
+  # AlwaysAllow lets a drain evict pods that are not Ready even when the
+  # budget is spent. Not recommended for writers: a writer that fails its
+  # readiness probe (storage credentials, for example) can still be a voter.
+  unhealthyPodEvictionPolicy: ""
 
 # -----------------------------------------------------------------------------
 # Global scheduling (role-level values above override these)

@@ -283,6 +283,16 @@ const (
 	// CommandBackupMark: a backup or restore running on a node (#1857), see
 	// rehome_backup.go.
 	CommandBackupMark
+	// The cluster database registry (#1988), see database_registry.go.
+	// CommandEnableDatabaseRegistry turns its flag on once every node
+	// supports it; the others record, remove and backfill databases.
+	CommandEnableDatabaseRegistry
+	CommandRegisterDatabases
+	CommandUnregisterDatabase
+	CommandBackfillDatabases
+	// Node-local token names (#1992), see node_local_tokens.go.
+	CommandEnableNodeLocalTokens
+	CommandSetNodeLocalTokens
 )
 
 // Command represents a command to be applied to the FSM.
@@ -592,6 +602,9 @@ type TokenEntry struct {
 // CreateTokenPayload is the payload for CommandCreateToken.
 type CreateTokenPayload struct {
 	Token TokenEntry `json:"token"`
+	// ExemptNodeLocal skips the node-local name check (#1992): the
+	// bootstrap admin and recovery tokens only.
+	ExemptNodeLocal bool `json:"exempt_node_local,omitempty"`
 }
 
 // UpdateTokenPayload is the payload for CommandUpdateToken. Optional fields
@@ -940,6 +953,16 @@ type ClusterFSM struct {
 	governanceEnabled  bool
 	governancePolicies map[int64]*GovernancePolicyEntry
 	governanceSeq      int64
+	// The database registry (#1988), see database_registry.go.
+	databasesEnabled    bool
+	databasesBackfilled bool
+	databases           map[string]time.Time
+	databaseTombstones  map[string]uint64
+	// Node-local token names (#1992), see node_local_tokens.go:
+	// nodeLocalTokens node -> name -> id; nodeLocalNames name -> node -> id.
+	nodeLocalTokensEnabled bool
+	nodeLocalTokens        map[string]map[string]int64
+	nodeLocalNames         map[string]map[string]int64
 	// policyAdoptChoice: an admin's pending choice of node, per kind.
 	policyAdoptChoice map[string]*PolicyAdoptChoice
 	// onPoliciesChanged: AddPoliciesChangedCallback.
@@ -1051,6 +1074,10 @@ func NewClusterFSM(logger zerolog.Logger) *ClusterFSM {
 		policyAdoptChoice:       map[string]*PolicyAdoptChoice{},
 		cqs:                     map[int64]*CQEntry{},
 		governancePolicies:      map[int64]*GovernancePolicyEntry{},
+		databases:               map[string]time.Time{},
+		databaseTombstones:      map[string]uint64{},
+		nodeLocalTokens:         map[string]map[string]int64{},
+		nodeLocalNames:          map[string]map[string]int64{},
 
 		logger: logger.With().Str("component", "cluster-fsm").Logger(),
 	}
@@ -1497,6 +1524,18 @@ func (f *ClusterFSM) Apply(log *raft.Log) interface{} {
 		return f.policiesChangedIfApplied(f.applySetGovernancePolicy(cmd.Payload))
 	case CommandDeleteGovernancePolicy:
 		return f.policiesChangedIfApplied(f.applyDeleteGovernancePolicy(cmd.Payload))
+	case CommandEnableNodeLocalTokens:
+		return f.applyEnablePolicyKind(PolicyKindNodeLocalTokens, cmd.Payload)
+	case CommandSetNodeLocalTokens:
+		return f.applySetNodeLocalTokens(cmd.Payload)
+	case CommandEnableDatabaseRegistry:
+		return f.applyEnablePolicyKind(PolicyKindDatabases, cmd.Payload)
+	case CommandRegisterDatabases:
+		return f.applyRegisterDatabases(cmd.Payload)
+	case CommandUnregisterDatabase:
+		return f.applyUnregisterDatabase(cmd.Payload, log.Index)
+	case CommandBackfillDatabases:
+		return f.applyBackfillDatabases(cmd.Payload)
 	case CommandIcebergPathsChanged:
 		return f.applyIcebergPathsChanged(cmd.Payload)
 	case CommandIcebergDatabaseDropped:
@@ -1844,6 +1883,12 @@ func (f *ClusterFSM) applyRemoveNode(payload []byte) interface{} {
 	f.rehomeNodeRemovedLocked(p.NodeID, f.applyStarted.Load())
 	f.backupMarksNodeRemovedLocked(p.NodeID)
 	delete(f.readFences, p.NodeID)
+	// Its published node-local token names (#1992): kept when it leaves (a
+	// restart, its rows are still there), dropped when an operator removes
+	// it or its departure expires.
+	if p.Reason != RemoveReasonLeave {
+		f.dropNodeLocalTokensLocked(p.NodeID)
+	}
 	// A removed node no longer holds the cold mark fence or counts toward
 	// its liveness (#1552).
 	f.coldMarkNodeRemovedLocked(p.NodeID)
@@ -1933,6 +1978,10 @@ func (f *ClusterFSM) ReferencesNode(id string) bool {
 	}
 	// readFences (applyRemoveNode)
 	if _, ok := f.readFences[id]; ok {
+		return true
+	}
+	// node-local token names (applyRemoveNode, #1992)
+	if _, ok := f.nodeLocalTokens[id]; ok {
 		return true
 	}
 	// compactionNodeRemovedLocked
@@ -2846,6 +2895,17 @@ func (f *ClusterFSM) applyCreateToken(payload []byte, logIndex uint64) interface
 			Msg("Duplicate token name create refused")
 		return fmt.Errorf("create token: %w", &tokenNameExistsError{name: entry.Name})
 	}
+	// A name a node-local token holds on some node (#1992): it would not be
+	// stored there. After the duplicate check, so an identical replay of a
+	// create that committed before that node published still applies.
+	if !p.ExemptNodeLocal {
+		if node, id, held := f.nodeLocalHolderLocked(entry.Name); held {
+			f.mu.Unlock()
+			f.logger.Debug().Str("name", entry.Name).Str("node_id", node).Uint64("log_index", logIndex).
+				Msg("Token create refused: a node-local token holds the name")
+			return fmt.Errorf("create token: %w", &nodeLocalNameError{name: entry.Name, node: node, id: id})
+		}
+	}
 	f.tokens[entry.ID] = &entry
 	f.tokensByPrefix[entry.TokenPrefix] = append(f.tokensByPrefix[entry.TokenPrefix], entry.ID)
 	f.tokensByName[entry.Name] = entry.ID
@@ -2922,6 +2982,16 @@ func (f *ClusterFSM) applyUpdateToken(payload []byte, logIndex uint64) interface
 				Uint64("log_index", logIndex).
 				Msg("Duplicate token name rename refused")
 			return fmt.Errorf("update token: %w", &tokenNameExistsError{name: p.Name})
+		}
+		// A new name a node-local token holds on some node (#1992); an
+		// unchanged name is no rename.
+		if p.Name != entry.Name {
+			if node, id, held := f.nodeLocalHolderLocked(p.Name); held {
+				f.mu.Unlock()
+				f.logger.Debug().Str("name", p.Name).Str("node_id", node).Int64("token_id", p.ID).Uint64("log_index", logIndex).
+					Msg("Token rename refused: a node-local token holds the name")
+				return fmt.Errorf("update token: %w", &nodeLocalNameError{name: p.Name, node: node, id: id})
+			}
 		}
 		// Maintain the name index: drop the old binding, add the new one.
 		delete(f.tokensByName, entry.Name)

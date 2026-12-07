@@ -52,8 +52,29 @@
         },
         "key": {
           "type": "string"
+        },
+        "file": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "description": "Offline licence file (#1996): a Secret (existingSecret) or the file itself (content, via --set-file). Instead of license.key/existingSecret, not with them.",
+          "properties": {
+            "existingSecret": {
+              "type": "string"
+            },
+            "secretKey": {
+              "type": "string",
+              "pattern": "^[-_a-zA-Z0-9][-._a-zA-Z0-9]*$"
+            },
+            "content": {
+              "type": "string"
+            }
+          }
         }
-      }
+      },
+      "additionalProperties": false
     },
     "auth": {
       "type": "object",
@@ -359,6 +380,18 @@
         },
         "extraEnv": {
           "type": "array"
+        },
+        "podManagementPolicy": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "OrderedReady",
+            "Parallel",
+            null
+          ],
+          "description": "How the writer StatefulSet creates and removes pods (#1995). Cannot change in place on an installed release."
         }
       }
     },
@@ -535,6 +568,135 @@
     },
     "fullnameOverride": {
       "type": "string"
+    },
+    "podDisruptionBudget": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "description": "PodDisruptionBudgets, one per role (#1994). Per role, maxUnavailable or minAvailable (integer or percentage), not both; default maxUnavailable 1.",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "writer": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "maxUnavailable": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "string",
+                  "pattern": "^(100|[1-9]?[0-9])%$"
+                }
+              ]
+            },
+            "minAvailable": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "string",
+                  "pattern": "^(100|[1-9]?[0-9])%$"
+                }
+              ]
+            }
+          }
+        },
+        "reader": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "maxUnavailable": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "string",
+                  "pattern": "^(100|[1-9]?[0-9])%$"
+                }
+              ]
+            },
+            "minAvailable": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "string",
+                  "pattern": "^(100|[1-9]?[0-9])%$"
+                }
+              ]
+            }
+          }
+        },
+        "compactor": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "maxUnavailable": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "string",
+                  "pattern": "^(100|[1-9]?[0-9])%$"
+                }
+              ]
+            },
+            "minAvailable": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "string",
+                  "pattern": "^(100|[1-9]?[0-9])%$"
+                }
+              ]
+            }
+          }
+        },
+        "unhealthyPodEvictionPolicy": {
+          "type": "string",
+          "enum": [
+            "",
+            "IfHealthyBudget",
+            "AlwaysAllow"
+          ]
+        }
+      }
     }
   }
 }

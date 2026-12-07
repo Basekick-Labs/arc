@@ -217,6 +217,12 @@ type Coordinator struct {
 	cqPolicies clusterPoliciesGate
 	// governancePolicies: the same for the governance flag (#1627).
 	governancePolicies clusterPoliciesGate
+	// databaseRegistryGate, databaseRegistry: the database registry's flag (#1988) and its backfill.
+	databaseRegistryGate clusterPoliciesGate
+	// nodeLocalTokensGate, nodeLocalTokens: node-local token names (#1992).
+	nodeLocalTokensGate clusterPoliciesGate
+	nodeLocalTokens     nodeLocalTokensState
+	databaseRegistry    databaseRegistryState
 	// adoptMu serializes adoption passes: the loop's and an admin's nudge.
 	adoptMu         sync.Mutex
 	policyListersMu sync.Mutex
@@ -631,7 +637,7 @@ func NewCoordinator(cfg *CoordinatorConfig) (*Coordinator, error) {
 	// Built with the router, before any request can be forwarded here: an
 	// assertion is checked against it from the first one (#1305).
 	c.forwardNonces = security.NewForwardNonceCache(security.ForwardIdentityTolerance)
-	c.router = NewRouter(&RouterConfig{
+	routerCfg := &RouterConfig{
 		Timeout:   routeTimeout,
 		Retries:   cfg.Config.RouteRetries,
 		Strategy:  LoadBalanceRoundRobin,
@@ -655,8 +661,9 @@ func NewCoordinator(cfg *CoordinatorConfig) (*Coordinator, error) {
 		ClusterName:         cfg.Config.ClusterName,
 		PeerForwardIdentity: c.peerForwardIdentity,
 		PeerReadQueries:     c.peerReadQueries,
-		PeerDatabaseCreate:  c.peerDatabaseCreate,
-	})
+	}
+	c.setDatabaseForwardTargets(routerCfg)
+	c.router = NewRouter(routerCfg)
 
 	// Initialize writer failover manager (Phase 3) — requires license and Raft.
 	//
@@ -905,6 +912,7 @@ func (c *Coordinator) Start() error {
 	if c.raftNode != nil {
 		go c.compactionCommitEnableLoop(c.ctx)
 		go c.clusterPoliciesEnableLoop(c.ctx)
+		go c.nodeLocalTokensLoop(c.ctx)
 		go c.coldMarkLoop(c.ctx)
 		go c.rehomeEnableLoop(c.ctx)
 		c.startRehomeParticipant(c.ctx)
@@ -5136,6 +5144,13 @@ func (c *Coordinator) runCatchUpOnce() {
 // entry itself, but the barrier map is part of the snapshot, so a snapshot
 // taken after the barrier committed carries the token as well.
 func (c *Coordinator) waitForManifestSync(ctx context.Context, raftNode *raft.Node, timeout time.Duration) error {
+	return c.waitForManifestSyncLevel(ctx, raftNode, timeout, zerolog.InfoLevel)
+}
+
+// waitForManifestSyncLevel is waitForManifestSync logging its success at
+// level: a frequent caller (the database registry's catch-up, #1988) logs it
+// at Debug.
+func (c *Coordinator) waitForManifestSyncLevel(ctx context.Context, raftNode *raft.Node, timeout time.Duration, level zerolog.Level) error {
 	if raftNode == nil {
 		return errors.New("raft not available")
 	}
@@ -5193,7 +5208,7 @@ func (c *Coordinator) waitForManifestSync(ctx context.Context, raftNode *raft.No
 	defer ticker.Stop()
 	for {
 		if idx, ok := fsm.BarrierApplied(token); ok {
-			c.logger.Info().
+			c.logger.WithLevel(level).
 				Uint64("barrier_index", idx).
 				Uint64("applied_index", raftNode.AppliedIndex()).
 				Uint64("last_index", raftNode.LastIndex()).

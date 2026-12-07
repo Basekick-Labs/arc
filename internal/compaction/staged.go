@@ -63,7 +63,15 @@ const (
 	// StagedRefused: never (an input changed, the output path is taken);
 	// the job is dropped.
 	StagedRefused
+	// StagedFull: not now, the cluster's staged set is full (#2011). Like
+	// StagedRetry for the job; the watcher also stops asking for slots for
+	// the rest of its pass.
+	StagedFull
 )
+
+// stagedNone: the watcher sent no Stage for the job this step (applyStaged's
+// answer when the job was committed, ended, waited for holders, ...).
+const stagedNone StagedOutcome = -1
 
 // StagedStatus is a job's state in the cluster.
 type StagedStatus struct {
@@ -75,6 +83,22 @@ type StagedStatus struct {
 	// its output in place (#1207 d2a2b).
 	Finalizing bool
 }
+
+// InputUnlinkDecision is StagedCommitter.InputUnlink's answer.
+type InputUnlinkDecision int
+
+const (
+	// InputDeleteHere: nothing else holds the copy; the watcher removes it.
+	InputDeleteHere InputUnlinkDecision = iota
+	// InputKept: another part of the cluster owns the unlink (a re-home job
+	// that has not let go of its source here, or a delete worker waiting for
+	// another compaction's output); the watcher leaves it.
+	InputKept
+	// InputQueued: the unlink was handed to the cluster's delete workers,
+	// with the hold its removal needs; after a restart the stale-local
+	// journal finds the copy again.
+	InputQueued
+)
 
 // StagedCommitter is the cluster side of the staged commit.
 type StagedCommitter interface {
@@ -89,6 +113,14 @@ type StagedCommitter interface {
 	// HoldsRegistration reports whether this node's registration outbox
 	// still owns path (pending, parked, or just confirmed).
 	HoldsRegistration(path string) bool
+	// InputUnlink says who removes this node's copy of an input of a job
+	// that ended without a commit, once the manifest no longer lists it
+	// (#2022): the watcher (DeleteHere); a re-home job that holds it until
+	// this node's reads from before its latch end, or the delete workers
+	// holding an input another compaction committed until that job's output
+	// is in place here (Kept, #2024); or the delete workers, which keep a
+	// DELETE rewrite's old file until its rewrite is on this node (Queued).
+	InputUnlink(ctx context.Context, path string) InputUnlinkDecision
 	// Adopt moves this node's staged copy of a committed job's output into
 	// place, through the same path a peer uses; it returns once the output
 	// is at its final path, or with an error.
@@ -98,6 +130,11 @@ type StagedCommitter interface {
 	ForcePull(job StagedJob)
 	// OwnStaged lists the uncommitted jobs this node staged.
 	OwnStaged() []string
+	// StagedFree is how many more jobs the cluster would stage, in the local
+	// view (#2011): the watcher asks for no slot the cluster has none of.
+	StagedFree() int
+	// WakeFinisher wakes this node's object-job finisher (#2015).
+	WakeFinisher()
 }
 
 // InputLookup reports how the cluster manifest lists path: its size and
@@ -176,6 +213,53 @@ func (m *Manager) SetStagedCommit(mode func() bool, lookup InputLookup, locallyS
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.stagedMode, m.inputLookup, m.locallyStaged = mode, lookup, locallyStaged
+}
+
+// stagedBacklogLimit: the manager starts no staged job while this node holds
+// this many staged manifests (#2011). Twice the cluster's staged cap: enough
+// to keep every slot busy, small enough that a backlog drains in minutes.
+// Each one is a second copy of its output on this node's disk.
+const stagedBacklogLimit = 2048
+
+// SetStagedBacklog wires the watcher's count of local staged manifests and
+// of those waiting for a slot in the cluster (CompletionWatcher.StagedBacklog
+// and StagedWaiting, #2011): the first holds new jobs back, both are in
+// Stats.
+func (m *Manager) SetStagedBacklog(count, waiting func() int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.stagedBacklog, m.stagedWaiting = count, waiting
+}
+
+// SetStagedDeadDropped wires the watcher's count of waiting staged jobs
+// dropped because they could never stage (CompletionWatcher.StagedDeadDropped),
+// for Stats.
+func (m *Manager) SetStagedDeadDropped(count func() int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.stagedDeadDropped = count
+}
+
+// stagedBacklogFull reports that a job launched now would be staged and this
+// node's staged backlog is at stagedBacklogLimit: the partition waits for a
+// later cycle. Logged at most once a minute.
+func (m *Manager) stagedBacklogFull() bool {
+	m.mu.Lock()
+	mode, count := m.stagedMode, m.stagedBacklog
+	m.mu.Unlock()
+	if mode == nil || count == nil || !mode() {
+		return false
+	}
+	n := count()
+	if n < stagedBacklogLimit {
+		return false
+	}
+	now := time.Now().UnixNano()
+	if last := m.stagedBacklogLogged.Load(); now-last >= int64(time.Minute) && m.stagedBacklogLogged.CompareAndSwap(last, now) {
+		m.logger.Warn().Int("staged_backlog", n).Int("limit", stagedBacklogLimit).
+			Msg("Compaction starts no new job while this node's staged jobs wait for the cluster to commit them")
+	}
+	return true
 }
 
 // stagedCandidate reports whether candidate runs staged and, if so, the files
