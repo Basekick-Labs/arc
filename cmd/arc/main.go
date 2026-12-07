@@ -505,6 +505,9 @@ func main() {
 		Int("thread_count", cfg.Database.ThreadCount).
 		Int("max_connections", cfg.Database.MaxConnections).
 		Str("memory_limit", cfg.Database.MemoryLimit).
+		// Non-zero when memory_limit is Arc's default under a cgroup limit
+		// (that limit minus a reserve, #1367) rather than the operator's value.
+		Uint64("memory_limit_from_cgroup_bytes", cfg.Database.MemoryLimitFromCgroup).
 		Bool("arcx_enabled", arcxPath != "").
 		Int("machine_cpus", runtime.NumCPU()).
 		// effective_cpus is what a CPU quota leaves this process. machine_cpus
@@ -2290,6 +2293,7 @@ func main() {
 			Bool("daily_enabled", cfg.Compaction.DailyEnabled).
 			Str("daily_schedule", cfg.Compaction.DailySchedule).
 			Int("max_concurrent", cfg.Compaction.MaxConcurrent).
+			Str("memory_limit", cfg.Compaction.MemoryLimit).
 			Msg("Compaction enabled")
 	} else {
 		log.Info().Msg("Compaction is DISABLED")

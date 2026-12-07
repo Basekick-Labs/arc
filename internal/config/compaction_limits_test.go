@@ -313,6 +313,9 @@ func TestLoad_CgroupMemoryDefaultLeavesHeadroom(t *testing.T) {
 	if want := mainCompactionShare(3*gib, 2); cfg.Compaction.MemoryLimit != want {
 		t.Errorf("compaction.memory_limit = %q, want main's %q", cfg.Compaction.MemoryLimit, want)
 	}
+	if cfg.Database.MemoryLimitFromCgroup != 3*gib {
+		t.Errorf("MemoryLimitFromCgroup = %d, want %d", cfg.Database.MemoryLimitFromCgroup, 3*gib)
+	}
 }
 
 // TestLoad_CompactionSizingUnchangedByDerivedLimit compares, for every cgroup
@@ -353,6 +356,9 @@ func TestLoad_ExplicitDatabaseMemoryLimitStillWins(t *testing.T) {
 	cfg := loadInEmptyDir(t, "2GB", "")
 	if cfg.Database.MemoryLimit != "2GB" {
 		t.Errorf("database.memory_limit = %q, want explicit 2GB", cfg.Database.MemoryLimit)
+	}
+	if cfg.Database.MemoryLimitFromCgroup != 0 {
+		t.Errorf("MemoryLimitFromCgroup = %d with an explicit limit, want 0", cfg.Database.MemoryLimitFromCgroup)
 	}
 	if cfg.Compaction.MemoryLimit != "1GB" {
 		t.Errorf("compaction.memory_limit = %q, want 2GB / 2 = 1GB", cfg.Compaction.MemoryLimit)

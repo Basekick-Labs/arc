@@ -7684,17 +7684,20 @@ local storage, while 80% left 0.6 GiB for it.
 - **An explicit `database.memory_limit` is used as is.** `memory_limit = ""`
   (or `ARC_DATABASE_MEMORY_LIMIT=""`) counts as unset. To keep the previous
   budgets in a container, set both keys: `database.memory_limit` to 80% of
-  the limit, and `compaction.memory_limit` to the value the startup log shows
-  for compaction today, because an explicit `database.memory_limit` also
-  changes compaction's automatic value (it becomes that limit divided by
-  `compaction.max_concurrent`).
+  the limit, and `compaction.memory_limit` to the value the "Compaction
+  enabled" startup line now shows. An explicit `database.memory_limit` also
+  changes compaction's automatic value: it becomes that limit divided by
+  `compaction.max_concurrent`.
 - **Performance:** containers under 7.5 GiB give DuckDB less memory (0.9 GiB
   less at 3 GiB, 0.7 at 4 GiB, 0.3 at 6 GiB), so large queries spill to disk
   sooner, and a wide-file delete rewrite, which takes half of DuckDB's limit,
   gets less too.
 
-Based on [#1369](https://github.com/Basekick-Labs/arc/pull/1369) by
-[@efegokdemir](https://github.com/efegokdemir).
+Contributed by [@efegokdemir](https://github.com/efegokdemir) in
+[#1369](https://github.com/Basekick-Labs/arc/pull/1369), reworked from a
+percentage to a fixed reserve after measurement. The "Initializing DuckDB"
+startup line shows `memory_limit_from_cgroup_bytes` when the limit is this
+default.
 
 ### Fix: an Arrow query served by arcx honours the governance row cap ([#727](https://github.com/Basekick-Labs/arc/issues/727))
 

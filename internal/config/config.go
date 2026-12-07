@@ -109,8 +109,12 @@ type FlightSQLConfig struct {
 type DatabaseConfig struct {
 	MaxConnections int
 	MemoryLimit    string
-	ThreadCount    int
-	EnableWAL      bool
+	// MemoryLimitFromCgroup is the cgroup memory limit MemoryLimit was derived
+	// from when database.memory_limit was unset (#1367), or 0 when MemoryLimit
+	// is the operator's value or DuckDB's own default applies. Startup logs it.
+	MemoryLimitFromCgroup uint64
+	ThreadCount           int
+	EnableWAL             bool
 	// Extensions are DuckDB extensions to install and load before external
 	// access is locked down. database.New accepts only the names in
 	// database.SupportedExtensionNames (#440).
@@ -1869,8 +1873,10 @@ func Load() (*Config, error) {
 	// validation, so the startup log and DuckDB's SET see the value that runs.
 	databaseMemoryLimitDerived := false
 	if cfg.Database.MemoryLimit == "" {
-		if limit := deriveDefaultDatabaseMemoryLimit(systemMemoryLimitFn()); limit != "" {
+		detected, source, ok := systemMemoryLimitFn()
+		if limit := deriveDefaultDatabaseMemoryLimit(detected, source, ok); limit != "" {
 			cfg.Database.MemoryLimit = limit
+			cfg.Database.MemoryLimitFromCgroup = detected
 			databaseMemoryLimitDerived = true
 		}
 	}
