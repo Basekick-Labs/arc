@@ -47,7 +47,7 @@ format = "console"  # json or console
 #                         # no cgroup limit, DuckDB uses 80% of host memory.
 #                         # Set this only to override that. Setting it also
 #                         # switches compaction.memory_limit's auto value to
-#                         # this / max_concurrent: to restore the pre-27.01.1
+#                         # this / max_concurrent: to restore the pre-27.04.1
 #                         # budgets, set both keys. Percent and unit-less
 #                         # forms are rejected: DuckDB needs an absolute size.
 # thread_count = 14       # Default: unset — DuckDB uses the container's CPU
