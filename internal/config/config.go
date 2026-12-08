@@ -92,8 +92,9 @@ type ServerConfig struct {
 	// MaxPayloadSize is the largest request body, in bytes (the HTTP body
 	// limit). MessagePack also caps its decompressed body at it, and
 	// Prometheus Remote Write its decoded body and the label bytes its
-	// samples repeat (at most 100MB); line protocol decompresses up to a
-	// fixed 100MB. A configured 0 is replaced by DefaultMaxPayloadSize.
+	// samples repeat (at most 100MB); line protocol and TLE their
+	// decompressed body (at most 100MB, #2030). A configured 0 is replaced
+	// by DefaultMaxPayloadSize.
 	MaxPayloadSize int64
 	// TLS Configuration
 	TLSEnabled  bool   // Enable HTTPS/TLS
@@ -201,6 +202,12 @@ type IngestConfig struct {
 	// before it is refused with 503 and nothing written (#1429). 0 = until a
 	// slot frees: the server does not see a client that gives up.
 	ImportQueueTimeoutMS int
+	// MaxImportSize is ingest.max_import_size in bytes (#2030): the most an
+	// uploaded import file (/api/v1/import/*) may be, and what a gzipped line
+	// protocol or TLE import decodes to. The upload itself is also bounded by
+	// server.max_payload_size (the HTTP body limit), and a gzipped TLE import,
+	// parsed whole, decodes to at most it as well. Default 500MB; 1MB-64GB.
+	MaxImportSize int64
 	// MaxBufferedBytes is ingest.max_buffered_bytes resolved to bytes (#1468):
 	// once the rows held for flushing (arc_buffer_bytes_buffered) reach it, new
 	// write requests are refused with a retryable 503. 0 = off (the default),
@@ -279,6 +286,12 @@ func icebergMinVersionSpan(glueEnabled bool, glueSyncInterval int) int {
 // limit below one ordinary request refuses every write once anything is
 // buffered.
 const minMaxBufferedBytes = 1 << 20
+
+// DefaultMaxImportSize is ingest.max_import_size when unset (#2030).
+const DefaultMaxImportSize = "500MB"
+
+// maxMaxImportSize bounds ingest.max_import_size: 64GB.
+const maxMaxImportSize = 64 << 30
 
 // DefaultWriteAdmissionWaitMS is ingest.write_admission_wait_ms when unset.
 const DefaultWriteAdmissionWaitMS = 1000
@@ -2002,6 +2015,12 @@ func Load() (*Config, error) {
 	if cfg.Ingest.MaxWriteBytesInFlight, cfg.Ingest.MaxWriteBytesInFlightAuto, err = parseSizeOrAuto("ingest.max_write_bytes_in_flight", v.GetString("ingest.max_write_bytes_in_flight")); err != nil {
 		return nil, err
 	}
+	if cfg.Ingest.MaxImportSize, err = ParseSize(v.GetString("ingest.max_import_size")); err != nil {
+		return nil, fmt.Errorf("invalid ingest.max_import_size: %w (use a size such as \"500MB\")", err)
+	}
+	if cfg.Ingest.MaxImportSize < minMaxBufferedBytes || cfg.Ingest.MaxImportSize > maxMaxImportSize {
+		return nil, fmt.Errorf("invalid ingest.max_import_size value %q: must be between 1MB and 64GB", v.GetString("ingest.max_import_size"))
+	}
 	if ms := cfg.Ingest.WriteAdmissionWaitMS; ms < 0 || ms > MaxWriteAdmissionWaitMS {
 		return nil, fmt.Errorf("invalid ingest.write_admission_wait_ms value: %d (must be between 0 and %d; 0 = refuse at once)", ms, MaxWriteAdmissionWaitMS)
 	}
@@ -2834,8 +2853,9 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("ingest.default_decimal_columns", "")
 	v.SetDefault("ingest.import_write_concurrency", 0) // 0 = auto (#1429)
 	v.SetDefault("ingest.import_queue_timeout_ms", 30000)
-	v.SetDefault("ingest.max_buffered_bytes", "0")        // off; "auto" = half the memory limit (#1468)
-	v.SetDefault("ingest.max_write_bytes_in_flight", "0") // off; "auto" = a 32nd of the memory limit (#2031)
+	v.SetDefault("ingest.max_import_size", DefaultMaxImportSize) // #2030
+	v.SetDefault("ingest.max_buffered_bytes", "0")               // off; "auto" = half the memory limit (#1468)
+	v.SetDefault("ingest.max_write_bytes_in_flight", "0")        // off; "auto" = a 32nd of the memory limit (#2031)
 	v.SetDefault("ingest.write_admission_wait_ms", DefaultWriteAdmissionWaitMS)
 	v.SetDefault("ingest.wait_visible_enabled", false) // x-arc-wait: visible refused with 403 (#1759)
 	v.SetDefault("ingest.wait_visible_min_interval_ms", defaultWaitVisibleMinIntervalMS)

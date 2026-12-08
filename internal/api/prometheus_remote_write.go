@@ -72,10 +72,7 @@ func (e remoteWriteLimitError) Error() string {
 // maxRemoteWritePayloadBytes; maxRemoteWritePayloadBytes when it is not set
 // (a handler built without SetMaxPayloadSize, as in tests).
 func (h *LineProtocolHandler) remoteWritePayloadLimit() int {
-	if h.maxPayloadSize <= 0 || h.maxPayloadSize > maxRemoteWritePayloadBytes {
-		return maxRemoteWritePayloadBytes
-	}
-	return int(h.maxPayloadSize)
+	return bodyDecodeCap(h.maxPayloadSize, maxRemoteWritePayloadBytes)
 }
 
 // WritePrometheusRemoteWrite accepts Prometheus Remote Write 1.0 samples.
