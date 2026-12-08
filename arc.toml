@@ -185,7 +185,9 @@ default_sort_keys = ""
 # "auto" is a 32nd of the detected memory limit (off when none is detected).
 # A limit on writes at once, not on one write: a larger body is admitted alone.
 # It counts decoded bytes; parsing holds several times that. Raw request
-# bodies are read before any handler runs and are not covered.
+# bodies are read before any handler runs and are not covered. A waiting
+# write still waits when its client gives up: keep the wait below client
+# timeouts (on a cluster, below cluster.write_forward_timeout_ms, enforced).
 # max_write_bytes_in_flight = "0"   # or "auto", or a size such as "64MB"
 # write_admission_wait_ms = 1000
 #

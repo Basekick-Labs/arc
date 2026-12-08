@@ -295,9 +295,9 @@ localProcessing:
 	h.totalBytes.Add(int64(originalSize))
 
 	// Room under ingest.max_write_bytes_in_flight (#2031), before the body is
-	// decoded; resized to what it decodes to. Held until the handler returns
+	// decoded; settled to what it decodes to before the parse. Held until the handler returns
 	// (or a visible write's wait starts, answerVisible).
-	ticket, err := admitWrite(c, h.buffer, estimateDecodedSize(rawBody, decodeDefaultMaxSize, false))
+	ticket, err := admitWrite(c, h.buffer, rawBody, decodeDefaultMaxSize, false)
 	if err != nil {
 		h.totalErrors.Add(1)
 		return respondWriteRefused(c, err)
@@ -323,7 +323,10 @@ localProcessing:
 	if codec != "" {
 		h.totalBytesGzipped.Add(int64(originalSize))
 	}
-	ticket.resize(int64(len(body)))
+	if err := ticket.settle(c.Context(), int64(len(body))); err != nil {
+		h.totalErrors.Add(1)
+		return respondWriteRefused(c, err)
+	}
 
 	// Check for empty body
 	if len(body) == 0 {

@@ -277,9 +277,9 @@ localProcessing:
 	}
 
 	// Room under ingest.max_write_bytes_in_flight (#2031), before the body is
-	// decoded; resized to what it decodes to. Held until the handler returns
+	// decoded; settled to what it decodes to. Held until the handler returns
 	// (or a visible write's wait starts). Off: one atomic load.
-	ticket, terr := admitWrite(c, h.arrowBuffer, estimateDecodedSize(rawBody, int(h.maxPayloadSize), false))
+	ticket, terr := admitWrite(c, h.arrowBuffer, rawBody, int(h.maxPayloadSize), false)
 	if terr != nil {
 		return respondWriteRefused(c, terr)
 	}
@@ -350,7 +350,9 @@ localProcessing:
 			Int("decompressed_size", len(payload)).
 			Str("compression", compressionType).
 			Msg("Decompressed payload")
-		ticket.resize(int64(len(payload)))
+		if err := ticket.settle(c.Context(), int64(len(payload))); err != nil {
+			return respondWriteRefused(c, err)
+		}
 	}
 
 	// Decode MessagePack. Typed row-format decoding drops points it cannot

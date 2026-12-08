@@ -158,7 +158,7 @@ localProcessing:
 	// decoded: a snappy block states its decoded length, which
 	// decodePrometheusRemoteWrite holds it to.
 	rawBody := c.Request().Body()
-	ticket, err := admitWrite(c, h.buffer, estimateDecodedSize(rawBody, h.remoteWritePayloadLimit(), true))
+	ticket, err := admitWrite(c, h.buffer, rawBody, h.remoteWritePayloadLimit(), true)
 	if err != nil {
 		return respondWriteRefused(c, err)
 	}

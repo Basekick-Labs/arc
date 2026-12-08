@@ -2004,6 +2004,14 @@ func Load() (*Config, error) {
 	if ms := cfg.Ingest.WriteAdmissionWaitMS; ms < 0 || ms > MaxWriteAdmissionWaitMS {
 		return nil, fmt.Errorf("invalid ingest.write_admission_wait_ms value: %d (must be between 0 and %d; 0 = refuse at once)", ms, MaxWriteAdmissionWaitMS)
 	}
+	// A forwarded write waits here inside the forwarder's own timeout: a wait
+	// that can outlast it turns a retryable 503 into a 504 "may have been
+	// written" for a write this node then makes, and a retry duplicates it.
+	if limitOn := cfg.Ingest.MaxWriteBytesInFlight > 0 || cfg.Ingest.MaxWriteBytesInFlightAuto; limitOn && cfg.Cluster.Enabled &&
+		cfg.Cluster.WriteForwardTimeoutMs > 0 && cfg.Ingest.WriteAdmissionWaitMS >= cfg.Cluster.WriteForwardTimeoutMs {
+		return nil, fmt.Errorf("invalid ingest.write_admission_wait_ms value: %d (must be below cluster.write_forward_timeout_ms, %d, with ingest.max_write_bytes_in_flight on: a forwarded write would time out at its forwarder while it waits here)",
+			cfg.Ingest.WriteAdmissionWaitMS, cfg.Cluster.WriteForwardTimeoutMs)
+	}
 	// A negative max_concurrent would reach make(chan struct{}, m.MaxConcurrent)
 	// in the compaction manager's cycle loop and panic the process at the first
 	// scheduled cycle — NewManager only defaults the ZERO value. Fail fast here

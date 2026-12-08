@@ -69,9 +69,9 @@ func TestWriteBudgetOversizedAdmittedAlone2031(t *testing.T) {
 	go func() {
 		big, err := b.acquire(context.Background(), 10_000)
 		if err == nil {
-			big.resize(10_000) // decoded: over the capacity, allowed
+			err = big.settle(context.Background(), 10_000) // decoded: over the capacity, alone
 			if b.usedNow() != 10_000 {
-				err = fmt.Errorf("used %d after resize, want 10000", b.usedNow())
+				err = fmt.Errorf("used %d after settle, want 10000", b.usedNow())
 			}
 			big.release()
 		}
@@ -154,13 +154,13 @@ func TestWriteBudgetTimeoutLeavesQueue2031(t *testing.T) {
 	require.Zero(t, b.usedNow())
 }
 
-// resize: up holds back the next write without waiting; down frees room at
-// once for a queued one.
-func TestWriteBudgetResize2031(t *testing.T) {
+// settle: up past the capacity alone is allowed and holds back the next
+// write; down frees room at once for a queued one.
+func TestWriteBudgetSettleAlone2031(t *testing.T) {
 	b := newWriteBudget(100, 2*time.Second)
 	a, err := b.acquire(context.Background(), 10)
 	require.NoError(t, err)
-	a.resize(150)
+	require.NoError(t, a.settle(context.Background(), 150))
 	require.Equal(t, int64(150), b.usedNow())
 	done := make(chan error, 1)
 	go func() {
@@ -171,14 +171,44 @@ func TestWriteBudgetResize2031(t *testing.T) {
 		done <- err
 	}()
 	require.Eventually(t, func() bool { return b.queuedNow() == 1 }, time.Second, time.Millisecond)
-	a.resize(30) // its body decoded smaller than its header said
+	require.NoError(t, a.settle(context.Background(), 30)) // its body decoded smaller than its header said
 	require.NoError(t, <-done)
 	a.release()
-	a.resize(500) // after release: nothing
+	require.NoError(t, a.settle(context.Background(), 500)) // after release: nothing
 	require.Zero(t, b.usedNow())
 	var none *writeTicket
-	none.resize(10)
+	require.NoError(t, none.settle(context.Background(), 10))
 	none.release()
+}
+
+// A body whose header understated its size, settled while others hold
+// room, gives its room back and queues for the whole size: refused when
+// it cannot get it, admitted (after the others) when it can.
+func TestWriteBudgetSettleRequeues2031(t *testing.T) {
+	b := newWriteBudget(100, 0)
+	other, err := b.acquire(context.Background(), 50)
+	require.NoError(t, err)
+	a, err := b.acquire(context.Background(), 5)
+	require.NoError(t, err)
+	require.NoError(t, a.settle(context.Background(), 40), "fits: taken at once")
+	require.Equal(t, int64(90), b.usedNow())
+	require.ErrorIs(t, a.settle(context.Background(), 80), ingest.ErrWriteBytesInFlight)
+	require.Equal(t, int64(50), b.usedNow(), "a refused settle holds nothing")
+	a.release()
+	require.Equal(t, int64(50), b.usedNow())
+
+	b.wait = 2 * time.Second
+	c, err := b.acquire(context.Background(), 5)
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	go func() { done <- c.settle(context.Background(), 80) }()
+	require.Eventually(t, func() bool { return b.queuedNow() == 1 }, time.Second, time.Millisecond)
+	require.Equal(t, int64(50), b.usedNow(), "it waits without holding room")
+	other.release()
+	require.NoError(t, <-done)
+	require.Equal(t, int64(80), b.usedNow())
+	c.release()
+	require.Zero(t, b.usedNow())
 }
 
 func TestEstimateDecodedSize2031(t *testing.T) {
@@ -198,6 +228,11 @@ func TestEstimateDecodedSize2031(t *testing.T) {
 	garbled := []byte{0x28, 0xB5, 0x2F, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF}
 	require.Equal(t, int64(len(garbled)), estimateDecodedSize(garbled, 0, false), "no readable content size: the raw length")
 	require.Equal(t, n, estimateDecodedSize(snappy.Encode(nil, plain), 0, true))
+	// A snappy block declaring far more than it could hold is not charged it.
+	bomb := snappy.Encode(nil, []byte("x"))
+	bomb[0] = 0xff
+	bomb = append([]byte{bomb[0], 0xff, 0xff, 0x7f}, bomb[1:]...)
+	require.LessOrEqual(t, estimateDecodedSize(bomb, 0, true), int64(maxSnappyRatio*len(bomb)+1024))
 	require.Equal(t, int64(1000), estimateDecodedSize(gz.Bytes(), 1000, false), "clamped to the decoder's cap")
 	require.Equal(t, int64(len(plain)), estimateDecodedSize(plain, 10, false), "never below the raw length")
 	// A gzip trailer that understates: the raw length.
@@ -235,6 +270,20 @@ func TestWriteAdmissionConfigKeys2031(t *testing.T) {
 	cfg, err = config.Load()
 	require.NoError(t, err)
 	require.True(t, cfg.Ingest.MaxWriteBytesInFlightAuto)
+
+	// On a cluster the wait must stay inside the forwarder's timeout.
+	t.Setenv("ARC_CLUSTER_ENABLED", "true")
+	t.Setenv("ARC_CLUSTER_WRITE_FORWARD_TIMEOUT_MS", "5000")
+	t.Setenv("ARC_INGEST_WRITE_ADMISSION_WAIT_MS", "5000")
+	_, err = config.Load()
+	require.ErrorContains(t, err, "cluster.write_forward_timeout_ms")
+	t.Setenv("ARC_INGEST_MAX_WRITE_BYTES_IN_FLIGHT", "0") // limit off: the wait is unused
+	_, err = config.Load()
+	if err != nil {
+		require.NotContains(t, err.Error(), "write_admission_wait_ms")
+	}
+	t.Setenv("ARC_CLUSTER_ENABLED", "false")
+	t.Setenv("ARC_INGEST_WRITE_ADMISSION_WAIT_MS", "1000")
 
 	for _, bad := range []struct{ key, val, want string }{
 		{"ARC_INGEST_MAX_WRITE_BYTES_IN_FLIGHT", "512KB", "ingest.max_write_bytes_in_flight"},
@@ -415,6 +464,68 @@ func TestWriteAdmissionNoLeak2031(t *testing.T) {
 			require.Zero(t, b.usedNow())
 		})
 	}
+}
+
+// With the budget full, a write the buffer refuses anyway gets that refusal,
+// not a wait for room: the buffer's checks come first.
+func TestWriteAdmissionPrecheckFirst2031(t *testing.T) {
+	b := newWriteBudget(1<<20, 0)
+	writeBudgetCurrent.Store(b)
+	t.Cleanup(func() { writeBudgetCurrent.Store(nil) })
+	full, err := b.acquire(context.Background(), 1<<20)
+	require.NoError(t, err)
+	t.Cleanup(full.release)
+	for _, rt := range admissionRoutes() {
+		t.Run(rt.name, func(t *testing.T) {
+			buf := newPrefilledBuffer(t, testMaxBufferedBytes)
+			app := fiber.New(fiber.Config{DisableStartupMessage: true})
+			rt.register(app, buf)
+			resp, err := app.Test(rt.request(rt.body(t)), -1)
+			require.NoError(t, err)
+			require.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
+			require.Equal(t, ingest.RefusalBufferFull, resp.Header.Get(IngestRefusedHeader))
+		})
+	}
+}
+
+// A streamed zstd body states no decoded size: charged its compressed size
+// first, it is settled to the real size before its parse, and refused when
+// that does not fit beside what other writes hold.
+func TestWriteAdmissionStreamedZstd2031(t *testing.T) {
+	plain := []byte(strings.Repeat("cpu,host=h v=1i 1700000000000000000\n", 20000))
+	var z bytes.Buffer
+	zw, err := zstd.NewWriter(&z)
+	require.NoError(t, err)
+	_, _ = zw.Write(plain)
+	require.NoError(t, zw.Close())
+	require.Less(t, estimateDecodedSize(z.Bytes(), 0, false), int64(len(plain)), "this frame must not state its size")
+
+	b := newWriteBudget(int64(len(plain)), 0)
+	writeBudgetCurrent.Store(b)
+	t.Cleanup(func() { writeBudgetCurrent.Store(nil) })
+	buf := admissionBuffer(t, 0)
+	app := fiber.New(fiber.Config{DisableStartupMessage: true})
+	NewLineProtocolHandler(buf, zerolog.Nop()).RegisterRoutes(app)
+	post := func() *http.Response {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/write/line-protocol", bytes.NewReader(z.Bytes()))
+		req.Header.Set("x-arc-database", "d")
+		resp, err := app.Test(req, -1)
+		require.NoError(t, err)
+		return resp
+	}
+
+	other, err := b.acquire(context.Background(), int64(len(plain))/2)
+	require.NoError(t, err)
+	resp := post()
+	require.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
+	require.Equal(t, ingest.RefusalWriteBytesInFlight, resp.Header.Get(IngestRefusedHeader))
+	require.Zero(t, buf.BufferedBytes(), "the refused write was buffered")
+	require.Equal(t, int64(len(plain))/2, b.usedNow())
+	other.release()
+
+	resp = post()
+	require.Equal(t, fiber.StatusNoContent, resp.StatusCode)
+	require.Zero(t, b.usedNow())
 }
 
 // A gzip body is charged what it decodes to, not its compressed size.

@@ -78,11 +78,9 @@ func ConfigureWriteAdmission(limit int64, auto bool, wait time.Duration, memoryL
 	return limit
 }
 
-// writeBudget is a first-come-first-served byte semaphore that a holder can
-// resize without waiting. Resizing up past the capacity is allowed: what a
-// write's body turns out to decode to is known only once it is decoded, and
-// waiting for room while holding some could deadlock two such writes. The
-// overshoot holds back the next writes until it is released.
+// writeBudget is a first-come-first-served byte semaphore. A holder settles
+// its room to what its body decoded to (writeTicket.settle): the estimate
+// read before decoding can be wrong either way.
 type writeBudget struct {
 	capacity int64
 	wait     time.Duration
@@ -173,26 +171,53 @@ func (b *writeBudget) grantLocked() {
 	}
 }
 
-// resize sets the ticket's room to n bytes (at least 1), the size its body
-// decoded to, without waiting: more than the capacity is allowed (see
-// writeBudget), and less gives the difference back at once.
-func (t *writeTicket) resize(n int64) {
+// settle sets the ticket's room to n bytes (at least 1), the size its body
+// decoded to, before the body is parsed. Less gives the difference back at
+// once. More is taken at once when it fits, or when this write holds the
+// only room taken (a body larger than the budget is admitted alone, see
+// acquire). Otherwise the ticket gives its room back and queues again for
+// the whole of n, first come first served, under the same wait: a body
+// whose header understated its size (a zstd frame without a content size, a
+// gzip body of several members) cannot take the parse past the budget. It
+// never waits while holding room, so two such writes cannot deadlock. An
+// error is ingest.ErrWriteBytesInFlight; the ticket then holds nothing.
+func (t *writeTicket) settle(ctx context.Context, n int64) error {
 	if t == nil || t.released {
-		return
+		return nil
 	}
 	n = max(n, 1)
 	if n == t.n {
-		return
+		return nil
 	}
 	b := t.b
 	b.mu.Lock()
-	b.used += n - t.n
-	if n < t.n {
-		b.grantLocked()
+	if n < t.n || b.used == t.n || (b.queue.Len() == 0 && b.used-t.n+n <= b.capacity) {
+		b.used += n - t.n
+		if n < t.n {
+			b.grantLocked()
+		}
+		b.mu.Unlock()
+		metrics.Get().AddWriteBytesInFlight(n - t.n)
+		t.n = n
+		return nil
 	}
 	b.mu.Unlock()
-	metrics.Get().AddWriteBytesInFlight(n - t.n)
-	t.n = n
+	t.release()
+	again, err := b.acquire(ctx, n)
+	if err != nil {
+		return err
+	}
+	// Granted at most the capacity: a larger n is admitted alone, as in
+	// acquire, and holds its whole size.
+	if again.n < n {
+		b.mu.Lock()
+		b.used += n - again.n
+		b.mu.Unlock()
+		metrics.Get().AddWriteBytesInFlight(n - again.n)
+		again.n = n
+	}
+	*t = *again
+	return nil
 }
 
 // release gives the room back. Idempotent.
@@ -209,13 +234,14 @@ func (t *writeTicket) release() {
 	metrics.Get().AddWriteBytesInFlight(-t.n)
 }
 
-// admitWrite takes room for a write whose body is estimated to decode to
-// estimate bytes. It returns a nil ticket and no error while the limit is
-// off. With the limit on it first runs the buffer's own request checks
+// admitWrite takes room for a write whose raw body is raw, estimated to
+// decode to estimateDecodedSize(raw, limit, snappyBlock) bytes. It returns a
+// nil ticket and no error while the limit is off, at the cost of one atomic
+// load. With the limit on it first runs the buffer's own request checks
 // (license, fence, max_buffered_bytes), so a write those refuse anyway does
 // not wait for room and get decoded first. An error is a write refusal:
 // answer it with respondWriteRefused.
-func admitWrite(c *fiber.Ctx, buf *ingest.ArrowBuffer, estimate int64) (*writeTicket, error) {
+func admitWrite(c *fiber.Ctx, buf *ingest.ArrowBuffer, raw []byte, limit int, snappyBlock bool) (*writeTicket, error) {
 	b := writeBudgetCurrent.Load()
 	if b == nil {
 		return nil, nil
@@ -225,7 +251,7 @@ func admitWrite(c *fiber.Ctx, buf *ingest.ArrowBuffer, estimate int64) (*writeTi
 			return nil, err
 		}
 	}
-	t, err := b.acquire(c.Context(), estimate)
+	t, err := b.acquire(c.Context(), estimateDecodedSize(raw, limit, snappyBlock))
 	if err != nil {
 		return nil, err
 	}
@@ -241,14 +267,17 @@ func admitWrite(c *fiber.Ctx, buf *ingest.ArrowBuffer, estimate int64) (*writeTi
 // block's length (snappyBlock: Prometheus remote write); otherwise raw's own
 // length. Never below len(raw), and never above limit (the decoder's cap)
 // when that is set and at least len(raw). A client can understate or
-// overstate it: the ticket is resized to the real size once decoded.
+// overstate it, and a zstd frame need not state it at all: the ticket is
+// settled to the real size once decoded, before the parse.
 func estimateDecodedSize(raw []byte, limit int, snappyBlock bool) int64 {
 	n := int64(len(raw))
 	est := n
 	switch {
 	case snappyBlock:
+		// decodePrometheusRemoteWrite refuses a block declaring more than
+		// maxSnappyRatio times its size: such a body is not charged more.
 		if d, err := snappy.DecodedLen(raw); err == nil {
-			est = int64(d)
+			est = min(int64(d), int64(maxSnappyRatio)*n+1024)
 		}
 	case len(raw) >= 18 && raw[0] == 0x1f && raw[1] == 0x8b:
 		est = int64(binary.LittleEndian.Uint32(raw[len(raw)-4:]))

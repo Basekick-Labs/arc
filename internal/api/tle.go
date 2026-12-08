@@ -167,8 +167,8 @@ localProcessing:
 	h.totalBytes.Add(int64(originalSize))
 
 	// Room under ingest.max_write_bytes_in_flight (#2031), before the body is
-	// decoded; resized to what it decodes to.
-	ticket, err := admitWrite(c, h.buffer, estimateDecodedSize(rawBody, decodeDefaultMaxSize, false))
+	// decoded; settled to what it decodes to before the parse.
+	ticket, err := admitWrite(c, h.buffer, rawBody, decodeDefaultMaxSize, false)
 	if err != nil {
 		h.totalErrors.Add(1)
 		return respondWriteRefused(c, err)
@@ -187,7 +187,10 @@ localProcessing:
 			"error": errMsg,
 		})
 	}
-	ticket.resize(int64(len(body)))
+	if err := ticket.settle(c.Context(), int64(len(body))); err != nil {
+		h.totalErrors.Add(1)
+		return respondWriteRefused(c, err)
+	}
 
 	if len(body) == 0 {
 		h.totalErrors.Add(1)
