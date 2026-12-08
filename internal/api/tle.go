@@ -546,8 +546,11 @@ func decompressZstdPooled(data []byte, maxSize int) (out []byte, err error) {
 		// WithDecoderMaxWindow to WithDecoderMaxMemory. Under a limit below
 		// zstdMaxWindow, a frame with an ordinary window (zstd -3 on a large
 		// batch uses 2 MB) is refused for its size, not for how it was
-		// compressed. Smaller batches get smaller windows, so it is a 413 a
-		// client can split on; only a window over zstdMaxWindow is a 400.
+		// compressed. Smaller batches get smaller windows when the frame
+		// states its size (EncodeAll, the CLI on a file), so it is a 413 a
+		// client can split on; a streamed frame declares its window whatever
+		// its size, so under a limit below 2 MB splitting does not help. Only
+		// a window over zstdMaxWindow is a 400.
 		if w := zstdFirstFrameWindow(data); maxSize < zstdMaxWindow && w > uint64(maxSize) && w <= zstdMaxWindow {
 			return nil, &decompressedPayloadTooLargeError{maxSize: maxSize, window: w}
 		}

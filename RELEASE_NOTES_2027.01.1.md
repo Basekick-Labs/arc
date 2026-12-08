@@ -11,16 +11,15 @@ Line protocol (`/write`, `/api/v2/write`, `/api/v1/write/line-protocol`) and TLE
 - **Live writes.** A line-protocol or TLE body now decodes to at most `server.max_payload_size`, and at most 100 MB as before.
   - Past that it is refused with **413**, where it was 400, as MessagePack does. Telegraf's InfluxDB v2 output splits a batch on 413 and drops it on 400. A corrupt body is still 400.
   - Bodies that decode to between `max_payload_size` and 100 MB were accepted before and are now refused.
-  - Below 32 MB, a zstd frame that declares a window larger than the limit is refused with 413 before it is decoded, as MessagePack already does. Zstd at levels 19 and below fits within 8 MiB.
+  - Below 32 MB, a zstd frame that declares a window larger than the limit is refused with 413 before it is decoded, as MessagePack already does. Zstd at levels 19 and below fits within 8 MiB. Below 2 MiB, a streamed zstd body (for example `zstd -3` reading a pipe) declares a 2 MiB window whatever its size, so it is refused however small the batch. Use a `max_payload_size` of at least 8 MiB with zstd clients.
 - **Imports.** The import limit, a fixed 500 MB until now, is `ingest.max_import_size` (`ARC_INGEST_MAX_IMPORT_SIZE`).
   - Range: 1MB–64GB. Default: `"500MB"`.
-  - It bounds the uploaded file and, when the file is gzipped, what it decodes to.
-  - A gzipped TLE import is parsed whole, so it also decodes to at most `server.max_payload_size`. Past either limit it now gets 413 (it was 400, at 500 MB).
-  - Line-protocol and CSV imports stream, so `max_payload_size` does not limit them.
+  - It bounds the uploaded file. A gzipped line-protocol or TLE import is also bounded by it on what it decodes to. The upload is one HTTP request, so `server.max_payload_size` bounds it as well. A gzipped line-protocol import is the only import that can reach `max_import_size` past `max_payload_size`, and it streams.
+  - A gzipped TLE import is parsed whole, so it decodes to at most the smaller of `max_import_size` and `server.max_payload_size`. Past that it now gets 413; it was 400, at 500 MB.
   - Set the same value on every node of a cluster: a node forwarding an import checks its own value.
   - Messages that said "500MB" now state the configured value.
 
-, `ingest.max_write_bytes_in_flight` ([#2031](https://github.com/Basekick-Labs/arc/issues/2031))
+## New: an opt-in limit on write bodies being parsed at once, `ingest.max_write_bytes_in_flight` ([#2031](https://github.com/Basekick-Labs/arc/issues/2031))
 
 **Who is affected:** small instances that take large write bodies from several clients at once. Off by default: nothing changes until it is set.
 

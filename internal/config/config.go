@@ -203,9 +203,10 @@ type IngestConfig struct {
 	// slot frees: the server does not see a client that gives up.
 	ImportQueueTimeoutMS int
 	// MaxImportSize is ingest.max_import_size in bytes (#2030): the most an
-	// uploaded import file (/api/v1/import/*) may be, and decode to when
-	// gzipped. A gzipped TLE import, parsed whole, decodes to at most
-	// server.max_payload_size as well. Default 500MB; at least 1MB.
+	// uploaded import file (/api/v1/import/*) may be, and what a gzipped line
+	// protocol or TLE import decodes to. The upload itself is also bounded by
+	// server.max_payload_size (the HTTP body limit), and a gzipped TLE import,
+	// parsed whole, decodes to at most it as well. Default 500MB; 1MB-64GB.
 	MaxImportSize int64
 	// MaxBufferedBytes is ingest.max_buffered_bytes resolved to bytes (#1468):
 	// once the rows held for flushing (arc_buffer_bytes_buffered) reach it, new

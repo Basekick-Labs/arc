@@ -53,10 +53,6 @@ type TLEImportResult struct {
 // against the uploaded file, so imports do not require the upload directory to
 // be in the DuckDB sandbox allowlist. (The allowlist entry that still exists is
 // retained solely for delete.go's S3 COPY ... TO staging — see cmd/arc/main.go.)
-// SetMaxPayloadSize sets server.max_payload_size, which also bounds what a
-// gzipped TLE import decodes to (#2030).
-func (h *ImportHandler) SetMaxPayloadSize(n int64) { h.maxPayloadSize = n }
-
 type ImportHandler struct {
 	logger zerolog.Logger
 
@@ -81,6 +77,10 @@ type ImportHandler struct {
 	totalRecords  atomic.Int64
 	totalErrors   atomic.Int64
 }
+
+// SetMaxPayloadSize sets server.max_payload_size, which also bounds what a
+// gzipped TLE import decodes to (#2030).
+func (h *ImportHandler) SetMaxPayloadSize(n int64) { h.maxPayloadSize = n }
 
 // NewImportHandler creates a new ImportHandler. The ArrowBuffer must be set via
 // SetArrowBuffer before any import is served.
@@ -527,7 +527,7 @@ func (h *ImportHandler) handleTLEImport(c *fiber.Ctx) error {
 			h.totalErrors.Add(1)
 			if isBodyTooLarge(gzErr) {
 				return c.Status(fiber.StatusRequestEntityTooLarge).JSON(fiber.Map{
-					"error": importTooLargeMessage(tleCap) + ": the TLE file decompresses past it (ingest.max_import_size, server.max_payload_size)",
+					"error": fmt.Sprintf("the TLE file decompresses past %d bytes (%s), the smaller of ingest.max_import_size and server.max_payload_size", tleCap, formatBytes(int64(tleCap))),
 				})
 			}
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{

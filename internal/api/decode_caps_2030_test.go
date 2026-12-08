@@ -163,8 +163,27 @@ func TestTLEImportDecodeCap2030(t *testing.T) {
 	status, out := postImport(t, capImportApp(t, 64<<10), "/api/v1/import/tle?db=d", "data.tle.gz", gzipBytes(t, tle))
 	require.Equal(t, fiber.StatusRequestEntityTooLarge, status, out)
 	require.Contains(t, out, "max_payload_size")
+	require.Contains(t, out, "decompresses past")
 	status, out = postImport(t, capImportApp(t, 1<<20), "/api/v1/import/tle?db=d", "data.tle.gz", gzipBytes(t, tle))
 	require.Less(t, status, 300, out)
+}
+
+// The #2031 admission estimate is capped at the decode cap: a zstd frame
+// stating more than max_payload_size is charged at most it.
+func TestAdmissionEstimateFollowsDecodeCap2030(t *testing.T) {
+	b := newWriteBudget(1<<30, 0)
+	writeBudgetCurrent.Store(b)
+	t.Cleanup(func() { writeBudgetCurrent.Store(nil) })
+	var held int64
+	writeAdmittedHook = func() { held = b.usedNow() }
+	t.Cleanup(func() { writeAdmittedHook = nil })
+	enc, err := zstd.NewWriter(nil)
+	require.NoError(t, err)
+	body := enc.EncodeAll(lpLines((4<<20)/36), nil) // states ~4MB
+	require.NoError(t, enc.Close())
+	status, out := postBody(t, capRoutes(t)[0].app(1<<20), "/api/v1/write/line-protocol", body)
+	require.Equal(t, fiber.StatusRequestEntityTooLarge, status, out)
+	require.Equal(t, int64(1<<20), held)
 }
 
 // ingest.max_import_size bounds every import, the forward bound with it.

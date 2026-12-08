@@ -162,9 +162,11 @@ default_sort_keys = ""
 # import_write_concurrency = 0
 # import_queue_timeout_ms = 30000
 #
-# max_import_size: the most an uploaded import file may be, and decode to when
-# gzipped (#2030); 413 past it. 1MB-64GB, default 500MB. A gzipped TLE import
-# is parsed whole, so it also decodes to at most server.max_payload_size. Set
+# max_import_size: the most an uploaded import file may be, and what a gzipped
+# line-protocol or TLE import decodes to (#2030); 413 past it. 1MB-64GB,
+# default 500MB. The upload is one request, so server.max_payload_size bounds
+# it too. A gzipped TLE import is parsed whole, so it decodes to at most
+# server.max_payload_size as well. Set
 # it the same on every node of a cluster: a node forwarding an import checks
 # its own value. (Live line-protocol and TLE writes decode to at most
 # server.max_payload_size, and at most 100MB.)
