@@ -236,9 +236,8 @@ func TestImportForwardBackstopIsAmbiguous(t *testing.T) {
 // the cluster network, on both forward paths.
 func TestImportTooLargeIsNotForwarded(t *testing.T) {
 	_, _ = captureRefusals(t)
-	old := maxForwardedImportBody
-	maxForwardedImportBody = 64
-	t.Cleanup(func() { maxForwardedImportBody = old })
+	forwardedImportBodyOverride = 64
+	t.Cleanup(func() { forwardedImportBodyOverride = 0 })
 	peer, requests := recordingWriter(t, http.StatusOK, 0)
 
 	handler := NewImportHandler(zerolog.Nop())

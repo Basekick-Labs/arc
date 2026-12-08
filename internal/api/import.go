@@ -53,6 +53,10 @@ type TLEImportResult struct {
 // against the uploaded file, so imports do not require the upload directory to
 // be in the DuckDB sandbox allowlist. (The allowlist entry that still exists is
 // retained solely for delete.go's S3 COPY ... TO staging — see cmd/arc/main.go.)
+// SetMaxPayloadSize sets server.max_payload_size, which also bounds what a
+// gzipped TLE import decodes to (#2030).
+func (h *ImportHandler) SetMaxPayloadSize(n int64) { h.maxPayloadSize = n }
+
 type ImportHandler struct {
 	logger zerolog.Logger
 
@@ -68,6 +72,9 @@ type ImportHandler struct {
 	// clusterMode is cluster.enabled: types=native is refused on a cluster
 	// (#2013), also on a node whose coordinator did not start (no router).
 	clusterMode bool
+	// maxPayloadSize is server.max_payload_size; 0 when not set (tests). A
+	// gzipped TLE import decodes to at most it (#2030).
+	maxPayloadSize int64
 
 	// Stats
 	totalRequests atomic.Int64
@@ -159,16 +166,25 @@ func (h *ImportHandler) forwardWriteIfNeeded(c *fiber.Ctx) (bool, error) {
 // maxForwardedImportBody is the largest upload forwarded: maxImportSize plus
 // room for the multipart framing around the file. A larger one holds a file
 // the writer would refuse with 413 after it crossed the cluster network
-// (#1070). A var for tests.
-var maxForwardedImportBody = maxImportSize + 1<<20
+// (#1070). ingest.max_import_size should be the same on every node: this is
+// the forwarding node's own value.
+func maxForwardedImportBody() int {
+	if n := forwardedImportBodyOverride; n > 0 {
+		return n
+	}
+	return maxImportSize() + 1<<20
+}
+
+// forwardedImportBodyOverride replaces maxForwardedImportBody when set (tests).
+var forwardedImportBodyOverride int
 
 func importTooLargeToForward(c *fiber.Ctx) bool {
-	return len(c.Request().Body()) > maxForwardedImportBody
+	return len(c.Request().Body()) > maxForwardedImportBody()
 }
 
 func respondImportTooLarge(c *fiber.Ctx) error {
 	return c.Status(fiber.StatusRequestEntityTooLarge).JSON(fiber.Map{
-		"error": fmt.Sprintf("file exceeds maximum import size of %d bytes", maxImportSize),
+		"error": importTooLargeMessage(maxImportSize()),
 	})
 }
 
@@ -491,7 +507,7 @@ func (h *ImportHandler) handleTLEImport(c *fiber.Ctx) error {
 		h.totalErrors.Add(1)
 		if errors.Is(err, errImportTooLarge) {
 			return c.Status(fiber.StatusRequestEntityTooLarge).JSON(fiber.Map{
-				"error": "file exceeds 500MB limit",
+				"error": importTooLargeMessage(maxImportSize()),
 			})
 		}
 		// A body cut short: the file part ends before its closing delimiter.
@@ -500,11 +516,20 @@ func (h *ImportHandler) handleTLEImport(c *fiber.Ctx) error {
 		})
 	}
 
-	// Detect and decompress gzip (magic bytes: 0x1f 0x8b)
+	// Detect and decompress gzip (magic bytes: 0x1f 0x8b). A TLE file is
+	// parsed whole, so it decodes to at most server.max_payload_size as well
+	// as ingest.max_import_size (#2030): a gzipped file cannot hold more in
+	// memory than an uncompressed upload could carry.
+	tleCap := bodyDecodeCap(h.maxPayloadSize, maxImportSize())
 	if len(data) >= 2 && data[0] == 0x1f && data[1] == 0x8b {
-		decompressed, gzErr := decompressGzipPooled(data, maxImportSize)
+		decompressed, gzErr := decompressGzipPooled(data, tleCap)
 		if gzErr != nil {
 			h.totalErrors.Add(1)
+			if isBodyTooLarge(gzErr) {
+				return c.Status(fiber.StatusRequestEntityTooLarge).JSON(fiber.Map{
+					"error": importTooLargeMessage(tleCap) + ": the TLE file decompresses past it (ingest.max_import_size, server.max_payload_size)",
+				})
+			}
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 				"error": "failed to decompress gzip file: " + gzErr.Error(),
 			})
@@ -513,10 +538,10 @@ func (h *ImportHandler) handleTLEImport(c *fiber.Ctx) error {
 	}
 
 	// Enforce size limit on uncompressed data (decompressed gzip may exceed it)
-	if len(data) > maxImportSize {
+	if len(data) > maxImportSize() {
 		h.totalErrors.Add(1)
 		return c.Status(fiber.StatusRequestEntityTooLarge).JSON(fiber.Map{
-			"error": "file exceeds 500MB limit",
+			"error": importTooLargeMessage(maxImportSize()),
 		})
 	}
 

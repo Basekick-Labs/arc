@@ -4281,6 +4281,7 @@ func main() {
 
 	// Register TLE handler (streaming TLE ingestion)
 	tleHandler := api.NewTLEHandler(arrowBuffer, logger.Get("tle"))
+	tleHandler.SetMaxPayloadSize(server.GetMaxPayloadSize()) // bounds a decoded body (#2030)
 	if authManager != nil && rbacManager != nil {
 		tleHandler.SetAuthAndRBAC(authManager, rbacManager)
 	}
@@ -4297,12 +4298,17 @@ func main() {
 	importHandler.SetClusterMode(cfg.Cluster.Enabled)
 	// Import write slots (#1429): set before the import routes serve, after
 	// the licence pinned GOMAXPROCS (the auto value reads it).
+	// ingest.max_import_size (#2030), and server.max_payload_size as the
+	// bound on what a gzipped TLE import decodes to.
+	api.ConfigureImportSize(cfg.Ingest.MaxImportSize)
+	importHandler.SetMaxPayloadSize(server.GetMaxPayloadSize())
 	importSlots := api.ConfigureImports(cfg.Ingest.ImportWriteConcurrency,
 		time.Duration(cfg.Ingest.ImportQueueTimeoutMS)*time.Millisecond, arrowBuffer)
 	log.Info().
 		Int("import_write_concurrency", importSlots).
 		Bool("auto", cfg.Ingest.ImportWriteConcurrency == 0).
 		Int("import_queue_timeout_ms", cfg.Ingest.ImportQueueTimeoutMS).
+		Int64("max_import_size", cfg.Ingest.MaxImportSize).
 		Msg("Bulk import write slots configured")
 	if authManager != nil && rbacManager != nil {
 		importHandler.SetAuthAndRBAC(authManager, rbacManager)

@@ -83,8 +83,9 @@ func (h *LineProtocolHandler) SetAuthAndRBAC(authManager *auth.AuthManager, rbac
 	h.rbacManager = rbacManager
 }
 
-// SetMaxPayloadSize sets server.max_payload_size, which bounds a Prometheus
-// Remote Write request (see remoteWritePayloadLimit).
+// SetMaxPayloadSize sets server.max_payload_size, which bounds what a line
+// protocol body decodes to (bodyDecodeCap, #2030) and a Prometheus Remote
+// Write request (see remoteWritePayloadLimit).
 func (h *LineProtocolHandler) SetMaxPayloadSize(n int64) {
 	h.maxPayloadSize = n
 }
@@ -280,14 +281,14 @@ localProcessing:
 		return err
 	}
 	// Shared decompressRequest (in tle.go) handles gzip/zstd/uncompressed
-	// dispatch with a hard 100MB output cap. CRITICAL invariants kept by
-	// that helper:
+	// dispatch with a hard output cap: server.max_payload_size, at most
+	// 100MB (bodyDecodeCap, #2030). CRITICAL invariants kept by that helper:
 	//   1. fasthttp's transparent gunzip is bypassed — using rawBody
 	//      avoids the uncapped BodyGunzip path that would OOM on a
 	//      bomb (1MB compressed → 50GB decompressed).
-	//   2. zstd path uses streaming Reset+LimitReader, not DecodeAll —
-	//      WithDecoderMaxMemory only bounds decoder window state, not
-	//      output buffer growth.
+	//   2. both decoders stream into a LimitReader-bounded buffer, and the
+	//      zstd one refuses a frame whose window is over the cap before
+	//      decoding it (decompressZstdPooled).
 	//   3. Uncompressed branch defensively copies out of the fasthttp-
 	//      owned buffer so retained sub-slices stay valid post-handler.
 	rawBody := c.Request().Body()
@@ -297,28 +298,18 @@ localProcessing:
 	// Room under ingest.max_write_bytes_in_flight (#2031), before the body is
 	// decoded; settled to what it decodes to before the parse. Held until the handler returns
 	// (or a visible write's wait starts, answerVisible).
-	ticket, err := admitWrite(c, h.buffer, rawBody, decodeDefaultMaxSize, false)
+	decodeCap := bodyDecodeCap(h.maxPayloadSize, decodeDefaultMaxSize)
+	ticket, err := admitWrite(c, h.buffer, rawBody, decodeCap, false)
 	if err != nil {
 		h.totalErrors.Add(1)
 		return respondWriteRefused(c, err)
 	}
 	defer ticket.release()
 
-	body, codec, err := decompressRequest(rawBody, 0)
+	body, codec, err := decompressRequest(rawBody, decodeCap)
 	if err != nil {
 		h.totalErrors.Add(1)
-		h.logger.Error().Err(err).Str("codec", codec).Msg("Failed to accept request body")
-		// codec=="" when the uncompressed branch rejected an over-cap
-		// body; codec="gzip"/"zstd" when a decoder errored. Use the
-		// codec label only when present so the client message stays
-		// readable in both cases.
-		errMsg := "Failed to read request body: " + err.Error()
-		if codec != "" {
-			errMsg = "Failed to decompress " + codec + " data: " + err.Error()
-		}
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-			"error": errMsg,
-		})
+		return answerBodyError(c, h.logger, codec, err)
 	}
 	if codec != "" {
 		h.totalBytesGzipped.Add(int64(originalSize))

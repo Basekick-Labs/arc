@@ -40,6 +40,16 @@ type TLEHandler struct {
 	totalRecords  atomic.Int64
 	totalBytes    atomic.Int64
 	totalErrors   atomic.Int64
+
+	// maxPayloadSize is server.max_payload_size; 0 when not set (tests). A
+	// body decodes to at most it, and at most 100MB (bodyDecodeCap, #2030).
+	maxPayloadSize int64
+}
+
+// SetMaxPayloadSize sets server.max_payload_size, which bounds what a body
+// decodes to (bodyDecodeCap, #2030).
+func (h *TLEHandler) SetMaxPayloadSize(n int64) {
+	h.maxPayloadSize = n
 }
 
 // NewTLEHandler creates a new TLE handler
@@ -168,24 +178,18 @@ localProcessing:
 
 	// Room under ingest.max_write_bytes_in_flight (#2031), before the body is
 	// decoded; settled to what it decodes to before the parse.
-	ticket, err := admitWrite(c, h.buffer, rawBody, decodeDefaultMaxSize, false)
+	decodeCap := bodyDecodeCap(h.maxPayloadSize, decodeDefaultMaxSize)
+	ticket, err := admitWrite(c, h.buffer, rawBody, decodeCap, false)
 	if err != nil {
 		h.totalErrors.Add(1)
 		return respondWriteRefused(c, err)
 	}
 	defer ticket.release()
 
-	body, codec, err := decompressRequest(rawBody, 0)
+	body, codec, err := decompressRequest(rawBody, decodeCap)
 	if err != nil {
 		h.totalErrors.Add(1)
-		h.logger.Error().Err(err).Str("codec", codec).Msg("Failed to accept request body")
-		errMsg := "Failed to read request body: " + err.Error()
-		if codec != "" {
-			errMsg = "Failed to decompress " + codec + " data: " + err.Error()
-		}
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-			"error": errMsg,
-		})
+		return answerBodyError(c, h.logger, codec, err)
 	}
 	if err := ticket.settle(c.Context(), int64(len(body))); err != nil {
 		h.totalErrors.Add(1)
@@ -332,7 +336,8 @@ func (h *TLEHandler) Stats(c *fiber.Ctx) error {
 //   - uncompressed: enforced before the defensive copy so an attacker
 //     cannot force a multi-GB allocation by sending a giant raw body.
 //
-// Pass 0 for the default 100MB cap. err carries the wrapped underlying
+// Pass 0 for the default 100MB cap (decodeDefaultMaxSize); the write
+// handlers pass bodyDecodeCap. err carries the wrapped underlying
 // decoder error so handlers can include it in the JSON response for
 // client diagnosis.
 func decompressRequest(rawBody []byte, maxSize int) (body []byte, codec string, err error) {
@@ -353,7 +358,7 @@ func decompressRequest(rawBody []byte, maxSize int) (body []byte, codec string, 
 		// AND copied (the defensive copy is the OOM vector). Symmetric
 		// hardening per gemini round 6.
 		if len(rawBody) > maxSize {
-			return nil, "", fmt.Errorf("payload exceeds %s limit", formatBytes(int64(maxSize)))
+			return nil, "", &payloadTooLargeError{maxSize: maxSize}
 		}
 		out := append([]byte(nil), rawBody...)
 		return out, "", nil
@@ -363,6 +368,54 @@ func decompressRequest(rawBody []byte, maxSize int) (body []byte, codec string, 
 // decodeDefaultMaxSize is decompressRequest's output cap when the caller
 // passes 0 (100MB) — must match the codec helpers' own default.
 const decodeDefaultMaxSize = 100 * 1024 * 1024
+
+// bodyDecodeCap is the most a write body may decode to: server.max_payload_size
+// (maxPayload), at most ceiling; ceiling when maxPayload is not set (a handler
+// built without SetMaxPayloadSize, as in tests). Line protocol and TLE use
+// decodeDefaultMaxSize as the ceiling (#2030), Prometheus remote write its own
+// (remoteWritePayloadLimit): on a small instance, where max_payload_size is
+// what keeps a write inside memory, a compressed body cannot decode past it.
+func bodyDecodeCap(maxPayload int64, ceiling int) int {
+	if maxPayload <= 0 || maxPayload > int64(ceiling) {
+		return ceiling
+	}
+	return int(maxPayload)
+}
+
+// payloadTooLargeError is decompressRequest's error for an uncompressed body
+// over its cap. Its text is the one the helper returned before it existed.
+type payloadTooLargeError struct{ maxSize int }
+
+func (e *payloadTooLargeError) Error() string {
+	return fmt.Sprintf("payload exceeds %s limit", formatBytes(int64(e.maxSize)))
+}
+
+// isBodyTooLarge reports a decompressRequest error for a body over its cap,
+// compressed or not: answered 413, where a corrupt body is answered 400.
+func isBodyTooLarge(err error) bool {
+	var dec *decompressedPayloadTooLargeError
+	var raw *payloadTooLargeError
+	return errors.As(err, &dec) || errors.As(err, &raw)
+}
+
+// answerBodyError answers a decompressRequest error: 413 for a body over its
+// cap (#2030; a client such as Telegraf splits its batch on 413 and drops it
+// on 400), 400 for a corrupt one. codec is "" when the body was not
+// compressed.
+func answerBodyError(c *fiber.Ctx, logger zerolog.Logger, codec string, err error) error {
+	errMsg := "Failed to read request body: " + err.Error()
+	if codec != "" {
+		errMsg = "Failed to decompress " + codec + " data: " + err.Error()
+	}
+	if isBodyTooLarge(err) {
+		logger.Warn().Err(err).Str("codec", codec).Msg("Write body over its size limit refused")
+		return c.Status(fiber.StatusRequestEntityTooLarge).JSON(fiber.Map{
+			"error": errMsg + " (server.max_payload_size). Consider batching into smaller requests.",
+		})
+	}
+	logger.Error().Err(err).Str("codec", codec).Msg("Failed to accept request body")
+	return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": errMsg})
+}
 
 // decompressedPayloadTooLargeError is what decompressGzipPooled and
 // decompressZstdPooled return when the decompressed body passes maxSize, so a

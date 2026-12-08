@@ -53,7 +53,7 @@ func importUploadFrom(c *fiber.Ctx) (*importUpload, *importError) {
 	return u, nil
 }
 
-// open returns a reader of the file part ("file"), capped at maxImportSize:
+// open returns a reader of the file part ("file"), capped at maxImportSize():
 // past it a read fails with errImportTooLarge.
 func (u *importUpload) open() (io.Reader, error) {
 	mr := multipart.NewReader(bytes.NewReader(u.body), u.boundary)
@@ -63,7 +63,7 @@ func (u *importUpload) open() (io.Reader, error) {
 			return nil, err
 		}
 		if isImportFilePart(p) {
-			return &limitedReader{r: p, limit: maxImportSize}, nil
+			return &limitedReader{r: p, limit: int64(maxImportSize())}, nil
 		}
 	}
 }
@@ -75,7 +75,7 @@ func isImportFilePart(p *multipart.Part) bool {
 }
 
 // openMaybeGzip is open with a gzip file decompressed on the fly, the
-// decompressed bytes capped at maxImportSize too.
+// decompressed bytes capped at maxImportSize() too.
 func (u *importUpload) openMaybeGzip() (io.Reader, error) {
 	r, err := u.open()
 	if err != nil {
@@ -87,7 +87,7 @@ func (u *importUpload) openMaybeGzip() (io.Reader, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to decompress gzip file: %w", err)
 		}
-		return &limitedReader{r: zr, limit: maxImportSize}, nil
+		return &limitedReader{r: zr, limit: int64(maxImportSize())}, nil
 	}
 	return br, nil
 }
@@ -99,7 +99,7 @@ func (u *importUpload) openMaybeGzip() (io.Reader, error) {
 // line endings) it falls back to a copy. Valid until the handler returns.
 func (u *importUpload) fileBytes() ([]byte, error) {
 	if b, ok := u.fileSlice(); ok {
-		if len(b) > maxImportSize {
+		if len(b) > maxImportSize() {
 			return nil, errImportTooLarge
 		}
 		return b, nil
@@ -151,7 +151,7 @@ func (u *importUpload) fileSlice() ([]byte, bool) {
 		end := start + next
 		if k == index {
 			content := body[start:end:end]
-			if len(content) > maxImportSize {
+			if len(content) > maxImportSize() {
 				return content, true // refused by size, no need to verify it
 			}
 			r, err := u.open()

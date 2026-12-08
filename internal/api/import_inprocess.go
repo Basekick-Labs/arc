@@ -10,6 +10,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -23,9 +24,32 @@ import (
 	"github.com/gofiber/fiber/v2"
 )
 
-// maxImportSize bounds in-memory buffering of an uploaded import file.
-// Mirrors the limit already enforced by the LP/TLE import handlers.
-const maxImportSize = 500 * 1024 * 1024 // 500MB
+// defaultMaxImportSize is ingest.max_import_size when ConfigureImportSize
+// has not run (tests): 500MB.
+const defaultMaxImportSize = 500 * 1024 * 1024
+
+// importMaxBytes is ingest.max_import_size (#2030): the most an uploaded
+// import file may be, and decode to when compressed. Set once at startup.
+var importMaxBytes atomic.Int64
+
+func init() { importMaxBytes.Store(defaultMaxImportSize) }
+
+// maxImportSize is the node's import size limit (ingest.max_import_size).
+func maxImportSize() int { return int(importMaxBytes.Load()) }
+
+// ConfigureImportSize sets ingest.max_import_size (#2030). Call once at
+// startup, before the import routes serve; n <= 0 keeps the default.
+func ConfigureImportSize(n int64) {
+	if n <= 0 {
+		n = defaultMaxImportSize
+	}
+	importMaxBytes.Store(n)
+}
+
+// importTooLargeMessage is the 413 text for an import over limit bytes.
+func importTooLargeMessage(limit int) string {
+	return fmt.Sprintf("file exceeds maximum import size of %d bytes (%s)", limit, formatBytes(int64(limit)))
+}
 
 // =============================================================================
 // CSV import — in-process parsing, no DuckDB on the temp file.
@@ -150,7 +174,7 @@ func newImportCSVReader(upload *importUpload, opts importOptions) (*csv.Reader, 
 			return nil, nil, &importError{StatusCode: fiber.StatusBadRequest, Message: "file is empty"}
 		}
 		if errors.Is(err, errImportTooLarge) {
-			return nil, nil, &importError{StatusCode: fiber.StatusRequestEntityTooLarge, Message: fmt.Sprintf("file exceeds maximum import size of %d bytes", maxImportSize)}
+			return nil, nil, &importError{StatusCode: fiber.StatusRequestEntityTooLarge, Message: importTooLargeMessage(maxImportSize())}
 		}
 		return nil, nil, &importError{StatusCode: fiber.StatusBadRequest, Message: "failed to read CSV header", Err: err}
 	}
@@ -192,7 +216,7 @@ func forEachCSVChunk(reader *csv.Reader, columns int, fn func(rawCols [][]string
 			// csv.Reader wraps the underlying reader's error; surface the size
 			// cap as 413 rather than a generic 422 parse error.
 			if errors.Is(err, errImportTooLarge) {
-				return &importError{StatusCode: fiber.StatusRequestEntityTooLarge, Message: fmt.Sprintf("file exceeds maximum import size of %d bytes", maxImportSize)}
+				return &importError{StatusCode: fiber.StatusRequestEntityTooLarge, Message: importTooLargeMessage(maxImportSize())}
 			}
 			var perr *csv.ParseError
 			if !errors.As(err, &perr) {
@@ -285,8 +309,8 @@ func (st *importStats) result(database, measurement string, header []string, tim
 func (h *ImportHandler) importCSV(c *fiber.Ctx, database, measurement string, upload *importUpload, opts importOptions) (*ImportResult, error) {
 	// A body this large holds a file over the limit: 413, not a refusal to
 	// reserve its size.
-	if len(upload.body) > maxForwardedImportBody {
-		return nil, &importError{StatusCode: fiber.StatusRequestEntityTooLarge, Message: fmt.Sprintf("file exceeds maximum import size of %d bytes", maxImportSize)}
+	if len(upload.body) > maxForwardedImportBody() {
+		return nil, &importError{StatusCode: fiber.StatusRequestEntityTooLarge, Message: importTooLargeMessage(maxImportSize())}
 	}
 	// Admit before parsing the file: refused when fenced (#1207), when its
 	// size does not fit the WAL volume's free space (#676), which stays
@@ -454,7 +478,7 @@ func (h *ImportHandler) handleParquetImport(c *fiber.Ctx) error {
 	if err != nil {
 		h.totalErrors.Add(1)
 		if errors.Is(err, errImportTooLarge) {
-			return c.Status(fiber.StatusRequestEntityTooLarge).JSON(fiber.Map{"error": fmt.Sprintf("file exceeds maximum import size of %d bytes", maxImportSize)})
+			return c.Status(fiber.StatusRequestEntityTooLarge).JSON(fiber.Map{"error": importTooLargeMessage(maxImportSize())})
 		}
 		// A body cut short: the file part ends before its closing delimiter.
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "failed to read uploaded file: " + err.Error()})

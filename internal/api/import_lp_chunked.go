@@ -161,7 +161,7 @@ func scanLPImport(upload *importUpload, precision, filter string, isDecimal func
 	case errors.Is(err, errImportLineTooLong):
 		return nil, &importError{StatusCode: fiber.StatusBadRequest, Message: fmt.Sprintf("a line is longer than %d bytes", maxImportLineBytes)}
 	case errors.Is(err, errImportTooLarge):
-		return nil, &importError{StatusCode: fiber.StatusRequestEntityTooLarge, Message: "file exceeds 500MB limit"}
+		return nil, &importError{StatusCode: fiber.StatusRequestEntityTooLarge, Message: importTooLargeMessage(maxImportSize())}
 	case err != nil:
 		return nil, &importError{StatusCode: fiber.StatusBadRequest, Message: "failed to read the uploaded file", Err: err}
 	case scan.bytes == 0:
