@@ -176,7 +176,8 @@ default_sort_keys = ""
 #
 # Write bodies in flight (#2031). Bounds the decoded body bytes of live HTTP
 # writes (line protocol, MessagePack, Prometheus remote write, TLE) being
-# decompressed, parsed and buffered at once: a body is parsed whole before
+# parsed and buffered at once (and decoded, when a body's gzip trailer, zstd
+# header or snappy block states its size): a body is parsed whole before
 # max_buffered_bytes sees it, so without this many large writes at once can
 # run a small node out of memory. A write that would pass it waits, in arrival
 # order, up to write_admission_wait_ms (0-10000; 0 = refuse at once), then is
@@ -184,7 +185,8 @@ default_sort_keys = ""
 # write_bytes_in_flight, before anything is written. Off by default ("0");
 # "auto" is a 32nd of the detected memory limit (off when none is detected).
 # A limit on writes at once, not on one write: a larger body is admitted alone.
-# It counts decoded bytes; parsing holds several times that. Raw request
+# It counts decoded bytes; the heap around them is several times that (30 MiB
+# in flight went with 350-420 MiB of heap in the #2031 runs). Raw request
 # bodies are read before any handler runs and are not covered. A waiting
 # write still waits when its client gives up: keep the wait below client
 # timeouts (on a cluster, below cluster.write_forward_timeout_ms, enforced).

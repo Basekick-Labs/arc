@@ -22,10 +22,13 @@ import (
 // grows with the number of writes at once times their size times the parse's
 // expansion: 8 line-protocol bodies of 15 MiB took a 1 GiB node's Go heap to
 // 721 MiB. ingest.max_write_bytes_in_flight bounds the decoded body bytes
-// being decoded, parsed and buffered on the node at once. A write that would
-// pass it waits, first come first served, up to ingest.write_admission_wait_ms
-// and is then refused with a retryable 503 (ingest.ErrWriteBytesInFlight),
-// before any of its body is decoded: nothing is written.
+// being parsed and buffered on the node at once. A write that would pass it
+// waits, first come first served, up to ingest.write_admission_wait_ms and is
+// then refused with a retryable 503 (ingest.ErrWriteBytesInFlight), before
+// any of it is parsed: nothing is written. The decode itself is bounded too
+// when the body states its decoded size (estimateDecodedSize); one that does
+// not (a streamed zstd frame, a gzip body of several members) is decoded
+// under its compressed size's charge, then settled before its parse.
 //
 // It is a limit on writes at once, not on one write: a body larger than the
 // whole budget is admitted alone, once nothing else holds any, and costs what
@@ -40,14 +43,20 @@ import (
 // write through the buffer and are not counted.
 
 // writeAutoDivisor is the share of the detected memory limit "auto" resolves
-// to: a 32nd. The budget counts decoded body bytes, and the parse holds
-// several times that (about 6x for typed line protocol, more on the record
-// path), next to ingest.max_buffered_bytes ("auto": half the limit).
+// to: a 32nd. The budget counts decoded body bytes; the heap around them is
+// several times that: 30 MiB of line protocol in flight went with 350-420 MiB
+// of heap in the #2031 runs, counting the raw bodies of waiting writes and
+// the buffered rows, which the budget does not. Next to
+// ingest.max_buffered_bytes ("auto": half the limit).
 const writeAutoDivisor = 32
 
 // minWriteBudget is the smallest budget "auto" resolves to, the floor of an
 // explicit value (config's minMaxBufferedBytes).
 const minWriteBudget = 1 << 20
+
+// maxGzipRatio caps a gzip body's claimed decoded size at this multiple of
+// its compressed size: deflate's own limit is about 1032:1.
+const maxGzipRatio = 1032
 
 // writeBudgetCurrent is the node's budget, nil while the limit is off: a
 // write then pays one atomic load.
@@ -281,12 +290,19 @@ func estimateDecodedSize(raw []byte, limit int, snappyBlock bool) int64 {
 		}
 	case len(raw) >= 18 && raw[0] == 0x1f && raw[1] == 0x8b:
 		est = int64(binary.LittleEndian.Uint32(raw[len(raw)-4:]))
+		// A small body claiming a huge size would queue for the whole budget
+		// and hold the queue behind it until decoded. Deflate cannot expand
+		// past about 1032:1: a body claiming more is charged that, and
+		// settled to its real size once decoded. (zstd can legitimately
+		// expand far more, so its stated size is taken as is.)
+		est = min(est, maxGzipRatio*n)
 	case len(raw) >= 4 && raw[0] == 0x28 && raw[1] == 0xB5 && raw[2] == 0x2F && raw[3] == 0xFD:
 		var h zstd.Header
 		if h.Decode(raw) == nil && h.HasFCS {
-			est = int64(min(h.FrameContentSize, math.MaxInt64))
+			est = int64(min(h.FrameContentSize, math.MaxInt64/2))
 		}
 	}
+
 	if limit > 0 && int64(limit) >= n {
 		est = min(est, int64(limit))
 	}

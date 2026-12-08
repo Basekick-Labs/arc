@@ -239,6 +239,9 @@ func TestEstimateDecodedSize2031(t *testing.T) {
 	lying := append([]byte(nil), gz.Bytes()...)
 	copy(lying[len(lying)-4:], []byte{1, 0, 0, 0})
 	require.Equal(t, int64(len(lying)), estimateDecodedSize(lying, 0, false))
+	// One that overstates past deflate's ratio is charged at most that ratio.
+	copy(lying[len(lying)-4:], []byte{0xff, 0xff, 0xff, 0xff})
+	require.Equal(t, int64(maxGzipRatio*len(lying)), estimateDecodedSize(lying, 0, false))
 }
 
 func TestConfigureWriteAdmission2031(t *testing.T) {
@@ -277,11 +280,23 @@ func TestWriteAdmissionConfigKeys2031(t *testing.T) {
 	t.Setenv("ARC_INGEST_WRITE_ADMISSION_WAIT_MS", "5000")
 	_, err = config.Load()
 	require.ErrorContains(t, err, "cluster.write_forward_timeout_ms")
+	noWaitErr := func(err error) {
+		if err != nil {
+			require.NotContains(t, err.Error(), "write_admission_wait_ms")
+		}
+	}
+	t.Setenv("ARC_INGEST_WRITE_ADMISSION_WAIT_MS", "4999") // just below: accepted
+	_, err = config.Load()
+	noWaitErr(err)
+	t.Setenv("ARC_CLUSTER_WRITE_FORWARD_TIMEOUT_MS", "0") // 0: the router uses 60 s
+	t.Setenv("ARC_INGEST_WRITE_ADMISSION_WAIT_MS", "10000")
+	_, err = config.Load()
+	noWaitErr(err)
+	t.Setenv("ARC_CLUSTER_WRITE_FORWARD_TIMEOUT_MS", "5000")
+	t.Setenv("ARC_INGEST_WRITE_ADMISSION_WAIT_MS", "5000")
 	t.Setenv("ARC_INGEST_MAX_WRITE_BYTES_IN_FLIGHT", "0") // limit off: the wait is unused
 	_, err = config.Load()
-	if err != nil {
-		require.NotContains(t, err.Error(), "write_admission_wait_ms")
-	}
+	noWaitErr(err)
 	t.Setenv("ARC_CLUSTER_ENABLED", "false")
 	t.Setenv("ARC_INGEST_WRITE_ADMISSION_WAIT_MS", "1000")
 

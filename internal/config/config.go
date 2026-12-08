@@ -210,8 +210,9 @@ type IngestConfig struct {
 	MaxBufferedBytesAuto bool
 	// MaxWriteBytesInFlight is ingest.max_write_bytes_in_flight resolved to
 	// bytes (#2031): the decoded body bytes of live HTTP writes (line
-	// protocol, MessagePack, Prometheus remote write, TLE) being decompressed,
-	// parsed and buffered at once on this node. A write that would pass it
+	// protocol, MessagePack, Prometheus remote write, TLE) being parsed and
+	// buffered at once on this node (and decoded, when a body states its
+	// decoded size). A write that would pass it
 	// waits up to WriteAdmissionWaitMS, then is refused with a retryable 503.
 	// 0 = off (the default), unless MaxWriteBytesInFlightAuto ("auto"), which
 	// resolves against the memory limit the buffer detects.

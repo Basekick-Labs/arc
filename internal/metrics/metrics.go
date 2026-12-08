@@ -2355,7 +2355,7 @@ func (m *Metrics) PrometheusFormat() string {
 	b = append(b, "# HELP arc_ingest_buffer_full_rejections_total Write requests refused because rows waiting to be flushed reached ingest.max_buffered_bytes (bulk imports: 90 percent of it); nothing was written, clients retry\n"...)
 	b = append(b, "# TYPE arc_ingest_buffer_full_rejections_total counter\n"...)
 	b = appendMetric(b, "arc_ingest_buffer_full_rejections_total", float64(m.bufferFullRejections.Load()))
-	b = append(b, "# HELP arc_ingest_write_bytes_in_flight Decoded body bytes of live HTTP writes being decoded, parsed and buffered, counted against ingest.max_write_bytes_in_flight (0 when it is off)\n"...)
+	b = append(b, "# HELP arc_ingest_write_bytes_in_flight Decoded body bytes of live HTTP writes being parsed and buffered, counted against ingest.max_write_bytes_in_flight (0 when it is off)\n"...)
 	b = append(b, "# TYPE arc_ingest_write_bytes_in_flight gauge\n"...)
 	b = appendMetric(b, "arc_ingest_write_bytes_in_flight", float64(m.writeBytesInFlight.Load()))
 	b = append(b, "# HELP arc_ingest_write_admission_waits_total Live HTTP writes that queued for room under ingest.max_write_bytes_in_flight\n"...)
