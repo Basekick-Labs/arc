@@ -2,6 +2,39 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Fix: memory freed by DuckDB queries returns to the OS, instead of building up after each query ([#2032](https://github.com/Basekick-Labs/arc/issues/2032))
+
+**Who is affected:** Linux deployments, mostly small ones. Memory that DuckDB freed after a query stayed in the Arc process, and it grew with each heavy query. A long-lived 1 GiB instance gradually lost the headroom its budgets were sized for.
+
+**The cause.** On Linux, DuckDB allocates query-execution memory (its buffer manager and operators) from its own bundled jemalloc, not from glibc. By DuckDB's default, jemalloc's background thread is off, and the pages a query freed stay resident.
+
+- That memory is outside the Go heap, outside `duckdb_memory()` and outside glibc's heap, and it can grow past DuckDB's `memory_limit`.
+- It is not DuckDB's metadata or object cache.
+- glibc settings do not reach it: `MALLOC_ARENA_MAX`, glibc's trim thresholds, Arc's own `malloc_trim` after compaction, and `MALLOC_CONF`, which the bundled jemalloc does not read.
+
+**The fix.** New key `database.allocator_background_threads` (`ARC_DATABASE_ALLOCATOR_BACKGROUND_THREADS`), **default `true`**, runs jemalloc's background purge thread. Freed query memory now goes back to the OS within seconds.
+
+Measured with Arc on Linux, in a 1 GiB container on 1 CPU with `memory_limit` 204 MB, over six rounds of an aggregate over 25.6 million groups that spills:
+
+| `allocator_background_threads` | Process RSS 5 s after each round | jemalloc resident |
+|---|---|---|
+| `true` (new default) | 107 → 127 MiB | 5–11 MB |
+| `false` (DuckDB's default, before this release) | 240 → 407 MiB | 30–169 MB |
+
+Query times were the same (about 3.5 s).
+
+**One setting for the whole process.**
+- The setting applies to the whole process in jemalloc, but DuckDB resets it whenever any DuckDB instance opens or closes. So Arc opens every in-process instance with it on, including the private instance used by wide-file DELETEs and re-home jobs.
+- It turns it back on after that instance closes.
+- A watchdog checks every 60 s and turns it back on, with a warning, if anything else turned it off.
+- `/api/v1/debug/memstats` (admin) has a new `duckdb_jemalloc` section: `background_thread`, `resident_bytes`, `active_bytes` and `mapped_bytes`. When `resident_bytes` is well above `active_bytes`, freed memory has not yet been returned.
+
+**Notes.**
+- Set it to `false` to keep DuckDB's own behaviour.
+- It has no effect on macOS or Windows, where DuckDB does not use jemalloc.
+- The compaction subprocess is a separate process, and its memory goes back to the OS when it exits.
+- A deployment that lowered `memory_limit` to bound this growth can raise it again after measuring.
+
 ## Fix: line protocol and TLE bodies decompress to at most `server.max_payload_size`, and the import limit is configurable ([#2030](https://github.com/Basekick-Labs/arc/issues/2030))
 
 **Who is affected:** instances with a small `server.max_payload_size`, such as a 1 GiB instance at RAM ÷ 128 (about 8 MiB). At the default `max_payload_size` (1 GB) nothing changes for live writes.

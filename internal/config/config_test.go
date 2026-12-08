@@ -1860,3 +1860,22 @@ func TestLoad_MaxRowGroupRowsValidation(t *testing.T) {
 		}
 	}
 }
+
+// #2032: database.allocator_background_threads defaults to true and can be
+// turned off.
+func TestAllocatorBackgroundThreadsKey2032(t *testing.T) {
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Database.AllocatorBackgroundThreads {
+		t.Fatal("database.allocator_background_threads should default to true")
+	}
+	t.Setenv("ARC_DATABASE_ALLOCATOR_BACKGROUND_THREADS", "false")
+	if cfg, err = Load(); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Database.AllocatorBackgroundThreads {
+		t.Fatal("ARC_DATABASE_ALLOCATOR_BACKGROUND_THREADS=false was not applied")
+	}
+}

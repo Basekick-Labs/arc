@@ -88,7 +88,10 @@ func OpenRewriteDB(ctx context.Context, opts RewriteDBOptions, logger zerolog.Lo
 	if opts.SpillDir == "" || len(opts.AllowedDirs) == 0 {
 		return nil, fmt.Errorf("rewrite database needs a spill directory and an allowlist")
 	}
-	db, err := sql.Open("duckdb", "")
+	// Opened with the allocator background thread on, if the main
+	// instance runs it: opened with DuckDB's default it would turn it off
+	// for the whole process (#2032).
+	db, err := sql.Open("duckdb", allocatorDSN())
 	if err != nil {
 		return nil, fmt.Errorf("open rewrite database: %w", err)
 	}
@@ -115,22 +118,22 @@ func OpenRewriteDB(ctx context.Context, opts RewriteDBOptions, logger zerolog.Lo
 	}
 	for _, s := range settings {
 		if _, err := db.ExecContext(ctx, s); err != nil {
-			db.Close()
+			CloseRewriteDB(db)
 			return nil, fmt.Errorf("configure rewrite database (%s): %w", s, err)
 		}
 	}
 	// Like the main instance: the file it rewrites reads as BLOB (#440).
 	if err := DisableGeoParquetConversion(ctx, db); err != nil {
-		db.Close()
+		CloseRewriteDB(db)
 		return nil, err
 	}
 	if err := validateExtensions(opts.Extensions); err != nil {
-		db.Close()
+		CloseRewriteDB(db)
 		return nil, err
 	}
 	for _, name := range opts.Extensions {
 		if _, err := db.ExecContext(ctx, "LOAD "+quoteDuckDBIdent(name)); err != nil {
-			db.Close()
+			CloseRewriteDB(db)
 			// Every wide-file DELETE fails while this does, whether or not
 			// its WHERE uses the extension: it fails closed.
 			return nil, fmt.Errorf("load DuckDB extension %q (database.extensions) in the single-thread rewrite database; wide-file DELETEs fail until it loads: %w", name, err)
@@ -144,7 +147,7 @@ func OpenRewriteDB(ctx context.Context, opts RewriteDBOptions, logger zerolog.Lo
 		dirs[i] = withTrailingSlash(d)
 	}
 	if err := lockdownDirs(ctx, db, dirs, logger.Level(zerolog.WarnLevel)); err != nil {
-		db.Close()
+		CloseRewriteDB(db)
 		return nil, err
 	}
 	logger.Debug().Strs("allowed_directories", dirs).Int64("memory_limit_bytes", opts.MemoryLimitBytes).Msg("Opened single-threaded rewrite database")
