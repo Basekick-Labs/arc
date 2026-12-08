@@ -2,6 +2,29 @@
 
 > **Status:** Planned — January 2027 release.
 
+## New: an opt-in limit on write bodies being parsed at once, `ingest.max_write_bytes_in_flight` ([#2031](https://github.com/Basekick-Labs/arc/issues/2031))
+
+**Who is affected:** small instances that take large write bodies from several clients at once. Off by default: nothing changes until it is set.
+
+A write's body is decompressed and parsed in full before `ingest.max_buffered_bytes` sees any of it, so nothing bounded how many bodies were being parsed at once. On a 1 GiB instance, 8 concurrent 15 MiB line-protocol writes took the Go heap to 721 MiB.
+
+`ingest.max_write_bytes_in_flight` (`ARC_INGEST_MAX_WRITE_BYTES_IN_FLIGHT`) bounds the **decoded** body bytes of live HTTP writes being decoded, parsed and buffered on the node at once. It covers `/write`, `/api/v2/write`, `/api/v1/write/line-protocol`, Prometheus remote write, `/api/v1/write/msgpack` and `/api/v1/write/tle`, all from one budget.
+
+- **Values:** `"0"` turns it off (the default). `"auto"` uses a 32nd of the detected memory limit, at least 1 MB, and turns the limit off with a warning when no limit is detected. A size such as `"64MB"` sets it directly, at least 1MB.
+- **A write that would pass the limit waits.** Waiting writes are served in arrival order, for up to `ingest.write_admission_wait_ms` (`ARC_INGEST_WRITE_ADMISSION_WAIT_MS`). The default is 1000, the range is 0–10000, and 0 refuses at once.
+- **After that wait, the write is refused** with `503`, `Retry-After: 1` and `X-Arc-Ingest-Refused: write_bytes_in_flight`. This happens before the body is decoded, so nothing is written and a retry is safe.
+- **Compressed bodies are charged their decoded size.** The size is read from the gzip trailer, the zstd frame header or the snappy block, then corrected once the body is decoded.
+- **Writes refused anyway are refused first.** A write that would be refused for an expired licence's grace period, a fence or `ingest.max_buffered_bytes` gets that refusal before it waits for room.
+- **The room is released when the handler returns.** A write with `x-arc-wait: visible` releases it before its wait for visibility starts.
+- **Metrics:** `arc_ingest_write_bytes_in_flight` (gauge), `arc_ingest_write_admission_waits_total` and `arc_ingest_write_admission_rejections_total`.
+
+What the limit does not cover:
+
+- **It limits writes at once, not one write.** A body larger than the whole limit is admitted alone, once nothing else holds room, and costs what it costs. `server.max_payload_size` still bounds that. Set the limit to several times your largest normal body, or one large body makes the small writes behind it wait.
+- **It counts decoded bytes, not heap.** Parsing holds several times the body: about 6× for line protocol, more with `ingest.decimal_columns` or for Prometheus remote write.
+- **It does not bound the raw request bodies.** The HTTP server reads each body whole before any handler runs, including authentication and a write waiting here (#2031 remains open for that part).
+- **Other writers are not counted.** Bulk imports keep their own write slots (`ingest.import_write_concurrency`). MQTT, continuous queries and WAL replay are not counted.
+
 ## Feature: `auth.platform_token`, an admin token the API cannot change, for managed standalone instances ([#2028](https://github.com/Basekick-Labs/arc/issues/2028))
 
 **Who is affected:** hosts that run standalone Arc instances for others and must keep their own admin credential to each one, for health checks, restarts, credential rotation and restores. Without the new setting nothing changes, except that `401`s from `/api/v1/auth/verify` are now counted (below).

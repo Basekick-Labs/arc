@@ -166,6 +166,15 @@ localProcessing:
 	originalSize := len(rawBody)
 	h.totalBytes.Add(int64(originalSize))
 
+	// Room under ingest.max_write_bytes_in_flight (#2031), before the body is
+	// decoded; resized to what it decodes to.
+	ticket, err := admitWrite(c, h.buffer, estimateDecodedSize(rawBody, decodeDefaultMaxSize, false))
+	if err != nil {
+		h.totalErrors.Add(1)
+		return respondWriteRefused(c, err)
+	}
+	defer ticket.release()
+
 	body, codec, err := decompressRequest(rawBody, 0)
 	if err != nil {
 		h.totalErrors.Add(1)
@@ -178,6 +187,7 @@ localProcessing:
 			"error": errMsg,
 		})
 	}
+	ticket.resize(int64(len(body)))
 
 	if len(body) == 0 {
 		h.totalErrors.Add(1)
@@ -324,7 +334,7 @@ func (h *TLEHandler) Stats(c *fiber.Ctx) error {
 // client diagnosis.
 func decompressRequest(rawBody []byte, maxSize int) (body []byte, codec string, err error) {
 	if maxSize <= 0 {
-		maxSize = 100 * 1024 * 1024 // 100MB default — must match the codec helpers
+		maxSize = decodeDefaultMaxSize
 	}
 	switch {
 	case len(rawBody) >= 2 && rawBody[0] == 0x1f && rawBody[1] == 0x8b:
@@ -346,6 +356,10 @@ func decompressRequest(rawBody []byte, maxSize int) (body []byte, codec string, 
 		return out, "", nil
 	}
 }
+
+// decodeDefaultMaxSize is decompressRequest's output cap when the caller
+// passes 0 (100MB) — must match the codec helpers' own default.
+const decodeDefaultMaxSize = 100 * 1024 * 1024
 
 // decompressedPayloadTooLargeError is what decompressGzipPooled and
 // decompressZstdPooled return when the decompressed body passes maxSize, so a

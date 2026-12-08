@@ -3629,20 +3629,9 @@ func noRelease() {}
 // that is checked here only, so an admitted request is never stopped by it
 // part-way.
 func (b *ArrowBuffer) AdmitRequest(ctx context.Context, walBytes int64) (context.Context, func(), error) {
-	if g := b.licenseWriteGate.Load(); g != nil && *g != nil && (*g)() {
-		if counted, _ := ctx.Value(refusalCountedKey{}).(bool); !counted {
-			metrics.Get().IncLicenseWriteRefusals()
-		}
-		return ctx, noRelease, ErrLicenseWritesStopped
-	}
-	if g := b.ingestGate.Load(); g != nil && *g != nil {
-		if err := (*g)(); err != nil {
-			return ctx, noRelease, err
-		}
-	}
 	// Before the disk gate: a standalone node has none and returns below,
 	// and a refusal here must not hold a WAL reservation (#1468).
-	if err := b.admitBufferedBytes(ctx, b.maxBufferedBytes, true); err != nil {
+	if err := b.PrecheckRequest(ctx); err != nil {
 		return ctx, noRelease, err
 	}
 	gp := b.walDiskGate.Load()
@@ -3658,6 +3647,28 @@ func (b *ArrowBuffer) AdmitRequest(ctx context.Context, walBytes int64) (context
 	r := &walReservation{gate: g}
 	r.left.Store(walBytes)
 	return context.WithValue(ctx, walDiskAdmittedKey{}, r), r.release, nil
+}
+
+// PrecheckRequest runs the checks of AdmitRequest that need nothing from the
+// request: the license write gate, the ingest gate (fence and stream-takeover
+// pauses) and the buffered-bytes limit. A request refused by them is counted
+// and refused as AdmitRequest refuses it. A handler calls it before it takes
+// room under ingest.max_write_bytes_in_flight (#2031), so a write these
+// refuse anyway is not decoded and parsed first, holding room other writes
+// wait for. It reserves nothing: AdmitRequest still runs them all again.
+func (b *ArrowBuffer) PrecheckRequest(ctx context.Context) error {
+	if g := b.licenseWriteGate.Load(); g != nil && *g != nil && (*g)() {
+		if counted, _ := ctx.Value(refusalCountedKey{}).(bool); !counted {
+			metrics.Get().IncLicenseWriteRefusals()
+		}
+		return ErrLicenseWritesStopped
+	}
+	if g := b.ingestGate.Load(); g != nil && *g != nil {
+		if err := (*g)(); err != nil {
+			return err
+		}
+	}
+	return b.admitBufferedBytes(ctx, b.maxBufferedBytes, true)
 }
 
 // fenceAdmittedKey marks a context whose request passed the ingest gate (the

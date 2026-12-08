@@ -174,6 +174,21 @@ default_sort_keys = ""
 # buffers hold before their size/age flush, or writes wait for the next one.
 # max_buffered_bytes = "0"   # or "auto", or a size such as "4GB"
 #
+# Write bodies in flight (#2031). Bounds the decoded body bytes of live HTTP
+# writes (line protocol, MessagePack, Prometheus remote write, TLE) being
+# decompressed, parsed and buffered at once: a body is parsed whole before
+# max_buffered_bytes sees it, so without this many large writes at once can
+# run a small node out of memory. A write that would pass it waits, in arrival
+# order, up to write_admission_wait_ms (0-10000; 0 = refuse at once), then is
+# refused with 503, Retry-After: 1 and X-Arc-Ingest-Refused:
+# write_bytes_in_flight, before anything is written. Off by default ("0");
+# "auto" is a 32nd of the detected memory limit (off when none is detected).
+# A limit on writes at once, not on one write: a larger body is admitted alone.
+# It counts decoded bytes; parsing holds several times that. Raw request
+# bodies are read before any handler runs and are not covered.
+# max_write_bytes_in_flight = "0"   # or "auto", or a size such as "64MB"
+# write_admission_wait_ms = 1000
+#
 # Wait until visible (#1759). With wait_visible_enabled = true, a write to
 # /api/v1/write/msgpack or /api/v1/write/line-protocol carrying the header
 # "x-arc-wait: visible" is answered once its rows are visible to a query on

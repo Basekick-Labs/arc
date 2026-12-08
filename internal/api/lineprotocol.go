@@ -294,6 +294,16 @@ localProcessing:
 	originalSize := len(rawBody)
 	h.totalBytes.Add(int64(originalSize))
 
+	// Room under ingest.max_write_bytes_in_flight (#2031), before the body is
+	// decoded; resized to what it decodes to. Held until the handler returns
+	// (or a visible write's wait starts, answerVisible).
+	ticket, err := admitWrite(c, h.buffer, estimateDecodedSize(rawBody, decodeDefaultMaxSize, false))
+	if err != nil {
+		h.totalErrors.Add(1)
+		return respondWriteRefused(c, err)
+	}
+	defer ticket.release()
+
 	body, codec, err := decompressRequest(rawBody, 0)
 	if err != nil {
 		h.totalErrors.Add(1)
@@ -313,6 +323,7 @@ localProcessing:
 	if codec != "" {
 		h.totalBytesGzipped.Add(int64(originalSize))
 	}
+	ticket.resize(int64(len(body)))
 
 	// Check for empty body
 	if len(body) == 0 {
@@ -323,7 +334,7 @@ localProcessing:
 	}
 
 	if !h.buffer.HasDecimalColumns() {
-		return h.writeTyped(c, body, database, precision, vw)
+		return h.writeTyped(c, body, database, precision, vw, ticket)
 	}
 
 	// Decimal columns (ingest.decimal_columns) are converted by the buffer's
@@ -485,7 +496,7 @@ localProcessing:
 	}
 
 	if vw != nil {
-		return h.answerVisible(c, vw, release, written)
+		return h.answerVisible(c, vw, release, ticket, written)
 	}
 
 	// InfluxDB returns 204 No Content on success
@@ -498,7 +509,7 @@ localProcessing:
 // key, two keys landing in one column, a value that does not fit its column's
 // type) is dropped, the rest are written, and the answer is a "partial write"
 // 400, as InfluxDB does.
-func (h *LineProtocolHandler) writeTyped(c *fiber.Ctx, body []byte, database, precision string, vw *visibleWrite) error {
+func (h *LineProtocolHandler) writeTyped(c *fiber.Ctx, body []byte, database, precision string, vw *visibleWrite, ticket *writeTicket) error {
 	batches, rows, drops, err := h.parser.ParseLPWriteKnown(body, precision, writableKnownColumns(c, h.rbacManager, database, h.buffer.KnownColumns(database)))
 	if err != nil {
 		h.totalErrors.Add(1)
@@ -602,16 +613,18 @@ func (h *LineProtocolHandler) writeTyped(c *fiber.Ctx, body []byte, database, pr
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": partialWriteMessage(drops, dropped, true)})
 	}
 	if vw != nil {
-		return h.answerVisible(c, vw, release, total)
+		return h.answerVisible(c, vw, release, ticket, total)
 	}
 	return c.SendStatus(fiber.StatusNoContent)
 }
 
 // answerVisible answers a visible write that returned without error (#1759)
-// after releasing its WAL reservation and the request body: the parsed body
-// is a copy (decompressRequest), and nothing reads the raw body after it.
-func (h *LineProtocolHandler) answerVisible(c *fiber.Ctx, vw *visibleWrite, release func(), rows int) error {
+// after releasing its WAL reservation, its room under
+// ingest.max_write_bytes_in_flight (#2031) and the request body: the parsed
+// body is a copy (decompressRequest), and nothing reads the raw body after it.
+func (h *LineProtocolHandler) answerVisible(c *fiber.Ctx, vw *visibleWrite, release func(), ticket *writeTicket, rows int) error {
 	release()
+	ticket.release()
 	c.Request().ResetBody()
 	return vw.answer(c, int64(rows), true)
 }

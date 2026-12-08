@@ -271,7 +271,13 @@ type Metrics struct {
 	ingestAmbiguousWritesRemoved   atomic.Int64
 	ingestAmbiguousWritesAbandoned atomic.Int64
 	bufferFullRejections           atomic.Int64 // Write requests refused at ingest.max_buffered_bytes (#1468)
-	walDiskStatErrors              atomic.Int64 // Failed reads of the WAL volume's free space (the gate fails open)
+	// ingest.max_write_bytes_in_flight (#2031): decoded body bytes of live
+	// writes admitted and not yet released, writes that had to queue, and
+	// writes refused after waiting.
+	writeBytesInFlight       atomic.Int64
+	writeAdmissionWaits      atomic.Int64
+	writeAdmissionRejections atomic.Int64
+	walDiskStatErrors        atomic.Int64 // Failed reads of the WAL volume's free space (the gate fails open)
 
 	// Cluster file registration outbox (#1209)
 	fileRegistrationsPending      atomic.Int64 // files flushed and not yet confirmed in the cluster manifest
@@ -1007,7 +1013,18 @@ func (m *Metrics) IncIngestAmbiguousWritesRecorded()  { m.ingestAmbiguousWritesR
 func (m *Metrics) IncIngestAmbiguousWritesRemoved()   { m.ingestAmbiguousWritesRemoved.Add(1) }
 func (m *Metrics) IncIngestAmbiguousWritesAbandoned() { m.ingestAmbiguousWritesAbandoned.Add(1) }
 func (m *Metrics) IncBufferFullRejections()           { m.bufferFullRejections.Add(1) }
-func (m *Metrics) IncWALDiskStatErrors()              { m.walDiskStatErrors.Add(1) }
+
+// AddWriteBytesInFlight moves arc_ingest_write_bytes_in_flight (#2031).
+func (m *Metrics) AddWriteBytesInFlight(n int64) { m.writeBytesInFlight.Add(n) }
+
+// IncWriteAdmissionWaits counts a write that queued for room under
+// ingest.max_write_bytes_in_flight (#2031).
+func (m *Metrics) IncWriteAdmissionWaits() { m.writeAdmissionWaits.Add(1) }
+
+// IncWriteAdmissionRejections counts a write refused after waiting
+// ingest.write_admission_wait_ms (#2031).
+func (m *Metrics) IncWriteAdmissionRejections() { m.writeAdmissionRejections.Add(1) }
+func (m *Metrics) IncWALDiskStatErrors()        { m.walDiskStatErrors.Add(1) }
 
 // SetReconciliationStorageSweepHeld records whether the last reconciliation
 // run held its orphan-storage sweep (#1214).
@@ -1617,6 +1634,9 @@ func (m *Metrics) Snapshot() map[string]interface{} {
 		"ingest_ambiguous_writes_removed":   m.ingestAmbiguousWritesRemoved.Load(),
 		"ingest_ambiguous_writes_abandoned": m.ingestAmbiguousWritesAbandoned.Load(),
 		"ingest_buffer_full_rejections":     m.bufferFullRejections.Load(),
+		"ingest_write_bytes_in_flight":      m.writeBytesInFlight.Load(),
+		"ingest_write_admission_waits":      m.writeAdmissionWaits.Load(),
+		"ingest_write_admission_rejections": m.writeAdmissionRejections.Load(),
 		"wal_disk_stat_errors":              m.walDiskStatErrors.Load(),
 		"file_registrations_pending":        m.fileRegistrationsPending.Load(),
 		"reconciliation_storage_sweep_held": m.reconciliationStorageSweepHeld.Load(),
@@ -2335,6 +2355,15 @@ func (m *Metrics) PrometheusFormat() string {
 	b = append(b, "# HELP arc_ingest_buffer_full_rejections_total Write requests refused because rows waiting to be flushed reached ingest.max_buffered_bytes (bulk imports: 90 percent of it); nothing was written, clients retry\n"...)
 	b = append(b, "# TYPE arc_ingest_buffer_full_rejections_total counter\n"...)
 	b = appendMetric(b, "arc_ingest_buffer_full_rejections_total", float64(m.bufferFullRejections.Load()))
+	b = append(b, "# HELP arc_ingest_write_bytes_in_flight Decoded body bytes of live HTTP writes being decoded, parsed and buffered, counted against ingest.max_write_bytes_in_flight (0 when it is off)\n"...)
+	b = append(b, "# TYPE arc_ingest_write_bytes_in_flight gauge\n"...)
+	b = appendMetric(b, "arc_ingest_write_bytes_in_flight", float64(m.writeBytesInFlight.Load()))
+	b = append(b, "# HELP arc_ingest_write_admission_waits_total Live HTTP writes that queued for room under ingest.max_write_bytes_in_flight\n"...)
+	b = append(b, "# TYPE arc_ingest_write_admission_waits_total counter\n"...)
+	b = appendMetric(b, "arc_ingest_write_admission_waits_total", float64(m.writeAdmissionWaits.Load()))
+	b = append(b, "# HELP arc_ingest_write_admission_rejections_total Live HTTP writes refused with 503 after waiting ingest.write_admission_wait_ms for room under ingest.max_write_bytes_in_flight; nothing was written, clients retry\n"...)
+	b = append(b, "# TYPE arc_ingest_write_admission_rejections_total counter\n"...)
+	b = appendMetric(b, "arc_ingest_write_admission_rejections_total", float64(m.writeAdmissionRejections.Load()))
 	b = append(b, "# HELP arc_wal_disk_stat_errors_total Failed reads of the WAL volume's free space; the disk pressure gate fails open while they fail\n"...)
 	b = append(b, "# TYPE arc_wal_disk_stat_errors_total counter\n"...)
 	b = appendMetric(b, "arc_wal_disk_stat_errors_total", float64(m.walDiskStatErrors.Load()))
