@@ -208,6 +208,20 @@ type IngestConfig struct {
 	// the memory limit it detects.
 	MaxBufferedBytes     int64
 	MaxBufferedBytesAuto bool
+	// MaxWriteBytesInFlight is ingest.max_write_bytes_in_flight resolved to
+	// bytes (#2031): the decoded body bytes of live HTTP writes (line
+	// protocol, MessagePack, Prometheus remote write, TLE) being parsed and
+	// buffered at once on this node (and decoded, when a body states its
+	// decoded size). A write that would pass it
+	// waits up to WriteAdmissionWaitMS, then is refused with a retryable 503.
+	// 0 = off (the default), unless MaxWriteBytesInFlightAuto ("auto"), which
+	// resolves against the memory limit the buffer detects.
+	MaxWriteBytesInFlight     int64
+	MaxWriteBytesInFlightAuto bool
+	// WriteAdmissionWaitMS is how long a write waits for room under
+	// MaxWriteBytesInFlight before its 503 (#2031). 0 = refused at once.
+	// At most MaxWriteAdmissionWaitMS.
+	WriteAdmissionWaitMS int
 	// WaitVisibleEnabled lets a MessagePack or line-protocol write carry
 	// x-arc-wait: visible and be answered once its rows are visible to a
 	// query on this node, at most 20 s later (#1759). false (the default):
@@ -265,6 +279,16 @@ func icebergMinVersionSpan(glueEnabled bool, glueSyncInterval int) int {
 // limit below one ordinary request refuses every write once anything is
 // buffered.
 const minMaxBufferedBytes = 1 << 20
+
+// DefaultWriteAdmissionWaitMS is ingest.write_admission_wait_ms when unset.
+const DefaultWriteAdmissionWaitMS = 1000
+
+// MaxWriteAdmissionWaitMS bounds ingest.write_admission_wait_ms (#2031). A
+// waiting write holds its whole request body, and a write forwarded from
+// another node is sent once under cluster.write_forward_timeout_ms (default
+// 60 s): a wait near that turns a retryable 503 into the forwarder's "may
+// have been written" 504.
+const MaxWriteAdmissionWaitMS = 10000
 
 type CacheConfig struct {
 	Enabled    bool
@@ -1528,6 +1552,7 @@ func Load() (*Config, error) {
 			DefaultDecimalColumns:    v.GetString("ingest.default_decimal_columns"),
 			ImportWriteConcurrency:   v.GetInt("ingest.import_write_concurrency"),
 			ImportQueueTimeoutMS:     v.GetInt("ingest.import_queue_timeout_ms"),
+			WriteAdmissionWaitMS:     v.GetInt("ingest.write_admission_wait_ms"),
 			WaitVisibleEnabled:       v.GetBool("ingest.wait_visible_enabled"),
 			WaitVisibleMinIntervalMS: v.GetInt("ingest.wait_visible_min_interval_ms"),
 		},
@@ -1973,6 +1998,20 @@ func Load() (*Config, error) {
 	}
 	if cfg.Ingest.MaxBufferedBytes, cfg.Ingest.MaxBufferedBytesAuto, err = parseMaxBufferedBytes(v.GetString("ingest.max_buffered_bytes")); err != nil {
 		return nil, err
+	}
+	if cfg.Ingest.MaxWriteBytesInFlight, cfg.Ingest.MaxWriteBytesInFlightAuto, err = parseSizeOrAuto("ingest.max_write_bytes_in_flight", v.GetString("ingest.max_write_bytes_in_flight")); err != nil {
+		return nil, err
+	}
+	if ms := cfg.Ingest.WriteAdmissionWaitMS; ms < 0 || ms > MaxWriteAdmissionWaitMS {
+		return nil, fmt.Errorf("invalid ingest.write_admission_wait_ms value: %d (must be between 0 and %d; 0 = refuse at once)", ms, MaxWriteAdmissionWaitMS)
+	}
+	// A forwarded write waits here inside the forwarder's own timeout: a wait
+	// that can outlast it turns a retryable 503 into a 504 "may have been
+	// written" for a write this node then makes, and a retry duplicates it.
+	if limitOn := cfg.Ingest.MaxWriteBytesInFlight > 0 || cfg.Ingest.MaxWriteBytesInFlightAuto; limitOn && cfg.Cluster.Enabled &&
+		cfg.Cluster.WriteForwardTimeoutMs > 0 && cfg.Ingest.WriteAdmissionWaitMS >= cfg.Cluster.WriteForwardTimeoutMs {
+		return nil, fmt.Errorf("invalid ingest.write_admission_wait_ms value: %d (must be below cluster.write_forward_timeout_ms, %d, with ingest.max_write_bytes_in_flight on: a forwarded write would time out at its forwarder while it waits here)",
+			cfg.Ingest.WriteAdmissionWaitMS, cfg.Cluster.WriteForwardTimeoutMs)
 	}
 	// A negative max_concurrent would reach make(chan struct{}, m.MaxConcurrent)
 	// in the compaction manager's cycle loop and panic the process at the first
@@ -2795,7 +2834,9 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("ingest.default_decimal_columns", "")
 	v.SetDefault("ingest.import_write_concurrency", 0) // 0 = auto (#1429)
 	v.SetDefault("ingest.import_queue_timeout_ms", 30000)
-	v.SetDefault("ingest.max_buffered_bytes", "0")     // off; "auto" = half the memory limit (#1468)
+	v.SetDefault("ingest.max_buffered_bytes", "0")        // off; "auto" = half the memory limit (#1468)
+	v.SetDefault("ingest.max_write_bytes_in_flight", "0") // off; "auto" = a 32nd of the memory limit (#2031)
+	v.SetDefault("ingest.write_admission_wait_ms", DefaultWriteAdmissionWaitMS)
 	v.SetDefault("ingest.wait_visible_enabled", false) // x-arc-wait: visible refused with 403 (#1759)
 	v.SetDefault("ingest.wait_visible_min_interval_ms", defaultWaitVisibleMinIntervalMS)
 
@@ -3864,15 +3905,21 @@ func (cfg *ServerConfig) ValidateTLS() error {
 // parseMaxBufferedBytes parses ingest.max_buffered_bytes: "auto", a size of
 // at least 1MB, or a size of 0 (off).
 func parseMaxBufferedBytes(s string) (n int64, auto bool, err error) {
+	return parseSizeOrAuto("ingest.max_buffered_bytes", s)
+}
+
+// parseSizeOrAuto parses a byte limit that takes "auto", a size of at least
+// minMaxBufferedBytes, or 0 for off; key names it in the error.
+func parseSizeOrAuto(key, s string) (n int64, auto bool, err error) {
 	if strings.EqualFold(strings.TrimSpace(s), "auto") {
 		return 0, true, nil
 	}
 	n, err = ParseSize(s)
 	if err != nil {
-		return 0, false, fmt.Errorf("invalid ingest.max_buffered_bytes: %w (use \"auto\", a size such as \"2GB\", or \"0\" for off)", err)
+		return 0, false, fmt.Errorf("invalid %s: %w (use \"auto\", a size such as \"2GB\", or \"0\" for off)", key, err)
 	}
 	if n > 0 && n < minMaxBufferedBytes {
-		return 0, false, fmt.Errorf("invalid ingest.max_buffered_bytes value %q: must be at least 1MB, \"auto\", or 0 for off", s)
+		return 0, false, fmt.Errorf("invalid %s value %q: must be at least 1MB, \"auto\", or 0 for off", key, s)
 	}
 	return n, false, nil
 }

@@ -154,7 +154,17 @@ localProcessing:
 		return err
 	}
 
-	batch, err := remoteWriteBuild(c.Request().Body(), database,
+	// Room under ingest.max_write_bytes_in_flight (#2031), before the body is
+	// decoded: a snappy block states its decoded length, which
+	// decodePrometheusRemoteWrite holds it to.
+	rawBody := c.Request().Body()
+	ticket, err := admitWrite(c, h.buffer, rawBody, h.remoteWritePayloadLimit(), true)
+	if err != nil {
+		return respondWriteRefused(c, err)
+	}
+	defer ticket.release()
+
+	batch, err := remoteWriteBuild(rawBody, database,
 		writableKnownColumns(c, h.rbacManager, database, h.buffer.KnownColumns(database)), h.remoteWritePayloadLimit())
 	if err != nil {
 		status := fiber.StatusBadRequest

@@ -50,6 +50,10 @@ const (
 	// limit of such writes waiting; counted in
 	// arc_ingest_wait_visible_total{outcome="busy"}.
 	RefusalWaitVisibleBusy = "wait_visible_busy"
+	// RefusalWriteBytesInFlight: the write waited ingest.write_admission_wait_ms
+	// for room under ingest.max_write_bytes_in_flight (#2031); counted in
+	// arc_ingest_write_admission_rejections_total.
+	RefusalWriteBytesInFlight = "write_bytes_in_flight"
 )
 
 // ErrLicenseWritesStopped refuses a live write on grace days 7-14 of an
@@ -116,6 +120,16 @@ var ErrBufferFull error = &WriteRefusal{
 var ErrWaitVisibleBusy error = &WriteRefusal{
 	Reason: RefusalWaitVisibleBusy,
 	Text:   "write refused: too many writes on this node are waiting until their rows are visible (x-arc-wait: visible); nothing was written, retry",
+}
+
+// ErrWriteBytesInFlight refuses a live write that waited
+// ingest.write_admission_wait_ms for room under
+// ingest.max_write_bytes_in_flight (#2031): the bodies of other writes being
+// decoded and parsed on this node filled it. Checked before the body is
+// decoded: nothing was written. Retryable; it clears as those writes finish.
+var ErrWriteBytesInFlight error = &WriteRefusal{
+	Reason: RefusalWriteBytesInFlight,
+	Text:   "write refused: the write bodies being parsed on this node reached ingest.max_write_bytes_in_flight and stayed there for ingest.write_admission_wait_ms; nothing was written, retry",
 }
 
 // ErrWALNotDurable refuses a live write whose WAL entry could not be made
@@ -266,6 +280,9 @@ func refusalLogMessage(reason string) string {
 	}
 	if reason == RefusalWaitVisibleBusy || reason == "forwarded_"+RefusalWaitVisibleBusy {
 		return "Writes refused on this node (retryable): too many writes waiting until their rows are visible (x-arc-wait: visible); logged once per reason every 30s, see arc_ingest_wait_visible_waiters and arc_ingest_wait_visible_total{outcome=\"busy\"}"
+	}
+	if reason == RefusalWriteBytesInFlight || reason == "forwarded_"+RefusalWriteBytesInFlight {
+		return "Writes refused on this node (retryable): write bodies being parsed reached ingest.max_write_bytes_in_flight for ingest.write_admission_wait_ms; logged once per reason every 30s, see arc_ingest_write_bytes_in_flight and arc_ingest_write_admission_rejections_total"
 	}
 	return "Writes refused on this node (retryable); logged once per reason every 30s, see arc_cluster_ingest_fenced_writes_total"
 }

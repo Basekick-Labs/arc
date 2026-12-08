@@ -723,7 +723,13 @@ func respondIngestRefused(c *fiber.Ctx, err error) error {
 		c.Set(fiber.HeaderRetryAfter, "300")
 		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "Write rejected: " + err.Error()})
 	}
-	c.Set(fiber.HeaderRetryAfter, "5")
+	retryAfter := "5"
+	if reason == ingest.RefusalWriteBytesInFlight {
+		// Clears as the writes being parsed finish, well within a second
+		// (#2031).
+		retryAfter = "1"
+	}
+	c.Set(fiber.HeaderRetryAfter, retryAfter)
 	return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
 		"error": "Write rejected (retry): " + err.Error(),
 	})

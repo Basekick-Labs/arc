@@ -276,6 +276,15 @@ localProcessing:
 		})
 	}
 
+	// Room under ingest.max_write_bytes_in_flight (#2031), before the body is
+	// decoded; settled to what it decodes to. Held until the handler returns
+	// (or a visible write's wait starts). Off: one atomic load.
+	ticket, terr := admitWrite(c, h.arrowBuffer, rawBody, int(h.maxPayloadSize), false)
+	if terr != nil {
+		return respondWriteRefused(c, terr)
+	}
+	defer ticket.release()
+
 	// HOT PATH: msgpack-columnar ingest sustains ~19M rec/s in benchmark,
 	// so this dispatch is performance-critical. We do NOT use the shared
 	// decompressRequest helper for the uncompressed branch because that
@@ -341,6 +350,9 @@ localProcessing:
 			Int("decompressed_size", len(payload)).
 			Str("compression", compressionType).
 			Msg("Decompressed payload")
+		if err := ticket.settle(c.Context(), int64(len(payload))); err != nil {
+			return respondWriteRefused(c, err)
+		}
 	}
 
 	// Decode MessagePack. Typed row-format decoding drops points it cannot
@@ -560,6 +572,7 @@ localProcessing:
 		// what they keep, see above). Nothing below reads payload, records or
 		// rawBody.
 		release()
+		ticket.release()
 		c.Request().ResetBody()
 		return vw.answer(c, rows, rowsKnown)
 	}

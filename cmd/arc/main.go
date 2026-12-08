@@ -3311,6 +3311,20 @@ func main() {
 		waitVisible.SetForcer(arrowBuffer, waitVisibleForceInterval(cfg))
 	}
 
+	// Write bytes in flight (#2031), one budget for every live write route;
+	// set before they serve.
+	writeBudget := api.ConfigureWriteAdmission(cfg.Ingest.MaxWriteBytesInFlight, cfg.Ingest.MaxWriteBytesInFlightAuto,
+		time.Duration(cfg.Ingest.WriteAdmissionWaitMS)*time.Millisecond, arrowBuffer.MemoryLimitBytes())
+	if writeBudget > 0 {
+		log.Info().
+			Int64("max_write_bytes_in_flight", writeBudget).
+			Bool("auto", cfg.Ingest.MaxWriteBytesInFlightAuto).
+			Int("write_admission_wait_ms", cfg.Ingest.WriteAdmissionWaitMS).
+			Msg("Write bytes in flight limited")
+	} else if cfg.Ingest.MaxWriteBytesInFlightAuto {
+		log.Warn().Msg("ingest.max_write_bytes_in_flight = \"auto\" found no memory limit to size against: the limit is off")
+	}
+
 	// Register MessagePack handler with Arrow buffer
 	msgpackHandler := api.NewMsgPackHandler(logger.Get("msgpack"), arrowBuffer, server.GetMaxPayloadSize())
 	if authManager != nil && rbacManager != nil {
