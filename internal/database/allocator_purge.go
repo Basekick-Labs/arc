@@ -14,20 +14,21 @@ import (
 // (its buffer manager and operators) from a bundled jemalloc, not glibc. With
 // its background thread off, DuckDB's default, jemalloc keeps the pages a
 // query freed as dirty pages and returns them to the OS only on later
-// allocator activity: on a 1 GiB node at memory_limit 204 MB, rounds of a
-// spilling aggregate left 125 MiB, then 256 MiB, resident after the query
-// ended, above memory_limit, with duckdb_memory() at 0. With
-// allocator_background_threads on, jemalloc purges them within seconds: 53 to
-// 73 MiB over 14 rounds. glibc's settings (MALLOC_ARENA_MAX, malloc_trim, see
-// internal/memtrim) do not reach this memory; they still cover what DuckDB
-// allocates outside its Allocator (extensions, C++ containers).
+// allocator activity. Arc on Linux in a 1 GiB container, memory_limit 204 MB,
+// six rounds of a spilling aggregate: 240 MiB then 407 MiB resident after the
+// queries ended (jemalloc holding up to 169 MB of it, duckdb_memory() at 0);
+// with allocator_background_threads on, 107 to 127 MiB (jemalloc 5-11 MB),
+// purged within seconds of each query. glibc's settings (MALLOC_ARENA_MAX,
+// malloc_trim, see internal/memtrim) do not reach this memory; they still
+// cover what DuckDB allocates outside its Allocator (extensions, C++
+// containers).
 //
 // The setting is process-wide in jemalloc, but DuckDB applies it per
 // instance: opening another instance with the default turns the thread off
 // for the whole process, and so does closing any instance. Every in-process
-// instance is therefore opened with it on (AllocatorDSNOption), a closed
-// private instance re-asserts it on the main one (CloseRewriteDB), and a
-// watchdog re-asserts it if anything else turns it off.
+// instance is therefore opened with it on (allocatorDSN), a closed private
+// instance re-asserts it on the main one (CloseRewriteDB), and a watchdog
+// re-asserts it if anything else turns it off.
 
 // allocatorPurgeOption is the DSN option that opens an instance with the
 // background thread on.
@@ -46,6 +47,12 @@ type allocatorPurge struct {
 	logger zerolog.Logger
 	stop   chan struct{}
 	once   sync.Once
+	// wg counts the watchdog and in-flight re-asserts: close waits for them,
+	// so none runs on the pool the main instance's Close then closes.
+	wg sync.WaitGroup
+	mu sync.Mutex // guards stopped against wg.Add racing close's Wait
+	// stopped is set by close; no re-assert starts after it.
+	stopped bool
 }
 
 // JemallocStats are DuckDB's jemalloc totals (Linux only).
@@ -71,8 +78,8 @@ func JemallocInfo() (backgroundThread bool, stats JemallocStats, ok bool) {
 // for this process's main instance.
 func AllocatorPurgeOn() bool { return allocatorPurgeMain.Load() != nil }
 
-// allocatorDSNOptions is the DSN option list addition for an in-process
-// instance: the purge option while it is on, nothing otherwise.
+// allocatorDSN is the DSN for another in-process instance: the purge option
+// while it is on, nothing otherwise.
 func allocatorDSN() string {
 	if AllocatorPurgeOn() {
 		return "?" + allocatorPurgeOption
@@ -86,7 +93,8 @@ func startAllocatorPurge(db *sql.DB, logger zerolog.Logger) *allocatorPurge {
 	p := &allocatorPurge{db: db, logger: logger, stop: make(chan struct{})}
 	allocatorPurgeMain.Store(p)
 	if _, ok := jemallocBackgroundThread(); ok {
-		go p.watch()
+		p.wg.Add(1)
+		go p.watch(allocatorWatchdogEvery)
 	}
 	return p
 }
@@ -97,12 +105,17 @@ func (p *allocatorPurge) close() {
 	if p == nil {
 		return
 	}
-	p.once.Do(func() { close(p.stop) })
 	allocatorPurgeMain.CompareAndSwap(p, nil)
+	p.mu.Lock()
+	p.stopped = true
+	p.mu.Unlock()
+	p.once.Do(func() { close(p.stop) })
+	p.wg.Wait()
 }
 
-func (p *allocatorPurge) watch() {
-	t := time.NewTicker(allocatorWatchdogEvery)
+func (p *allocatorPurge) watch(every time.Duration) {
+	defer p.wg.Done()
+	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
 		select {
@@ -111,16 +124,31 @@ func (p *allocatorPurge) watch() {
 		case <-t.C:
 			if on, ok := jemallocBackgroundThread(); ok && !on {
 				p.logger.Warn().Msg("DuckDB's allocator background thread was off (another DuckDB instance opened or closed in this process); turning it back on (database.allocator_background_threads)")
-				p.reassert("watchdog")
+				p.reassertNow("watchdog")
 			}
 		}
 	}
 }
 
-// reassert turns the thread back on through the main instance. A failure is
-// logged, never returned: it is maintenance, and the operation that called it
-// has already succeeded.
+// reassert turns the thread back on through the main instance, on its own
+// goroutine: under query load the main pool can be busy for seconds, and the
+// DELETE or re-home that closed a private instance must not wait for it. A
+// failure is logged, never returned: it is maintenance, and the operation that
+// called it has already succeeded.
 func (p *allocatorPurge) reassert(reason string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stopped {
+		return
+	}
+	p.wg.Add(1)
+	go func() {
+		defer p.wg.Done()
+		p.reassertNow(reason)
+	}()
+}
+
+func (p *allocatorPurge) reassertNow(reason string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if _, err := p.db.ExecContext(ctx, "SET GLOBAL "+allocatorPurgeOption); err != nil {
@@ -138,7 +166,10 @@ func reassertAllocatorPurge(reason string) {
 
 // CloseRewriteDB closes a private instance from OpenRewriteDB and turns the
 // allocator background thread back on, which closing it turned off for the
-// whole process (#2032). Use it instead of db.Close.
+// whole process (#2032). Use it instead of db.Close. The instance is torn
+// down when its last connection is released: one still held (rows left
+// open) tears it down after the re-assert, and the thread then stays off
+// until the watchdog's next check, at most a minute later.
 func CloseRewriteDB(db *sql.DB) error {
 	if db == nil {
 		return nil

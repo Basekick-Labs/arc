@@ -73,7 +73,8 @@ extensions = []
 # to the OS within seconds; off (DuckDB's own default), it stays resident: on
 # a 1 GiB node, rounds of a spilling aggregate left 240-407 MiB resident with
 # it off, 107-127 MiB with it on. glibc settings (MALLOC_ARENA_MAX,
-# MALLOC_CONF) do not reach this memory. No effect on macOS or Windows.
+# malloc_trim) do not reach this memory, nor does MALLOC_CONF (DuckDB's
+# jemalloc is built under a duckdb_je_ prefix). No effect on macOS or Windows.
 # allocator_background_threads = true
 
 # -----------------------------------------------------------------------------

@@ -660,7 +660,6 @@ func New(cfg *Config, logger zerolog.Logger) (*DuckDB, error) {
 		config:       cfg,
 		s3Refreshers: make(map[string]*credentialRefresher),
 	}
-
 	if on, err := readExternalFileCache(db); err == nil {
 		d.externalFileCache = &on
 		logger.Info().Bool("enabled", on).Str("configured", externalFileCacheMode(cfg)).
@@ -1478,7 +1477,8 @@ func (d *DuckDB) ConfigureS3(s3cfg *S3Config) error {
 
 // ClearHTTPCache clears DuckDB's cache_httpfs cache and asks glibc to return
 // freed native-heap pages to the OS (not DuckDB's jemalloc pages: those go
-// back through its background thread, #2032). invalidateQueryCaches (cmd/arc/main.go)
+// back through its background thread while database.allocator_background_threads
+// is on, #2032). invalidateQueryCaches (cmd/arc/main.go)
 // calls it after every compaction job, DELETE, database delete and retention
 // pass, and every peer re-runs it; tiering calls it around a migration, and
 // the query path after a remote object vanished mid-query.

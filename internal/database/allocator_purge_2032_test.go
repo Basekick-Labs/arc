@@ -6,12 +6,26 @@ package database
 
 import (
 	"context"
+	"runtime"
 	"testing"
 	"time"
 
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 )
+
+// requireJemalloc reports whether this platform has DuckDB's jemalloc to ask,
+// failing on Linux amd64/arm64, where DuckDB ships it: a DuckDB upgrade that
+// renamed the duckdb_je_ prefix would otherwise pass every test here while
+// the watchdog and the memstats section went quiet.
+func requireJemalloc(t *testing.T) bool {
+	t.Helper()
+	_, ok := jemallocBackgroundThread()
+	if !ok && runtime.GOOS == "linux" && (runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64") {
+		t.Fatal("duckdb_je_mallctl did not resolve on Linux: DuckDB's jemalloc cannot be asked")
+	}
+	return ok
+}
 
 func TestAllocatorPurgeMainInstance2032(t *testing.T) {
 	for _, on := range []bool{true, false} {
@@ -35,7 +49,9 @@ func TestAllocatorPurgeRewriteInstance2032(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { d.Close() })
 
-	if on, ok := jemallocBackgroundThread(); ok {
+	hasJE := requireJemalloc(t)
+	if hasJE {
+		on, _ := jemallocBackgroundThread()
 		require.True(t, on, "the main instance did not start the background thread")
 	}
 	spill := t.TempDir()
@@ -44,19 +60,23 @@ func TestAllocatorPurgeRewriteInstance2032(t *testing.T) {
 	var v bool
 	require.NoError(t, rdb.QueryRow("SELECT current_setting('allocator_background_threads')").Scan(&v))
 	require.True(t, v, "the rewrite instance opened with DuckDB's default")
-	if on, ok := jemallocBackgroundThread(); ok {
+	if hasJE {
+		on, _ := jemallocBackgroundThread()
 		require.True(t, on, "opening the rewrite instance turned the background thread off")
 	}
 	require.NoError(t, CloseRewriteDB(rdb))
-	if on, ok := jemallocBackgroundThread(); ok {
-		require.True(t, on, "closing the rewrite instance left the background thread off")
+	if hasJE {
+		// The re-assert runs on its own goroutine; the watchdog (60 s) is far
+		// outside this wait.
+		require.Eventually(t, func() bool { on, _ := jemallocBackgroundThread(); return on }, 5*time.Second, 10*time.Millisecond,
+			"closing the rewrite instance left the background thread off")
 	}
 }
 
 // The watchdog turns the thread back on when something else turned it off
 // (Linux only: elsewhere there is nothing to watch).
 func TestAllocatorPurgeWatchdog2032(t *testing.T) {
-	if _, ok := jemallocBackgroundThread(); !ok {
+	if !requireJemalloc(t) {
 		t.Skip("DuckDB does not use jemalloc on this platform")
 	}
 	prev := allocatorWatchdogEvery
@@ -74,11 +94,11 @@ func TestAllocatorPurgeWatchdog2032(t *testing.T) {
 	require.Eventually(t, func() bool { on, _ := jemallocBackgroundThread(); return on }, 5*time.Second, 20*time.Millisecond)
 }
 
-func TestJemallocInfoOffLinux2032(t *testing.T) {
-	_, _, ok := JemallocInfo()
-	if !ok {
-		return // not Linux: nothing to report, nothing to fail
+func TestJemallocInfo2032(t *testing.T) {
+	if !requireJemalloc(t) {
+		t.Skip("DuckDB does not use jemalloc on this platform")
 	}
-	_, stats, _ := JemallocInfo()
+	_, stats, ok := JemallocInfo()
+	require.True(t, ok)
 	require.NotZero(t, stats.MappedBytes)
 }

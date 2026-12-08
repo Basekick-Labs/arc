@@ -28,7 +28,8 @@ var trimDebounce = throttle.New(30 * time.Second)
 // DuckDB httpfs extension live in glibc arenas that need an explicit trim.
 // It does not reach DuckDB's query-execution memory: on Linux DuckDB's
 // Allocator uses its own bundled jemalloc, which returns freed pages through
-// its background thread (database.allocator_background_threads, #2032).
+// its background thread while database.allocator_background_threads is on
+// (#2032).
 //
 // Throttled to once per 30s across the whole process. Calls that arrive inside
 // the window return false without invoking the C function.

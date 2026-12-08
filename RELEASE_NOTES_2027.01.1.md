@@ -10,7 +10,7 @@
 
 - That memory is outside the Go heap, outside `duckdb_memory()` and outside glibc's heap, and it can grow past DuckDB's `memory_limit`.
 - It is not DuckDB's metadata or object cache.
-- glibc settings do not reach it: `MALLOC_ARENA_MAX`, glibc's trim thresholds, Arc's own `malloc_trim` after compaction, and `MALLOC_CONF`, which the bundled jemalloc does not read.
+- glibc settings do not reach it: `MALLOC_ARENA_MAX`, glibc's trim thresholds, or Arc's own `malloc_trim` after compaction. Neither does `MALLOC_CONF`: DuckDB builds its jemalloc under a `duckdb_je_` prefix, and DuckDB applies its own `allocator_background_threads` value whenever an instance opens or closes.
 
 **The fix.** New key `database.allocator_background_threads` (`ARC_DATABASE_ALLOCATOR_BACKGROUND_THREADS`), **default `true`**, runs jemalloc's background purge thread. Freed query memory now goes back to the OS within seconds.
 
