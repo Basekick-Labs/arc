@@ -58,6 +58,25 @@ type memstatsResponse struct {
 	Process       *processMemStats  `json:"process,omitempty"`
 	GlibcHeap     *glibcHeapStats   `json:"glibc_heap,omitempty"`
 	DuckDBSummary *duckdbMemSummary `json:"duckdb_summary,omitempty"`
+	// DuckDBJemalloc is DuckDB's allocator on Linux (#2032): whether its
+	// background purge thread runs (database.allocator_background_threads)
+	// and how much it holds. resident_bytes well above active_bytes is freed
+	// query memory not yet returned to the OS. Absent where DuckDB does not
+	// use jemalloc.
+	DuckDBJemalloc *duckdbJemalloc `json:"duckdb_jemalloc,omitempty"`
+}
+
+type duckdbJemalloc struct {
+	BackgroundThread bool `json:"background_thread"`
+	database.JemallocStats
+}
+
+func readDuckDBJemalloc() *duckdbJemalloc {
+	on, stats, ok := database.JemallocInfo()
+	if !ok {
+		return nil
+	}
+	return &duckdbJemalloc{BackgroundThread: on, JemallocStats: stats}
 }
 
 type goMemStats struct {
@@ -125,9 +144,10 @@ func (h *DebugHandler) handleMemstats(c *fiber.Ctx) error {
 			NextGCBytes:       ms.NextGC,
 			NumGoroutine:      runtime.NumGoroutine(),
 		},
-		Process:       readProcStatus(h.logger),
-		GlibcHeap:     readGlibcHeap(h.logger),
-		DuckDBSummary: h.duckdbMemSummary(ctx),
+		Process:        readProcStatus(h.logger),
+		GlibcHeap:      readGlibcHeap(h.logger),
+		DuckDBSummary:  h.duckdbMemSummary(ctx),
+		DuckDBJemalloc: readDuckDBJemalloc(),
 	}
 
 	return c.JSON(resp)

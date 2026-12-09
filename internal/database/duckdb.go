@@ -52,6 +52,10 @@ type DuckDB struct {
 	// when DuckDB could not report it. Read-only after New.
 	externalFileCache *bool
 
+	// allocPurge is the allocator background purge's registration and
+	// watchdog (#2032), nil when database.allocator_background_threads is off.
+	allocPurge *allocatorPurge
+
 	// coldTier records the cold tier's backend + credential mode for the
 	// /health storage payload (#603). Set by ConfigureS3/ConfigureAzure at
 	// startup (the hot tier is derived live from d.config and needs no
@@ -595,6 +599,11 @@ type Config struct {
 	// table function uses to locate parquet files. Set to the local
 	// storage backend's root path; ignored when ArcxExtensionPath is empty.
 	ArcxStorageRoot string
+	// AllocatorBackgroundThreads is database.allocator_background_threads
+	// (#2032): run DuckDB's jemalloc background purge thread, so query memory
+	// DuckDB freed goes back to the OS within seconds instead of staying
+	// resident. Linux only (DuckDB uses jemalloc there); a no-op elsewhere.
+	AllocatorBackgroundThreads bool
 }
 
 // New creates a new DuckDB instance
@@ -704,6 +713,14 @@ func New(cfg *Config, logger zerolog.Logger) (*DuckDB, error) {
 		}
 	}
 
+	// Last: every failure above closes db, and a registered instance would
+	// leave its watchdog re-asserting on a closed pool.
+	if cfg.AllocatorBackgroundThreads {
+		d.allocPurge = startAllocatorPurge(db, logger)
+		on, _, ok := JemallocInfo()
+		logger.Info().Bool("jemalloc", ok).Bool("background_thread", on).
+			Msg("DuckDB allocator background purge on (database.allocator_background_threads)")
+	}
 	return d, nil
 }
 
@@ -805,6 +822,12 @@ func buildDSN(cfg *Config) string {
 	// open.
 	if cfg.ArcxExtensionPath != "" {
 		opts = append(opts, "allow_unsigned_extensions=true")
+	}
+	// At open, not with a later SET: the instance's own initialisation
+	// applies its value process-wide, so opened with DuckDB's default it
+	// would turn the thread off (#2032, see allocator_purge.go).
+	if cfg.AllocatorBackgroundThreads {
+		opts = append(opts, allocatorPurgeOption)
 	}
 	return "?" + strings.Join(opts, "&")
 }
@@ -1453,7 +1476,9 @@ func (d *DuckDB) ConfigureS3(s3cfg *S3Config) error {
 }
 
 // ClearHTTPCache clears DuckDB's cache_httpfs cache and asks glibc to return
-// freed native-heap pages to the OS. invalidateQueryCaches (cmd/arc/main.go)
+// freed native-heap pages to the OS (not DuckDB's jemalloc pages: those go
+// back through its background thread while database.allocator_background_threads
+// is on, #2032). invalidateQueryCaches (cmd/arc/main.go)
 // calls it after every compaction job, DELETE, database delete and retention
 // pass, and every peer re-runs it; tiering calls it around a migration, and
 // the query path after a remote object vanished mid-query.
@@ -1907,6 +1932,7 @@ func (d *DuckDB) Close() error {
 	}
 	d.s3Refreshers = nil
 	d.refresherMu.Unlock()
+	d.allocPurge.close()
 
 	if err := d.db.Close(); err != nil {
 		return fmt.Errorf("failed to close database: %w", err)

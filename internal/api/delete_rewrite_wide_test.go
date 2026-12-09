@@ -43,7 +43,8 @@ func newWideRigWith(t *testing.T, single *bool, extensions []string) *wideRig {
 	}
 	t.Cleanup(func() { _ = backend.Close() })
 	tempDir := t.TempDir()
-	db, err := database.New(&database.Config{MemoryLimit: "512MB", ThreadCount: 2, MaxConnections: 2, LocalStorageRoot: root, UploadDir: tempDir, Extensions: extensions}, zerolog.Nop())
+	db, err := database.New(&database.Config{MemoryLimit: "512MB", ThreadCount: 2, MaxConnections: 2, LocalStorageRoot: root, UploadDir: tempDir, Extensions: extensions,
+		AllocatorBackgroundThreads: wideRigAllocatorPurge}, zerolog.Nop())
 	if err != nil {
 		t.Fatal(err)
 	}

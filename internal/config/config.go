@@ -141,6 +141,11 @@ type DatabaseConfig struct {
 	// already holds those blocks, and keeps it on a node that may read S3 or
 	// Azure, where it is the remote read cache. "true" and "false" force it.
 	ExternalFileCache string
+	// AllocatorBackgroundThreads is database.allocator_background_threads
+	// (#2032, default true): run DuckDB's jemalloc background purge thread,
+	// so memory a query freed returns to the OS within seconds instead of
+	// staying resident. Linux only; false is DuckDB's own default.
+	AllocatorBackgroundThreads bool
 }
 
 type StorageConfig struct {
@@ -1505,15 +1510,16 @@ func Load() (*Config, error) {
 			Port:    v.GetInt("flight_sql.port"),
 		},
 		Database: DatabaseConfig{
-			MaxConnections:         v.GetInt("database.max_connections"),
-			MemoryLimit:            v.GetString("database.memory_limit"),
-			ThreadCount:            v.GetInt("database.thread_count"),
-			EnableWAL:              v.GetBool("database.enable_wal"),
-			Extensions:             normalizeExtensionNames(parseTargetDatabases(v.Get("database.extensions"))),
-			TempDirectory:          v.GetString("database.temp_directory"),
-			ArcxExtensionPath:      v.GetString("database.arcx_extension_path"),
-			PreserveInsertionOrder: v.GetBool("database.preserve_insertion_order"),
-			ExternalFileCache:      strings.ToLower(strings.TrimSpace(v.GetString("database.external_file_cache"))),
+			MaxConnections:             v.GetInt("database.max_connections"),
+			MemoryLimit:                v.GetString("database.memory_limit"),
+			ThreadCount:                v.GetInt("database.thread_count"),
+			EnableWAL:                  v.GetBool("database.enable_wal"),
+			Extensions:                 normalizeExtensionNames(parseTargetDatabases(v.Get("database.extensions"))),
+			TempDirectory:              v.GetString("database.temp_directory"),
+			ArcxExtensionPath:          v.GetString("database.arcx_extension_path"),
+			PreserveInsertionOrder:     v.GetBool("database.preserve_insertion_order"),
+			ExternalFileCache:          strings.ToLower(strings.TrimSpace(v.GetString("database.external_file_cache"))),
+			AllocatorBackgroundThreads: v.GetBool("database.allocator_background_threads"),
 		},
 		Storage: StorageConfig{
 			// Normalize once at load so the backend switch, the DuckDB
@@ -2776,10 +2782,11 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("database.thread_count", 0)
 	v.SetDefault("database.enable_wal", true)
 	v.SetDefault("database.extensions", []string{})
-	v.SetDefault("database.temp_directory", "./.tmp")        // DuckDB query spill files (overflow, sort, join). Orphans swept at startup.
-	v.SetDefault("database.arcx_extension_path", "")         // Enterprise-only; gated by licenseClient.CanUseArcx()
-	v.SetDefault("database.preserve_insertion_order", false) // false = SQL-standard unordered results; ORDER BY queries unaffected
-	v.SetDefault("database.external_file_cache", "auto")     // auto = off when all data is local, on when S3/Azure/GCS may be read (#1372)
+	v.SetDefault("database.temp_directory", "./.tmp")           // DuckDB query spill files (overflow, sort, join). Orphans swept at startup.
+	v.SetDefault("database.arcx_extension_path", "")            // Enterprise-only; gated by licenseClient.CanUseArcx()
+	v.SetDefault("database.preserve_insertion_order", false)    // false = SQL-standard unordered results; ORDER BY queries unaffected
+	v.SetDefault("database.allocator_background_threads", true) // #2032: purge DuckDB's freed query memory
+	v.SetDefault("database.external_file_cache", "auto")        // auto = off when all data is local, on when S3/Azure/GCS may be read (#1372)
 
 	// Storage defaults
 	v.SetDefault("storage.backend", "local")

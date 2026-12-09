@@ -304,7 +304,7 @@ func (h *DeleteHandler) copySurvivors(ctx context.Context, src, whereClause, dst
 	if err != nil {
 		return true, err
 	}
-	defer rdb.Close()
+	defer database.CloseRewriteDB(rdb) // closes, and turns the allocator purge back on (#2032)
 	rows := shape.singleThreadRowGroupRows(limit)
 	h.logger.Info().Str("file", filepath.Base(src)).Int("columns", shape.leafColumns).Int("row_groups", shape.rowGroups).
 		Int64("row_group_rows", rows).Msg("Rewriting a wide file on a single thread")

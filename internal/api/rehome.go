@@ -599,7 +599,7 @@ type rehomePrep struct {
 // close removes the scratch directory and closes the instance.
 func (p *rehomePrep) close() {
 	if p.db != nil {
-		p.db.Close()
+		database.CloseRewriteDB(p.db) // closes, and turns the allocator purge back on (#2032)
 	}
 	if p.scratch != "" {
 		os.RemoveAll(p.scratch)

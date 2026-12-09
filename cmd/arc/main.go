@@ -586,6 +586,8 @@ func main() {
 		S3CacheSize:       cfg.Query.S3CacheSize,
 		S3CacheTTLSeconds: cfg.Query.S3CacheTTLSeconds,
 		ExternalFileCache: cfg.Database.ExternalFileCache,
+		// #2032: DuckDB's jemalloc purges freed query memory.
+		AllocatorBackgroundThreads: cfg.Database.AllocatorBackgroundThreads,
 		// arcx loader (cleared above when license does not permit)
 		ArcxExtensionPath: arcxPath,
 		// arcx storage root for the partition_agg table function. Only set
