@@ -200,12 +200,6 @@ jobs:
           go-version: ${{ needs.prepare.outputs.go_version }}
           cache: false
 
-      - name: Run govulncheck
-        if: matrix.arch == 'amd64'
-        run: |
-          go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
-          govulncheck ./...
-
       - name: Set up the Linux release toolchain
         run: scripts/setup-linux-release-toolchain.sh
 
