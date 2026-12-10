@@ -7,15 +7,23 @@ on:
   schedule:
     - cron: '0 2 * * *'
   workflow_dispatch:
+    inputs:
+      force:
+        description: 'If today''s nightly exists, publish nightly-YYYYMMDD.N (N >= 2)'
+        type: boolean
+        default: false
   pull_request:
     paths:
       - .github/workflows/nightly-release.yml
+      - .github/workflows/release-build.yml
       - scripts/arc-config-keys/**
+      - scripts/check-glibc-floor.sh
+      - scripts/setup-linux-release-toolchain.sh
       - internal/config/default_keys*.go
 
 concurrency:
   group: nightly-release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -35,7 +43,7 @@ jobs:
     outputs:
       build: ${{ steps.gate.outputs.build }}
       publish: ${{ steps.gate.outputs.publish }}
-      tag: ${{ steps.metadata.outputs.tag }}
+      tag: ${{ steps.gate.outputs.tag }}
       describe: ${{ steps.metadata.outputs.describe }}
       order: ${{ steps.metadata.outputs.order }}
       built_at: ${{ steps.metadata.outputs.built_at }}
@@ -55,19 +63,23 @@ jobs:
         run: |
           set -euo pipefail
           started=$(gh api --method GET "repos/$REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .run_started_at)
+          day=$(date -u --date="$started" +%Y%m%d)
+          built_at=$(date -u --date="$started" --iso-8601=seconds)
+          [[ "$day" =~ ^[0-9]{8}$ ]] || { echo "::error::bad run start '$started'"; exit 1; }
           describe=$(git describe --tags --long --match 'v[0-9]*' --abbrev=12 "$GITHUB_SHA")
+          order=$(git rev-list --count --first-parent "$GITHUB_SHA")
           # Same Go as the tagged release: go.mod's toolchain must match release-build.yml.
           go_version=$(awk '$1 == "toolchain" { sub(/^go/, "", $2); print $2 }' go.mod)
-          release_go=$(grep -m1 -oE "go-version: '[0-9.]+'" .github/workflows/release-build.yml | grep -oE '[0-9][0-9.]*')
+          release_go=$(grep -m1 -oE "go-version: '[0-9.]+'" .github/workflows/release-build.yml | grep -oE '[0-9][0-9.]*' || true)
           if [ -z "$go_version" ] || [ "$go_version" != "$release_go" ]; then
             echo "::error::go.mod toolchain '$go_version' differs from release-build.yml '$release_go'"
             exit 1
           fi
           {
-            echo "tag=nightly-$(date -u --date="$started" +%Y%m%d)"
-            echo "built_at=$(date -u --date="$started" --iso-8601=seconds)"
+            echo "day=$day"
+            echo "built_at=$built_at"
             echo "describe=$describe"
-            echo "order=$(git rev-list --count --first-parent "$GITHUB_SHA")"
+            echo "order=$order"
             echo "go_version=$go_version"
           } >> "$GITHUB_OUTPUT"
 
@@ -76,43 +88,66 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
-          NIGHTLY_TAG: ${{ steps.metadata.outputs.tag }}
+          DAY: ${{ steps.metadata.outputs.day }}
+          FORCE: ${{ inputs.force }}
         run: |
           set -euo pipefail
           skip() {
             echo "Nightly skipped: $1" | tee -a "$GITHUB_STEP_SUMMARY"
-            echo "build=false" >> "$GITHUB_OUTPUT"
-            echo "publish=false" >> "$GITHUB_OUTPUT"
+            printf 'build=false\npublish=false\n' >> "$GITHUB_OUTPUT"
             exit 0
           }
+          # release_exists TAG: 0 if a published release has TAG, 1 on 404, fails otherwise.
+          release_exists() {
+            local out
+            if out=$(gh api --method GET "repos/$REPOSITORY/releases/tags/$1" --jq .id 2>&1); then
+              return 0
+            fi
+            grep -q 'HTTP 404' <<<"$out" && return 1
+            echo "::error::$out"
+            exit 1
+          }
+          # tag_exists TAG: 0 if the tag exists, 1 if not, fails otherwise.
+          tag_exists() {
+            local rc=0
+            git ls-remote --exit-code --tags "https://github.com/$REPOSITORY" "refs/tags/$1" > /dev/null || rc=$?
+            [ "$rc" = 0 ] && return 0
+            [ "$rc" = 2 ] && return 1
+            echo "::error::git ls-remote failed ($rc)"
+            exit 1
+          }
+
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            echo "build=true" >> "$GITHUB_OUTPUT"
-            echo "publish=false" >> "$GITHUB_OUTPUT"
+            printf 'build=true\npublish=false\ntag=nightly-%s\n' "$DAY" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if [ "$GITHUB_RUN_ATTEMPT" != 1 ]; then
             echo "::error::Do not re-run a nightly. Start a new workflow_dispatch run instead."
             exit 1
           fi
-          if [ "$(git ls-remote "https://github.com/$REPOSITORY" refs/heads/main | cut -f1)" != "$GITHUB_SHA" ]; then
-            skip "main moved after this run was queued."
-          fi
 
-          # A same-day release: skip if it is this workflow's own, fail otherwise.
-          if gh api --method GET "repos/$REPOSITORY/releases/tags/$NIGHTLY_TAG" --silent 2>/dev/null; then
+          # A same-day release: skip if it is this workflow's own (or take the
+          # next free .N with force), fail otherwise.
+          tag=nightly-$DAY
+          if release_exists "$tag"; then
             dir=$(mktemp -d -p "$RUNNER_TEMP")
-            gh release download "$NIGHTLY_TAG" --repo "$REPOSITORY" --dir "$dir"
+            gh release download "$tag" --repo "$REPOSITORY" --dir "$dir"
             for asset in arc-linux-amd64 arc-linux-arm64 config-keys.txt nightly.json SHA256SUMS; do
               gh attestation verify "$dir/$asset" --repo "$REPOSITORY" \
                 --signer-workflow "$REPOSITORY/.github/workflows/nightly-release.yml" \
                 --source-ref refs/heads/main > /dev/null
             done
-            skip "$NIGHTLY_TAG is already published by this workflow."
-          fi
-          if git ls-remote --exit-code --tags "https://github.com/$REPOSITORY" "refs/tags/$NIGHTLY_TAG" > /dev/null; then
-            echo "::error::Tag $NIGHTLY_TAG exists without a published release."
+            [ "$FORCE" = true ] || skip "$tag is already published by this workflow."
+            n=2
+            while release_exists "nightly-$DAY.$n" || tag_exists "nightly-$DAY.$n"; do
+              n=$((n + 1))
+            done
+            tag=nightly-$DAY.$n
+          elif tag_exists "$tag"; then
+            echo "::error::Tag $tag exists without a published release."
             exit 1
           fi
+          [[ "$tag" =~ ^nightly-[0-9]{8}(\.[0-9]+)?$ ]] || { echo "::error::bad tag '$tag'"; exit 1; }
 
           last=$(git tag --list 'nightly-*' --sort=-v:refname | head -n 1)
           if [ -n "$last" ] && [ "$(git rev-parse "$last^{commit}")" = "$GITHUB_SHA" ]; then
@@ -124,8 +159,11 @@ jobs:
           if ! jq -e 'any(.workflow_runs[]; .status == "completed" and .conclusion == "success")' <<<"$runs" > /dev/null; then
             skip "CI has not passed on $GITHUB_SHA."
           fi
-          echo "build=true" >> "$GITHUB_OUTPUT"
-          echo "publish=true" >> "$GITHUB_OUTPUT"
+          {
+            echo "build=true"
+            echo "publish=true"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
 
   build-binaries:
     name: Build ${{ matrix.arch }} binary
@@ -163,6 +201,7 @@ jobs:
           cache: false
 
       - name: Run govulncheck
+        if: matrix.arch == 'amd64'
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
           govulncheck ./...
@@ -275,7 +314,6 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          chmod +x arc-linux-amd64 arc-linux-arm64
           jq -n --arg commit "$GITHUB_SHA" --arg describe "$DESCRIBE" \
             --argjson order "$ORDER" --arg built_at "$BUILT_AT" \
             '{commit:$commit, describe:$describe, order:$order, built_at:$built_at}' > nightly.json
@@ -350,7 +388,8 @@ jobs:
           releases=$(gh api --method GET --paginate --slurp "repos/$REPOSITORY/releases" -F per_page=100)
 
           # Drafts left for this tag by an earlier failed run.
-          for id in $(jq -r --arg tag "$NIGHTLY_TAG" 'add[] | select(.draft and .tag_name == $tag) | .id' <<<"$releases"); do
+          stale=$(jq -r --arg tag "$NIGHTLY_TAG" 'add[] | select(.draft and .tag_name == $tag) | .id' <<<"$releases")
+          for id in $stale; do
             gh api --method DELETE "repos/$REPOSITORY/releases/$id"
           done
 
@@ -360,13 +399,20 @@ jobs:
             -f body="$body" -F draft=true -F prerelease=true -f make_latest=false --jq .id)
           gh release upload "$NIGHTLY_TAG" dist/arc-linux-amd64 dist/arc-linux-arm64 \
             dist/config-keys.txt dist/nightly.json dist/SHA256SUMS --repo "$REPOSITORY"
+          assets=$(gh api --method GET "repos/$REPOSITORY/releases/$release_id" --jq '.assets | length')
+          if [ "$assets" != 5 ]; then
+            echo "::error::draft $release_id has $assets assets, expected 5"
+            exit 1
+          fi
           gh api --method PATCH "repos/$REPOSITORY/releases/$release_id" \
             -F draft=false -F prerelease=true -f make_latest=false > /dev/null
 
-          # Keep the newest 14 published nightlies.
+          # Keep the newest 14 published nightlies, .N included.
           releases=$(gh api --method GET --paginate --slurp "repos/$REPOSITORY/releases" -F per_page=100)
-          old=$(jq -r '[add[] | select((.draft | not) and (.tag_name | test("^nightly-[0-9]{8}$")))]
-            | sort_by(.tag_name) | reverse | .[14:][] | .tag_name' <<<"$releases")
+          # Ordered by day, then by the .N suffix as a number (none = 1).
+          old=$(jq -r '[add[] | select((.draft | not) and (.tag_name | test("^nightly-[0-9]{8}(\\.[0-9]+)?$")))]
+            | sort_by([.tag_name[8:16], ((.tag_name | capture("\\.(?<n>[0-9]+)$").n) // "1" | tonumber)])
+            | reverse | .[14:][] | .tag_name' <<<"$releases")
           for tag in $old; do
             gh release delete "$tag" --repo "$REPOSITORY" --yes --cleanup-tag
           done
@@ -390,7 +436,8 @@ jobs:
         run: |
           set -euo pipefail
           releases=$(gh api --method GET --paginate --slurp "repos/$REPOSITORY/releases" -F per_page=100)
-          for id in $(jq -r --arg tag "$NIGHTLY_TAG" --arg marker "nightly-run:$GITHUB_RUN_ID" \
-            'add[] | select(.draft and .tag_name == $tag and (.body // "" | contains($marker))) | .id' <<<"$releases"); do
+          ids=$(jq -r --arg tag "$NIGHTLY_TAG" --arg marker "<!-- nightly-run:$GITHUB_RUN_ID -->" \
+            'add[] | select(.draft and .tag_name == $tag and (.body // "" | contains($marker))) | .id' <<<"$releases")
+          for id in $ids; do
             gh api --method DELETE "repos/$REPOSITORY/releases/$id"
           done
