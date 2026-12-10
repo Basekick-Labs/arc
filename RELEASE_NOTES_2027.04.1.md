@@ -16,7 +16,7 @@ The HTTP server reads every request body whole, up to `server.max_payload_size` 
 - **What a refused request gets:**
   - **A body with a `Content-Length` above the limit** (and up to `server.max_payload_size`) is refused before any of it is read, with the same `401` and message as a missing or invalid token. The connection is then closed. Above `server.max_payload_size` it gets today's `413`.
   - **A chunked body** is refused at the first chunk past the limit, with `413`, as a body over `server.max_payload_size` is today.
-  - **A client that keeps sending its body** may see the connection reset rather than the answer. `Expect: 100-continue` makes that less likely but does not prevent it.
+  - **A client that keeps sending a large body** will usually see the connection reset rather than the answer. `Expect: 100-continue` makes that less likely but does not prevent it.
   - **Routes that need no token** (such as `/health`) follow the same rule: a request to one with a body over the limit and no token gets `401`. Health probes send no body.
 - **No effect** with auth disabled (a startup warning says so), or when set at or above `server.max_payload_size` (a load warning says so).
 - **Metrics and logs:** a request refused with `401` counts in `arc_auth_requests_total` and in the auth failures of `/api/v1/metrics`. It is logged at most once a minute ("Request without a valid credential refused before its body was read"). It does not reach the request logger, so it is not counted in the HTTP request and error totals. A chunked body refused with `413` is logged and counted as a body over `server.max_payload_size` is today.
