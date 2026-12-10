@@ -13,6 +13,14 @@ tls_enabled = false
 # tls_cert_file = "/etc/letsencrypt/live/example.com/fullchain.pem"
 # tls_key_file = "/etc/letsencrypt/live/example.com/privkey.pem"
 
+# Body limit for a request without a valid credential (#2031). Every request
+# body is read whole, up to max_payload_size (1GB by default), before
+# authentication runs. With this set, a request whose headers carry no valid
+# token is refused (401; 413 for a chunked body) before more than this much of
+# its body is read. Off by default ("0"). Needs auth enabled; must be below
+# max_payload_size. ARC_SERVER_MAX_UNAUTHENTICATED_PAYLOAD_SIZE
+# max_unauthenticated_payload_size = "64KB"
+
 # Optional Arrow Flight SQL listener (disabled by default)
 [flight_sql]
 enabled = false

@@ -1127,6 +1127,9 @@ func appConfig(config *ServerConfig, logger zerolog.Logger) fiber.Config {
 		// CRITICAL: Disable automatic request body parsing to preserve gzip-compressed payloads
 		DisablePreParseMultipartForm: true,
 		// StreamRequestBody allows us to handle compressed bodies manually
+		// (the whole body is read before any middleware, auth included;
+		// server.max_unauthenticated_payload_size bounds it for a request
+		// without a valid credential, unauth_body_limit.go)
 		StreamRequestBody: false, // Keep false to get full body at once
 	}
 }

@@ -35,6 +35,8 @@ import (
 // it costs; server.max_payload_size and the decoders' caps still bound that.
 // It does not bound the raw bodies themselves: the HTTP server reads each
 // body whole before any handler runs, including a write that then waits here.
+// server.max_unauthenticated_payload_size bounds them only for requests
+// without a valid credential (unauth_body_limit.go).
 //
 // One budget for every live write route (line protocol, MessagePack,
 // Prometheus remote write, TLE), taken after the decision to forward the
