@@ -31,7 +31,8 @@ import (
 // are the middleware's own (AuthManager.VerifyToken, the cluster's forwarded
 // identity read without recording its nonce). A wrong "valid" costs what
 // every request cost before the key; a wrong "not valid" would refuse a good
-// write, which is why it calls the same functions rather than copies.
+// write, which is why it calls VerifyToken itself and its two copies
+// (TokenFromHeader, PeekForwardIdentity) are pinned to the originals by tests.
 //
 // No route that runs without a token takes a body
 // (TestUnauthenticatedRoutesTakeNoBody), so the hook applies to every path
@@ -66,8 +67,8 @@ type unauthBodyGate struct {
 
 // EnableUnauthenticatedBodyLimit installs the header-time body limit. It
 // returns false, installing nothing, when limit is not between 0 and
-// max_payload_size or am is nil (auth disabled: every request would be
-// refused). fwd may be nil. Call before Start.
+// max_payload_size or am is a nil interface (auth disabled: every request
+// would be refused; a typed-nil *AuthManager is not detected, so pass nil). fwd may be nil. Call before Start.
 func (s *Server) EnableUnauthenticatedBodyLimit(limit int64, am unauthBodyAuth, fwd ForwardIdentityPeeker) bool {
 	if limit <= 0 || limit >= s.maxPayloadSize || am == nil {
 		return false
