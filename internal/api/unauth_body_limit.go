@@ -164,6 +164,15 @@ func requestPath(h *fasthttp.RequestHeader) string {
 // it gave before.
 func (g *unauthBodyGate) errorHandler(next func(*fasthttp.RequestCtx, error)) func(*fasthttp.RequestCtx, error) {
 	return func(ctx *fasthttp.RequestCtx, err error) {
+		// Outside Fiber's recover middleware, as the hook is: on a panic,
+		// answer as the wrapped handler would.
+		defer func() {
+			if r := recover(); r != nil {
+				g.panicLog.Error().Interface("panic", r).Msg("Unauthenticated body refusal panicked: answered by the default error handler")
+				ctx.Response.Reset()
+				next(ctx, err)
+			}
+		}()
 		if !errors.Is(err, fasthttp.ErrBodyTooLarge) {
 			next(ctx, err)
 			return
@@ -203,10 +212,18 @@ func (g *unauthBodyGate) refuse(ctx *fasthttp.RequestCtx, contentLength int) {
 	g.refusedLog.Warn().
 		Str("ip", ctx.RemoteIP().String()).
 		Str("method", string(h.Method())).
-		Str("path", string(h.RequestURI())).
+		Str("path", uriPath(h.RequestURI())). // never the query: ?p= carries a token
 		Int("content_length", contentLength).
 		Int("limit", g.limit).
 		Msg("Request without a valid credential refused before its body was read (server.max_unauthenticated_payload_size)")
+}
+
+// uriPath is a request URI without its query string.
+func uriPath(uri []byte) string {
+	if i := strings.IndexByte(string(uri), '?'); i >= 0 {
+		return string(uri[:i])
+	}
+	return string(uri)
 }
 
 // hasForwardIdentityHeader reports whether h carries any forwarded-identity

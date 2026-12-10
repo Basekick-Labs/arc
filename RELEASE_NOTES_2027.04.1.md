@@ -19,6 +19,6 @@ The HTTP server reads every request body whole, up to `server.max_payload_size` 
   - **A client that sends its whole body without `Expect: 100-continue`** may see the connection reset rather than the answer.
 - **No effect** with auth disabled (a startup warning says so), or when set at or above `server.max_payload_size` (a load warning says so).
 - **Metrics and logs:** a refused request counts in `arc_auth_requests_total` and in the auth failures of `/api/v1/metrics`. It is logged at most once a minute ("Request without a valid credential refused before its body was read"). It does not reach the request logger, so it is not counted in the HTTP request and error totals.
-- **Cost:** with the key on, a request with a body larger than the limit has its credential checked twice, once when its header arrives and once by the auth middleware. The second check hits the token cache, so `arc_auth_cache_hits_total` counts those requests twice.
+- **Cost:** with the key on, a request with a body larger than the limit has its credential checked twice, once when its header arrives and once by the auth middleware. The second check hits the token cache, so `arc_auth_cache_hits_total` counts those requests twice, and an expired token's "Token has expired" warning is logged twice.
 
 This bounds unauthenticated bodies only. Bodies from callers with a valid token are still read whole before their handler runs, and `ingest.max_write_bytes_in_flight` bounds their parse.

@@ -397,3 +397,37 @@ func BenchmarkUnauthBodyLimitHook(b *testing.B) {
 		})
 	}
 }
+
+// The refusal's log line never carries the query string: ?p= is a token, and
+// a refused one may still be real (not replicated here yet, or disabled).
+func TestUnauthRefusalLogOmitsQuery(t *testing.T) {
+	var buf strings.Builder
+	l := zerolog.New(&buf)
+	g := &unauthBodyGate{limit: 16, maxPayloadSize: gateMaxPayload, am: &fakeGateAuth{}, refusedLog: &l, panicLog: &l}
+	ctx := &fasthttp.RequestCtx{}
+	if err := ctx.Request.Header.Read(bufio.NewReader(strings.NewReader("POST /write?db=a&p=s3cr3tvalue HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	g.errorHandler(func(*fasthttp.RequestCtx, error) { t.Fatal("not diverted") })(ctx, fasthttp.ErrBodyTooLarge)
+	if ctx.Response.StatusCode() != 401 {
+		t.Fatalf("status %d", ctx.Response.StatusCode())
+	}
+	if out := buf.String(); strings.Contains(out, "s3cr3tvalue") || !strings.Contains(out, `"path":"/write"`) {
+		t.Fatalf("log line: %s", out)
+	}
+}
+
+// A panic while refusing falls back to the wrapped handler.
+func TestUnauthRefusalPanicFallsBack(t *testing.T) {
+	l := zerolog.Nop()
+	g := &unauthBodyGate{limit: 16, maxPayloadSize: gateMaxPayload, am: &fakeGateAuth{}, panicLog: &l} // nil refusedLog: refuse panics
+	ctx := &fasthttp.RequestCtx{}
+	if err := ctx.Request.Header.Read(bufio.NewReader(strings.NewReader("POST /write HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	g.errorHandler(func(c *fasthttp.RequestCtx, err error) { called = true; c.SetStatusCode(413) })(ctx, fasthttp.ErrBodyTooLarge)
+	if !called || ctx.Response.StatusCode() != 413 {
+		t.Fatalf("called %v status %d", called, ctx.Response.StatusCode())
+	}
+}
