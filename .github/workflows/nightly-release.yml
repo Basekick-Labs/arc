@@ -1,0 +1,437 @@
+name: Nightly release
+
+# Nightly prerelease of main (#2036). Pull requests that touch this workflow
+# or the config-keys generator run it as a dry run: build and smoke test only.
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'If today''s nightly exists, publish nightly-YYYYMMDD.N (N >= 2)'
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - .github/workflows/nightly-release.yml
+      - .github/workflows/release-build.yml
+      - scripts/arc-config-keys/**
+      - scripts/check-glibc-floor.sh
+      - scripts/setup-linux-release-toolchain.sh
+      - internal/config/default_keys*.go
+
+concurrency:
+  group: nightly-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Check main and prepare metadata
+    if: >-
+      github.repository == 'Basekick-Labs/arc' &&
+      (github.event_name == 'pull_request' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      attestations: read
+      contents: read
+    outputs:
+      build: ${{ steps.gate.outputs.build }}
+      publish: ${{ steps.gate.outputs.publish }}
+      tag: ${{ steps.gate.outputs.tag }}
+      describe: ${{ steps.metadata.outputs.describe }}
+      order: ${{ steps.metadata.outputs.order }}
+      built_at: ${{ steps.metadata.outputs.built_at }}
+      go_version: ${{ steps.metadata.outputs.go_version }}
+    steps:
+      - name: Check out the commit and tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare nightly metadata
+        id: metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          started=$(gh api --method GET "repos/$REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .run_started_at)
+          day=$(date -u --date="$started" +%Y%m%d)
+          built_at=$(date -u --date="$started" --iso-8601=seconds)
+          [[ "$day" =~ ^[0-9]{8}$ ]] || { echo "::error::bad run start '$started'"; exit 1; }
+          describe=$(git describe --tags --long --match 'v[0-9]*' --abbrev=12 "$GITHUB_SHA")
+          order=$(git rev-list --count --first-parent "$GITHUB_SHA")
+          # Same Go as the tagged release: go.mod's toolchain must match release-build.yml.
+          go_version=$(awk '$1 == "toolchain" { sub(/^go/, "", $2); print $2 }' go.mod)
+          release_go=$(grep -m1 -oE "go-version: '[0-9.]+'" .github/workflows/release-build.yml | grep -oE '[0-9][0-9.]*' || true)
+          if [ -z "$go_version" ] || [ "$go_version" != "$release_go" ]; then
+            echo "::error::go.mod toolchain '$go_version' differs from release-build.yml '$release_go'"
+            exit 1
+          fi
+          {
+            echo "day=$day"
+            echo "built_at=$built_at"
+            echo "describe=$describe"
+            echo "order=$order"
+            echo "go_version=$go_version"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Require a new, green main commit
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          DAY: ${{ steps.metadata.outputs.day }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          skip() {
+            echo "Nightly skipped: $1" | tee -a "$GITHUB_STEP_SUMMARY"
+            printf 'build=false\npublish=false\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          # release_exists TAG: 0 if a published release has TAG, 1 on 404, fails otherwise.
+          release_exists() {
+            local out
+            if out=$(gh api --method GET "repos/$REPOSITORY/releases/tags/$1" --jq .id 2>&1); then
+              return 0
+            fi
+            grep -q 'HTTP 404' <<<"$out" && return 1
+            echo "::error::$out"
+            exit 1
+          }
+          # tag_exists TAG: 0 if the tag exists, 1 if not, fails otherwise.
+          tag_exists() {
+            local rc=0
+            git ls-remote --exit-code --tags "https://github.com/$REPOSITORY" "refs/tags/$1" > /dev/null || rc=$?
+            [ "$rc" = 0 ] && return 0
+            [ "$rc" = 2 ] && return 1
+            echo "::error::git ls-remote failed ($rc)"
+            exit 1
+          }
+
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            printf 'build=true\npublish=false\ntag=nightly-%s\n' "$DAY" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$GITHUB_RUN_ATTEMPT" != 1 ]; then
+            echo "::error::Do not re-run a nightly. Start a new workflow_dispatch run instead."
+            exit 1
+          fi
+
+          # A same-day release: skip if it is this workflow's own (or take the
+          # next free .N with force), fail otherwise.
+          tag=nightly-$DAY
+          if release_exists "$tag"; then
+            dir=$(mktemp -d -p "$RUNNER_TEMP")
+            gh release download "$tag" --repo "$REPOSITORY" --dir "$dir"
+            for asset in arc-linux-amd64 arc-linux-arm64 config-keys.txt nightly.json SHA256SUMS; do
+              gh attestation verify "$dir/$asset" --repo "$REPOSITORY" \
+                --signer-workflow "$REPOSITORY/.github/workflows/nightly-release.yml" \
+                --source-ref refs/heads/main > /dev/null
+            done
+            [ "$FORCE" = true ] || skip "$tag is already published by this workflow."
+            n=2
+            while release_exists "nightly-$DAY.$n" || tag_exists "nightly-$DAY.$n"; do
+              n=$((n + 1))
+            done
+            tag=nightly-$DAY.$n
+          elif tag_exists "$tag"; then
+            echo "::error::Tag $tag exists without a published release."
+            exit 1
+          fi
+          [[ "$tag" =~ ^nightly-[0-9]{8}(\.[0-9]+)?$ ]] || { echo "::error::bad tag '$tag'"; exit 1; }
+
+          last=$(git tag --list 'nightly-*' --sort=-v:refname | head -n 1)
+          if [ -n "$last" ] && [ "$(git rev-parse "$last^{commit}")" = "$GITHUB_SHA" ]; then
+            skip "main has not moved since $last."
+          fi
+
+          runs=$(gh api --method GET "repos/$REPOSITORY/actions/workflows/ci.yml/runs" \
+            -f head_sha="$GITHUB_SHA" -f branch=main -f event=push -F per_page=100)
+          if ! jq -e 'any(.workflow_runs[]; .status == "completed" and .conclusion == "success")' <<<"$runs" > /dev/null; then
+            skip "CI has not passed on $GITHUB_SHA."
+          fi
+          {
+            echo "build=true"
+            echo "publish=true"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+
+  build-binaries:
+    name: Build ${{ matrix.arch }} binary
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-22.04
+            loader: ld-linux-x86-64.so.2
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+            loader: ld-linux-aarch64.so.1
+    env:
+      ARTIFACT: arc-linux-${{ matrix.arch }}
+      LOADER: ${{ matrix.loader }}
+      GLIBC_FLOOR: "2.34"
+      VERSION: ${{ needs.prepare.outputs.describe }}
+    steps:
+      - name: Check out the tested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ needs.prepare.outputs.go_version }}
+          cache: false
+
+      - name: Set up the Linux release toolchain
+        run: scripts/setup-linux-release-toolchain.sh
+
+      - name: Build and check the binary
+        env:
+          CGO_ENABLED: 1
+        run: |
+          set -euo pipefail
+          go build -tags=duckdb_arrow -ldflags "-s -w -X main.Version=$VERSION" -o "$ARTIFACT" ./cmd/arc
+          needed=$(readelf -d "$ARTIFACT" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | sort | tr '\n' ' ')
+          expected=$(printf '%s\n' libc.so.6 libgcc_s.so.1 libm.so.6 "$LOADER" | sort | tr '\n' ' ')
+          if [ "$needed" != "$expected" ]; then
+            echo "::error::$ARTIFACT needs [$needed], expected [$expected]"
+            exit 1
+          fi
+          scripts/check-glibc-floor.sh "$ARTIFACT" "$GLIBC_FLOOR"
+
+      # Loopback, telemetry and auth off, in an empty directory. The log is
+      # grepped, never printed whole.
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          bin="$GITHUB_WORKSPACE/$ARTIFACT"
+          cd "$(mktemp -d -p "$RUNNER_TEMP")"
+          ARC_TELEMETRY_ENABLED=false ARC_SERVER_HOST=127.0.0.1 ARC_AUTH_ENABLED=false ARC_LOG_FORMAT=json \
+            "$bin" > arc.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          up=0
+          for _ in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:8000/health > /dev/null; then up=1; break; fi
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 1
+          done
+          if [ "$up" != 1 ]; then
+            echo "::error::$ARTIFACT did not answer /health within 60 s"
+            grep -E '"level":"(error|fatal|panic)"' arc.log | head -20 || true
+            exit 1
+          fi
+          if ! grep -F '"message":"Starting Arc..."' arc.log | grep -F "\"version\":\"$VERSION\"" > /dev/null; then
+            echo "::error::$ARTIFACT does not report version $VERSION"
+            exit 1
+          fi
+
+      - name: Upload the binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-binary-${{ matrix.arch }}
+          path: arc-linux-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 1
+
+  build-config-keys:
+    name: Build default config keys
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the tested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ needs.prepare.outputs.go_version }}
+          cache: false
+
+      - name: Generate and validate config keys
+        run: |
+          set -euo pipefail
+          go test -tags=duckdb_arrow ./internal/config -run '^TestDefaultConfigKeys$' -count=1
+          go run -tags=duckdb_arrow ./scripts/arc-config-keys > config-keys.txt
+
+      - name: Upload the config keys
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-config-keys
+          path: config-keys.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  assemble-assets:
+    name: Assemble nightly assets
+    needs: [prepare, build-binaries, build-config-keys]
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Download build outputs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: nightly-*
+          merge-multiple: true
+          path: dist
+
+      - name: Create the manifest and checksums
+        env:
+          DESCRIBE: ${{ needs.prepare.outputs.describe }}
+          ORDER: ${{ needs.prepare.outputs.order }}
+          BUILT_AT: ${{ needs.prepare.outputs.built_at }}
+        run: |
+          set -euo pipefail
+          cd dist
+          jq -n --arg commit "$GITHUB_SHA" --arg describe "$DESCRIBE" \
+            --argjson order "$ORDER" --arg built_at "$BUILT_AT" \
+            '{commit:$commit, describe:$describe, order:$order, built_at:$built_at}' > nightly.json
+          sha256sum arc-linux-amd64 arc-linux-arm64 config-keys.txt nightly.json > SHA256SUMS
+
+      - name: Upload the release payload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-assets
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 1
+
+  attest:
+    name: Attest nightly assets
+    needs: [prepare, assemble-assets]
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Refuse a re-run
+        run: |
+          if [ "$GITHUB_RUN_ATTEMPT" != 1 ]; then
+            echo "::error::Do not re-run a nightly. Start a new workflow_dispatch run instead."
+            exit 1
+          fi
+
+      - name: Download the release payload
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nightly-assets
+          path: dist
+
+      - name: Attest every release asset
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+
+  publish:
+    name: Publish the nightly prerelease
+    needs: [prepare, assemble-assets, attest]
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPOSITORY: ${{ github.repository }}
+      NIGHTLY_TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - name: Refuse a re-run
+        run: |
+          if [ "$GITHUB_RUN_ATTEMPT" != 1 ]; then
+            echo "::error::Do not re-run a nightly. Start a new workflow_dispatch run instead."
+            exit 1
+          fi
+
+      - name: Download the attested payload
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nightly-assets
+          path: dist
+
+      - name: Publish atomically and prune old nightlies
+        run: |
+          set -euo pipefail
+          releases=$(gh api --method GET --paginate --slurp "repos/$REPOSITORY/releases" -F per_page=100)
+
+          # Drafts left for this tag by an earlier failed run.
+          stale=$(jq -r --arg tag "$NIGHTLY_TAG" 'add[] | select(.draft and .tag_name == $tag) | .id' <<<"$releases")
+          for id in $stale; do
+            gh api --method DELETE "repos/$REPOSITORY/releases/$id"
+          done
+
+          body=$(printf 'Nightly build from %s.\n\n<!-- nightly-run:%s -->' "$GITHUB_SHA" "$GITHUB_RUN_ID")
+          release_id=$(gh api --method POST "repos/$REPOSITORY/releases" \
+            -f tag_name="$NIGHTLY_TAG" -f target_commitish="$GITHUB_SHA" -f name="$NIGHTLY_TAG" \
+            -f body="$body" -F draft=true -F prerelease=true -f make_latest=false --jq .id)
+          gh release upload "$NIGHTLY_TAG" dist/arc-linux-amd64 dist/arc-linux-arm64 \
+            dist/config-keys.txt dist/nightly.json dist/SHA256SUMS --repo "$REPOSITORY"
+          assets=$(gh api --method GET "repos/$REPOSITORY/releases/$release_id" --jq '.assets | length')
+          if [ "$assets" != 5 ]; then
+            echo "::error::draft $release_id has $assets assets, expected 5"
+            exit 1
+          fi
+          gh api --method PATCH "repos/$REPOSITORY/releases/$release_id" \
+            -F draft=false -F prerelease=true -f make_latest=false > /dev/null
+
+          # Keep the newest 14 published nightlies, .N included.
+          releases=$(gh api --method GET --paginate --slurp "repos/$REPOSITORY/releases" -F per_page=100)
+          # Ordered by day, then by the .N suffix as a number (none = 1).
+          old=$(jq -r '[add[] | select((.draft | not) and (.tag_name | test("^nightly-[0-9]{8}(\\.[0-9]+)?$")))]
+            | sort_by([.tag_name[8:16], ((.tag_name | capture("\\.(?<n>[0-9]+)$").n) // "1" | tonumber)])
+            | reverse | .[14:][] | .tag_name' <<<"$releases")
+          for tag in $old; do
+            gh release delete "$tag" --repo "$REPOSITORY" --yes --cleanup-tag
+          done
+
+  clean-failed-draft:
+    name: Remove a failed draft
+    needs: [prepare, build-binaries, build-config-keys, assemble-assets, attest, publish]
+    if: >-
+      always() && needs.prepare.outputs.publish == 'true' &&
+      (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPOSITORY: ${{ github.repository }}
+      NIGHTLY_TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - name: Delete only this run's unpublished draft
+        run: |
+          set -euo pipefail
+          releases=$(gh api --method GET --paginate --slurp "repos/$REPOSITORY/releases" -F per_page=100)
+          ids=$(jq -r --arg tag "$NIGHTLY_TAG" --arg marker "<!-- nightly-run:$GITHUB_RUN_ID -->" \
+            'add[] | select(.draft and .tag_name == $tag and (.body // "" | contains($marker))) | .id' <<<"$releases")
+          for id in $ids; do
+            gh api --method DELETE "repos/$REPOSITORY/releases/$id"
+          done
