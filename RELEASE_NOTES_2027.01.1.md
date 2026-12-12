@@ -11,6 +11,8 @@ attribute columns as arc-opentelemetry-exporter. Resource, scope and
 data-point attributes are retained; points Arc cannot store are reported via
 OTLP partial success. See the [Collector integration guide](docs/integrations/opentelemetry-metrics.md).
 
+Contributed by [@efegokdemir](https://github.com/efegokdemir) in [#2040](https://github.com/Basekick-Labs/arc/pull/2040).
+
 ## Fix: memory freed by DuckDB queries returns to the OS, instead of building up after each query ([#2032](https://github.com/Basekick-Labs/arc/issues/2032))
 
 **Who is affected:** Linux deployments, mostly small ones. Memory that DuckDB freed after a query stayed in the Arc process, and it grew with each heavy query. A long-lived 1 GiB instance gradually lost the headroom its budgets were sized for.
