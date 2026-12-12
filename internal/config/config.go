@@ -96,6 +96,13 @@ type ServerConfig struct {
 	// decompressed body (at most 100MB, #2030). A configured 0 is replaced
 	// by DefaultMaxPayloadSize.
 	MaxPayloadSize int64
+	// MaxUnauthenticatedPayloadSize is server.max_unauthenticated_payload_size
+	// in bytes: how much of the body of a request whose headers carry no
+	// valid credential the HTTP server reads before refusing it (#2031).
+	// 0 (the default) is off: every body is read whole, up to MaxPayloadSize,
+	// before authentication, as before the key existed. Applied only with
+	// auth enabled (cmd/arc/main.go).
+	MaxUnauthenticatedPayloadSize int64
 	// TLS Configuration
 	TLSEnabled  bool   // Enable HTTPS/TLS
 	TLSCertFile string // Path to TLS certificate file (PEM format)
@@ -455,6 +462,8 @@ type EdgeSyncConfig struct {
 	//
 	// The handler rejects on Content-Length before the body is consumed, so
 	// this bound is enforced ahead of that buffering rather than after it.
+	// server.max_unauthenticated_payload_size, when set, also refuses a
+	// request without a valid token before its body is read (#2031).
 	// Default 512MiB, comfortably above a compacted Parquet file
 	// (compaction.max_files_per_batch keeps those well below it).
 	MaxFileBytes int64
@@ -1389,6 +1398,10 @@ func Load() (*Config, error) {
 		}
 		maxPayloadSize, _ = ParseSize(DefaultMaxPayloadSize)
 	}
+	maxUnauthPayloadSize, unauthPayloadWarning, err := parseMaxUnauthenticatedPayloadSize(v.GetString("server.max_unauthenticated_payload_size"), maxPayloadSize)
+	if err != nil {
+		return nil, err
+	}
 
 	// Parse S3 cache size
 	s3CacheSize, err := ParseSize(v.GetString("query.s3_cache_size"))
@@ -1493,17 +1506,18 @@ func Load() (*Config, error) {
 	// Build config from Viper (which includes defaults + env vars)
 	cfg := &Config{
 		Server: ServerConfig{
-			Host:                        v.GetString("server.host"),
-			Port:                        v.GetInt("server.port"),
-			ReadTimeout:                 v.GetInt("server.read_timeout"),
-			WriteTimeout:                v.GetInt("server.write_timeout"),
-			IdleTimeout:                 v.GetInt("server.idle_timeout"),
-			ShutdownTimeout:             v.GetInt("server.shutdown_timeout"),
-			StorageCredentialsFailReady: v.GetBool("server.storage_credentials_fail_ready"),
-			MaxPayloadSize:              maxPayloadSize,
-			TLSEnabled:                  v.GetBool("server.tls_enabled"),
-			TLSCertFile:                 v.GetString("server.tls_cert_file"),
-			TLSKeyFile:                  v.GetString("server.tls_key_file"),
+			Host:                          v.GetString("server.host"),
+			Port:                          v.GetInt("server.port"),
+			ReadTimeout:                   v.GetInt("server.read_timeout"),
+			WriteTimeout:                  v.GetInt("server.write_timeout"),
+			IdleTimeout:                   v.GetInt("server.idle_timeout"),
+			ShutdownTimeout:               v.GetInt("server.shutdown_timeout"),
+			StorageCredentialsFailReady:   v.GetBool("server.storage_credentials_fail_ready"),
+			MaxPayloadSize:                maxPayloadSize,
+			MaxUnauthenticatedPayloadSize: maxUnauthPayloadSize,
+			TLSEnabled:                    v.GetBool("server.tls_enabled"),
+			TLSCertFile:                   v.GetString("server.tls_cert_file"),
+			TLSKeyFile:                    v.GetString("server.tls_key_file"),
 		},
 		FlightSQL: FlightSQLConfig{
 			Enabled: v.GetBool("flight_sql.enabled"),
@@ -1977,6 +1991,9 @@ func Load() (*Config, error) {
 	}
 	if payloadWarning != nil {
 		cfg.Warnings = append(cfg.Warnings, *payloadWarning)
+	}
+	if unauthPayloadWarning != nil {
+		cfg.Warnings = append(cfg.Warnings, *unauthPayloadWarning)
 	}
 	// The cap must hold the active WAL file, the band the gate clears below
 	// and a file of margin, or the gate could never clear (#676).
@@ -2750,6 +2767,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("server.shutdown_timeout", 30)
 	// Max payload size default - 1GB
 	v.SetDefault("server.max_payload_size", DefaultMaxPayloadSize)
+	v.SetDefault("server.max_unauthenticated_payload_size", "0") // off (#2031)
 	// TLS defaults - disabled by default for backward compatibility
 	v.SetDefault("server.tls_enabled", false)
 	v.SetDefault("server.tls_cert_file", "")
@@ -3949,6 +3967,37 @@ func parseSizeOrAuto(key, s string) (n int64, auto bool, err error) {
 		return 0, false, fmt.Errorf("invalid %s value %q: must be at least 1MB, \"auto\", or 0 for off", key, s)
 	}
 	return n, false, nil
+}
+
+// parseMaxUnauthenticatedPayloadSize reads server.max_unauthenticated_payload_size
+// (#2031). "" and "0" are off. A value that does not parse, or is negative, is
+// an error; a non-zero spelling that rounds to 0 bytes, or a value at or above
+// server.max_payload_size (where it could not lower anything), is off with a
+// warning.
+func parseMaxUnauthenticatedPayloadSize(s string, maxPayloadSize int64) (int64, *LoadWarning, error) {
+	const key = "server.max_unauthenticated_payload_size"
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return 0, nil, nil
+	}
+	n, err := ParseSize(trimmed)
+	if err != nil {
+		return 0, nil, fmt.Errorf("invalid %s: %w (use a size such as \"64KB\", or \"0\" for off)", key, err)
+	}
+	if n == 0 {
+		// "0", "0KB" and the like are the plain off. A non-zero number that
+		// came out as 0 bytes (a fraction such as "0.5B") was probably meant
+		// as a limit.
+		num := strings.TrimSpace(strings.TrimRight(strings.ToUpper(trimmed), "KMGB "))
+		if f, perr := strconv.ParseFloat(num, 64); perr != nil || f != 0 {
+			return 0, &LoadWarning{Key: key, Value: s, Message: key + " parses to 0 bytes, which is off: every body is read whole before authentication. Set a size such as \"64KB\" to turn it on"}, nil
+		}
+		return 0, nil, nil
+	}
+	if n >= maxPayloadSize {
+		return 0, &LoadWarning{Key: key, Value: s, Message: fmt.Sprintf("%s is not below server.max_payload_size (%d bytes), so it could not lower anything: off", key, maxPayloadSize)}, nil
+	}
+	return n, nil, nil
 }
 
 // ParseSize parses a human-readable size string (e.g., "1GB", "500MB", "100KB") to bytes.

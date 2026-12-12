@@ -121,3 +121,40 @@ func TestForwardNonceCache_RefusesMalformedNonce(t *testing.T) {
 		}
 	}
 }
+
+// Seen answers what Track would refuse without recording anything (#2031: the
+// HTTP server asks it at header time, and the auth middleware's Track on the
+// same request must still find the nonce new).
+func TestForwardNonceCache_SeenRecordsNothing(t *testing.T) {
+	c := NewForwardNonceCache(ForwardIdentityTolerance)
+	for i := 0; i < 3; i++ {
+		if c.Seen("a", n1) {
+			t.Fatal("an unrecorded nonce reported seen")
+		}
+	}
+	if !c.Track("a", n1) {
+		t.Fatal("Seen recorded the nonce: Track refused it as a replay")
+	}
+	if !c.Seen("a", n1) {
+		t.Fatal("a tracked nonce not reported seen")
+	}
+	if c.Seen("b", n1) {
+		t.Fatal("nonces are per node")
+	}
+	// Still seen once rotated into the previous generation.
+	for i := range c.shards {
+		c.shards[i].prev, c.shards[i].cur = c.shards[i].cur, map[forwardNonceKey]struct{}{}
+	}
+	if !c.Seen("a", n1) {
+		t.Fatal("a nonce in the previous generation not reported seen")
+	}
+	for _, n := range []string{"", "1", strings.Repeat("z", 64)} {
+		if !c.Seen("a", n) {
+			t.Errorf("malformed nonce %q not refused", n)
+		}
+	}
+	var nilCache *ForwardNonceCache
+	if !nilCache.Seen("a", n1) {
+		t.Fatal("a nil cache must fail closed")
+	}
+}

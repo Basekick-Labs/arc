@@ -359,3 +359,97 @@ func (c *Coordinator) VerifyForwardIdentity(values ForwardIdentityHeaderValues, 
 	}
 	return true, ForwardToken{ID: tokenID, Fingerprint: f.TokenFP}, nil
 }
+
+// PeekForwardIdentity is VerifyForwardIdentity without recording the nonce:
+// the same checks, in the same order, with the replay check reading the nonce
+// cache instead of writing it. The HTTP server calls it on a request's
+// headers, before reading the body, to decide how much body to read with
+// server.max_unauthenticated_payload_size on (#2031); the auth middleware then
+// runs VerifyForwardIdentity on the same request, which must not see it as a
+// replay. It grants nothing: authentication is the middleware's. Keep the two
+// in step (TestPeekForwardIdentityMatchesVerify).
+func (c *Coordinator) PeekForwardIdentity(values ForwardIdentityHeaderValues, method, requestURI string) (present bool, tok ForwardToken, err error) {
+	got := make(map[string]string, len(security.ForwardIdentityHeaders))
+	for _, h := range security.ForwardIdentityHeaders {
+		v := values(h)
+		if len(v) > 0 {
+			present = true
+		}
+		if len(v) == 1 && v[0] != "" {
+			got[h] = v[0]
+		}
+	}
+	if !present {
+		return false, ForwardToken{}, nil
+	}
+	// The token fingerprint is empty when auth is off on the forwarder; every
+	// other header must carry a value.
+	if fp := values(security.HeaderForwardTokenFP); len(fp) == 1 && fp[0] == "" {
+		got[security.HeaderForwardTokenFP] = ""
+	}
+	if len(got) != len(security.ForwardIdentityHeaders) {
+		return true, ForwardToken{}, security.ErrForwardIdentity
+	}
+	if c.raftNode == nil || c.cfg.SharedSecret == "" {
+		return true, ForwardToken{}, security.ErrForwardIdentity
+	}
+	node := got[security.HeaderForwardNode]
+	// The loop marker must name the same claimed sender as the signed
+	// header (a consistency check, not sender authentication; #1510).
+	if by := values("X-Arc-Forwarded-By"); len(by) != 1 || by[0] != node {
+		return true, ForwardToken{}, security.ErrForwardIdentity
+	}
+	if got[security.HeaderForwardCluster] != c.cfg.ClusterName ||
+		got[security.HeaderForwardTarget] != c.localNode.ID || node == c.localNode.ID {
+		return true, ForwardToken{}, security.ErrForwardIdentity
+	}
+	// Only a member of this cluster forwards (the same gate as forward-apply).
+	fsm := c.raftNode.FSM()
+	if fsm == nil {
+		return true, ForwardToken{}, security.ErrForwardIdentity
+	}
+	if _, ok := fsm.GetNode(node); !ok {
+		return true, ForwardToken{}, security.ErrForwardIdentity
+	}
+	ts, err1 := strconv.ParseInt(got[security.HeaderForwardTimestamp], 10, 64)
+	tokenID, err2 := strconv.ParseInt(got[security.HeaderForwardTokenID], 10, 64)
+	if err1 != nil || err2 != nil || tokenID < 0 {
+		return true, ForwardToken{}, security.ErrForwardIdentity
+	}
+	single := func(name string) string {
+		v := values(name)
+		if len(v) == 0 {
+			return ""
+		}
+		return v[0]
+	}
+	for _, h := range []string{"X-Arc-Database", "X-Arc-Measurement", "Content-Type", "Content-Encoding"} {
+		if len(values(h)) > 1 {
+			return true, ForwardToken{}, security.ErrForwardIdentity
+		}
+	}
+	f := security.ForwardIdentity{
+		NodeID:          node,
+		TargetID:        c.localNode.ID,
+		Cluster:         c.cfg.ClusterName,
+		TokenID:         tokenID,
+		TokenFP:         got[security.HeaderForwardTokenFP],
+		Method:          method,
+		RequestURI:      requestURI,
+		Database:        single("X-Arc-Database"),
+		Measurement:     single("X-Arc-Measurement"),
+		ContentType:     single("Content-Type"),
+		ContentEncoding: single("Content-Encoding"),
+		Timestamp:       ts,
+		Nonce:           got[security.HeaderForwardNonce],
+	}
+	if security.ValidateForwardIdentityHMAC(c.cfg.SharedSecret, f, got[security.HeaderForwardHMAC], security.ForwardIdentityTolerance) != nil {
+		return true, ForwardToken{}, security.ErrForwardIdentity
+	}
+	// Read-only: the auth middleware's VerifyForwardIdentity records the
+	// nonce for this same request later.
+	if c.forwardNonces.Seen(node, f.Nonce) {
+		return true, ForwardToken{}, security.ErrForwardIdentity
+	}
+	return true, ForwardToken{ID: tokenID, Fingerprint: f.TokenFP}, nil
+}

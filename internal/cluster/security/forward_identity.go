@@ -193,3 +193,33 @@ func (c *ForwardNonceCache) Track(nodeID, nonce string) bool {
 	s.cur[key] = struct{}{}
 	return true
 }
+
+// Seen reports whether a nonce must not be accepted: it was recorded by Track
+// and may still be live, or it is not a valid nonce, or the cache is nil (so
+// a caller fails closed on true). Unlike Track it records nothing and never
+// rotates a shard, so it can be asked before the request is authenticated
+// for real (#2031: the HTTP server's header-time check, ahead of the auth
+// middleware's Track on the same request). An entry Track would already have
+// dropped on its next rotation may still report true; the MAC's freshness
+// window refuses such a request anyway.
+func (c *ForwardNonceCache) Seen(nodeID, nonce string) bool {
+	if c == nil {
+		return true
+	}
+	var key forwardNonceKey
+	if len(nonce) != 64 {
+		return true
+	}
+	if _, err := hex.Decode(key.nonce[:], []byte(nonce)); err != nil {
+		return true
+	}
+	key.node = maphash.String(c.seed, nodeID)
+	s := &c.shards[(key.node^uint64(key.nonce[0]))%forwardNonceShards]
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.cur[key]; ok {
+		return true
+	}
+	_, ok := s.prev[key]
+	return ok
+}

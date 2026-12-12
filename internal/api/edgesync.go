@@ -161,6 +161,8 @@ func (h *EdgeSyncHandler) RegisterRoutes(app fiber.Router) {
 	// length to check), and the body is buffered before routing — so without
 	// this an unauthenticated caller could stream past both caps. Sized to the
 	// larger of the two per-route limits, since one group serves both.
+	// (With server.max_unauthenticated_payload_size set, a request without a
+	// valid credential is refused at that size before routing, #2031.)
 	bodyLimit := h.maxFileBytes
 	if rb := h.maxReconcileBytes(); rb > bodyLimit {
 		bodyLimit = rb
@@ -210,7 +212,9 @@ func (h *EdgeSyncHandler) receiveFile(c *fiber.Ctx) error {
 	// route-level limit is what an operator can tune down from the global
 	// server.max_payload_size (1GB by default). Without it, any party who can
 	// reach the port could pin up to 1GB per connection with no token and no
-	// spoke secret.
+	// spoke secret, unless server.max_unauthenticated_payload_size is set
+	// (#2031: then a request without a valid token is refused at that size
+	// before its body is read).
 	if cl := c.Request().Header.ContentLength(); cl > 0 && int64(cl) > h.maxFileBytes {
 		h.logger.Warn().
 			Int("content_length", cl).

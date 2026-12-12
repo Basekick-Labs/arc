@@ -3076,6 +3076,14 @@ func main() {
 		metricsGuard = authManager
 	}
 
+	// server.max_unauthenticated_payload_size needs a credential to check
+	// (#2031): with auth off every request is unauthenticated.
+	if cfg.Server.MaxUnauthenticatedPayloadSize > 0 && authManager == nil {
+		log.Warn().
+			Int64("limit", cfg.Server.MaxUnauthenticatedPayloadSize).
+			Msg("server.max_unauthenticated_payload_size is set but auth is disabled: every request is unauthenticated, the limit is not applied")
+	}
+
 	// Apply auth middleware if enabled
 	var rbacManager *auth.RBACManager
 	if authManager != nil {
@@ -3091,6 +3099,21 @@ func main() {
 			middlewareConfig.ForwardIdentity = api.ForwardIdentityVerifier(clusterCoordinator)
 		}
 		server.GetApp().Use(auth.NewMiddleware(middlewareConfig))
+		// Before any body is read, a request whose header carries no valid
+		// credential gets a body limit of server.max_unauthenticated_payload_size
+		// (#2031). Off at 0: nothing is installed.
+		if cfg.Server.MaxUnauthenticatedPayloadSize > 0 {
+			var peeker api.ForwardIdentityPeeker
+			if clusterCoordinator != nil {
+				peeker = clusterCoordinator
+			}
+			if server.EnableUnauthenticatedBodyLimit(cfg.Server.MaxUnauthenticatedPayloadSize, authManager, peeker) {
+				log.Info().
+					Int64("limit", cfg.Server.MaxUnauthenticatedPayloadSize).
+					Bool("cluster_forward_identity", peeker != nil).
+					Msg("Requests without a valid credential are refused before more than server.max_unauthenticated_payload_size of their body is read")
+			}
+		}
 		// Audit next: after auth, so it records the caller; before every
 		// route below, so it sees them (#1630). 401s answered by the auth
 		// middleware itself never reach it.
