@@ -2,6 +2,15 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Feature: native OTLP/HTTP metrics ingestion ([#1382](https://github.com/Basekick-Labs/arc/issues/1382))
+
+Arc accepts OpenTelemetry metrics at `POST /v1/metrics` in protobuf or JSON,
+with optional gzip compression. Gauges, sums, histograms, exponential
+histograms and summaries use the same measurements and `value`, `time` and
+attribute columns as arc-opentelemetry-exporter. Resource, scope and
+data-point attributes are retained; points Arc cannot store are reported via
+OTLP partial success. See the [Collector integration guide](docs/integrations/opentelemetry-metrics.md).
+
 ## Fix: memory freed by DuckDB queries returns to the OS, instead of building up after each query ([#2032](https://github.com/Basekick-Labs/arc/issues/2032))
 
 **Who is affected:** Linux deployments, mostly small ones. Memory that DuckDB freed after a query stayed in the Arc process, and it grew with each heavy query. A long-lived 1 GiB instance gradually lost the headroom its budgets were sized for.
