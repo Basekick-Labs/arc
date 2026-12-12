@@ -48,9 +48,15 @@ format = "console"  # json or console
 #                         # though — this pool is the only global limit on
 #                         # concurrent queries, and the Go-side memory of an
 #                         # in-flight result is not covered by memory_limit.
-# memory_limit = "8GB"    # Default: unset — DuckDB uses 80% of the container's
-#                         # cgroup limit, or of host memory when unlimited.
-#                         # Set this only to override that. Percent and unit-less
+# memory_limit = "8GB"    # Default: unset. Under a container (cgroup) memory
+#                         # limit L, Arc sets L minus a reserve of
+#                         # max(1.5 GiB, 20% of L), never below L/2: 3 GiB ->
+#                         # 1.5 GiB; from 7.5 GiB up, 80% of L as before. With
+#                         # no cgroup limit, DuckDB uses 80% of host memory.
+#                         # Set this only to override that. Setting it also
+#                         # switches compaction.memory_limit's auto value to
+#                         # this / max_concurrent: to restore the pre-27.04.1
+#                         # budgets, set both keys. Percent and unit-less
 #                         # forms are rejected: DuckDB needs an absolute size.
 # thread_count = 14       # Default: unset — DuckDB uses the container's CPU
 #                         # quota (cpu.max), not the host's core count.

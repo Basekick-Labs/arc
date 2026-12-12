@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/basekick-labs/arc/internal/syscpu"
+	"github.com/basekick-labs/arc/internal/sysmem"
 	"github.com/spf13/viper"
 )
 
@@ -241,6 +242,14 @@ func TestDefaultFlushQueueSize(t *testing.T) {
 }
 
 func TestLoad_DefaultsFromSystem(t *testing.T) {
+	// A host without a cgroup memory limit: DuckDB keeps its own default. The
+	// cgroup case is TestLoad_CgroupMemoryDefaultLeavesHeadroom.
+	original := systemMemoryLimitFn
+	t.Cleanup(func() { systemMemoryLimitFn = original })
+	systemMemoryLimitFn = func() (uint64, sysmem.Source, bool) {
+		return 16 << 30, sysmem.SourceMemInfo, true
+	}
+
 	// Create a temp dir without config file to test defaults
 	tmpDir, err := os.MkdirTemp("", "arc-config-test")
 	if err != nil {
@@ -269,7 +278,7 @@ func TestLoad_DefaultsFromSystem(t *testing.T) {
 	}
 
 	if cfg.Database.MemoryLimit != "" {
-		t.Errorf("Database.MemoryLimit = %q, want \"\" (DuckDB's own cgroup-aware value, #1026)", cfg.Database.MemoryLimit)
+		t.Errorf("Database.MemoryLimit = %q, want \"\" without a cgroup limit (DuckDB's own value, #1026)", cfg.Database.MemoryLimit)
 	}
 
 	// Ingest dictionary defaults (26.09.1): no dictionary encoding at ingest —

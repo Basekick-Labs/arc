@@ -505,6 +505,9 @@ func main() {
 		Int("thread_count", cfg.Database.ThreadCount).
 		Int("max_connections", cfg.Database.MaxConnections).
 		Str("memory_limit", cfg.Database.MemoryLimit).
+		// Non-zero when memory_limit is Arc's default under a cgroup limit
+		// (that limit minus a reserve, #1367) rather than the operator's value.
+		Uint64("memory_limit_from_cgroup_bytes", cfg.Database.MemoryLimitFromCgroup).
 		Bool("arcx_enabled", arcxPath != "").
 		Int("machine_cpus", runtime.NumCPU()).
 		// effective_cpus is what a CPU quota leaves this process. machine_cpus
@@ -2146,9 +2149,9 @@ func main() {
 			// Per-subprocess DuckDB bounds. Config resolves the "auto"
 			// sentinels at load time. memory_limit: when
 			// database.memory_limit is set explicitly it is that
-			// divided by max_concurrent; when it is unset (the default
-			// since #1026, so DuckDB uses its own cgroup-aware value)
-			// it is detected_memory * 0.8 / (max_concurrent + 1), which
+			// divided by max_concurrent; when it is unset or Arc
+			// derived it from a cgroup limit (#1367), it is
+			// detected_memory * 0.8 / (max_concurrent + 1), which
 			// bounds the subprocesses' combined budget rather than
 			// letting each take DuckDB's own 80% of the cgroup. threads
 			// is still half the HOST's cores, not the container's quota
@@ -2292,6 +2295,7 @@ func main() {
 			Bool("daily_enabled", cfg.Compaction.DailyEnabled).
 			Str("daily_schedule", cfg.Compaction.DailySchedule).
 			Int("max_concurrent", cfg.Compaction.MaxConcurrent).
+			Str("memory_limit", cfg.Compaction.MemoryLimit).
 			Msg("Compaction enabled")
 	} else {
 		log.Info().Msg("Compaction is DISABLED")
