@@ -14,13 +14,18 @@ import (
 	"github.com/rs/zerolog"
 )
 
+// s3EndpointEnv is every environment variable that can point an S3 client
+// at an endpoint: the AWS SDK's two and DuckDB's own.
+var s3EndpointEnv = []string{"AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL", duckdbS3EndpointEnv}
+
 // clearS3EndpointEnv removes every environment variable that can point an S3
 // client at an endpoint, so "no endpoint" means AWS in the test.
 func clearS3EndpointEnv(t *testing.T) {
 	t.Helper()
-	for _, k := range s3EndpointEnvVars {
+	for _, k := range s3EndpointEnv {
 		t.Setenv(k, "")
 	}
+	t.Setenv("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "")
 }
 
 type schemeCase struct {
@@ -111,26 +116,32 @@ func TestS3QuerySchemeMatchesTheAWSClient(t *testing.T) {
 	}
 }
 
-// TestS3QueryUsesTLSKeepsUseSSLWithAnEndpointInTheEnvironment: with no
-// configured endpoint but one in the environment, "no endpoint" is not AWS.
-// DuckDB ignores AWS_ENDPOINT_URL and reads only DUCKDB_S3_ENDPOINT, so a
-// deployment pointing both at a plain-HTTP store with s3_use_ssl=false works
-// today and must keep plain HTTP.
-func TestS3QueryUsesTLSKeepsUseSSLWithAnEndpointInTheEnvironment(t *testing.T) {
-	for _, k := range s3EndpointEnvVars {
-		t.Run(k, func(t *testing.T) {
-			clearS3EndpointEnv(t)
-			t.Setenv(k, "http://127.0.0.1:9000")
-			for _, useSSL := range []bool{false, true} {
-				if got := s3QueryUsesTLS("", useSSL); got != useSSL {
-					t.Errorf("no endpoint, %s set, use_ssl=%v: USE_SSL %v, want %v", k, useSSL, got, useSSL)
-				}
-			}
-			// A configured endpoint still decides; the environment does not.
-			if !s3QueryUsesTLS("https://r2.example.com", false) {
-				t.Error("an https:// endpoint must use TLS whatever the environment holds")
-			}
-		})
+// TestS3QueryUsesTLSKeepsUseSSLWithDuckDBEndpointInTheEnvironment: with no
+// endpoint, DUCKDB_S3_ENDPOINT points DuckDB (not the AWS SDK) somewhere, so
+// "no endpoint" is not AWS for queries and s3_use_ssl keeps deciding, as it
+// did before #2039. AWS_ENDPOINT_URL[_S3] used to be on this list; since
+// #2046 the endpoint they name is resolved into the secret before this runs
+// (resolveQueryS3Endpoint), so an empty endpoint here with only those set
+// means the AWS SDK ignored them (AWS_IGNORE_CONFIGURED_ENDPOINT_URLS) and
+// writes go to AWS over HTTPS.
+func TestS3QueryUsesTLSKeepsUseSSLWithDuckDBEndpointInTheEnvironment(t *testing.T) {
+	clearS3EndpointEnv(t)
+	t.Setenv(duckdbS3EndpointEnv, "http://127.0.0.1:9000")
+	for _, useSSL := range []bool{false, true} {
+		if got := s3QueryUsesTLS("", useSSL); got != useSSL {
+			t.Errorf("no endpoint, DUCKDB_S3_ENDPOINT set, use_ssl=%v: USE_SSL %v, want %v", useSSL, got, useSSL)
+		}
+	}
+	// A configured endpoint still decides; the environment does not.
+	if !s3QueryUsesTLS("https://r2.example.com", false) {
+		t.Error("an https:// endpoint must use TLS whatever the environment holds")
+	}
+	for _, k := range []string{"AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3"} {
+		clearS3EndpointEnv(t)
+		t.Setenv(k, "http://127.0.0.1:9000")
+		if !s3QueryUsesTLS("", false) {
+			t.Errorf("no endpoint, only %s set (so the SDK ignored it): want HTTPS to AWS", k)
+		}
 	}
 }
 
@@ -142,7 +153,7 @@ type logLine struct {
 func captureSchemeLog(t *testing.T, endpoint string, useSSL bool) []logLine {
 	t.Helper()
 	var buf bytes.Buffer
-	logS3QueryScheme(zerolog.New(&buf), "arc_s3_primary", "storage.", endpoint, useSSL)
+	logS3QueryScheme(zerolog.New(&buf), "arc_s3_primary", "storage.", endpoint, false, useSSL)
 	return parseLogLines(t, &buf)
 }
 
@@ -193,14 +204,39 @@ func TestLogS3QuerySchemeLevels(t *testing.T) {
 		}
 	}
 
-	t.Run("environment endpoint", func(t *testing.T) {
+	t.Run("DUCKDB_S3_ENDPOINT only: the split", func(t *testing.T) {
 		clearS3EndpointEnv(t)
-		t.Setenv("AWS_ENDPOINT_URL", "http://127.0.0.1:9000")
+		t.Setenv(duckdbS3EndpointEnv, "http://127.0.0.1:9000")
 		lines := captureSchemeLog(t, "", false)
-		if len(lines) != 1 || lines[0].Level != "warn" || !strings.Contains(lines[0].Message, "AWS_ENDPOINT_URL") {
-			t.Errorf("want one warn naming AWS_ENDPOINT_URL, got %+v", lines)
+		if len(lines) != 1 || lines[0].Level != "warn" || !strings.Contains(lines[0].Message, duckdbS3EndpointEnv) {
+			t.Errorf("want one warn naming DUCKDB_S3_ENDPOINT, got %+v", lines)
 		}
 	})
+
+	// An endpoint the AWS SDK resolved (#2046): one line naming its source
+	// and the scheme in effect, Info, or Warn when it has no scheme (the SDK
+	// cannot use it, so writes fail).
+	for _, c := range []struct {
+		env, endpoint, wantLevel, wantIn string
+	}{
+		{"AWS_ENDPOINT_URL", "http://127.0.0.1:9000", "info", "AWS_ENDPOINT_URL, the endpoint S3 writes use, over HTTP"},
+		{"AWS_ENDPOINT_URL_S3", "https://s3.example.com", "info", "AWS_ENDPOINT_URL_S3, the endpoint S3 writes use, over HTTPS"},
+		{"", "http://profile-host:9000", "info", "the shared AWS config"},
+		{"AWS_ENDPOINT_URL", "minio:9000", "warn", "writes fail"},
+	} {
+		t.Run("resolved from "+c.env, func(t *testing.T) {
+			clearS3EndpointEnv(t)
+			if c.env != "" {
+				t.Setenv(c.env, c.endpoint)
+			}
+			var buf bytes.Buffer
+			logS3QueryScheme(zerolog.New(&buf), "arc_s3_primary", "storage.", c.endpoint, true, false)
+			lines := parseLogLines(t, &buf)
+			if len(lines) != 1 || lines[0].Level != c.wantLevel || !strings.Contains(lines[0].Message, c.wantIn) {
+				t.Errorf("want one %s line containing %q, got %+v", c.wantLevel, c.wantIn, lines)
+			}
+		})
+	}
 }
 
 // TestPrimaryS3SchemeLineInSDKManagedMode: without static keys the credential

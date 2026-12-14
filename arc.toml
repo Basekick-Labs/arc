@@ -109,8 +109,9 @@ local_path = "./data/arc"
 # ("minio:9000"). An endpoint written with one ("https://<acct>.r2.
 # cloudflarestorage.com", "http://minio:9000") is used with that scheme, and
 # an empty endpoint (AWS) uses HTTPS — for writes and queries alike. The one
-# exception: with an empty s3_endpoint and AWS_ENDPOINT_URL[_S3] or
-# DUCKDB_S3_ENDPOINT in the environment, s3_use_ssl still sets the query scheme.
+# exception: with an empty s3_endpoint and only DUCKDB_S3_ENDPOINT in the
+# environment, s3_use_ssl still sets the query scheme. An endpoint the AWS SDK
+# takes from AWS_ENDPOINT_URL[_S3] or a profile is used by queries too (#2046).
 s3_bucket = "arc-test"
 s3_region = "us-east-2"
 s3_endpoint = ""            # Empty for AWS, set for MinIO
