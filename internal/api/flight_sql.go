@@ -101,6 +101,11 @@ var (
 type FlightSQLServer struct {
 	bridge   *fiber.App
 	bridgeLn net.Listener
+	// prebound, when set before Listen, is the Flight SQL listener Listen
+	// adopts instead of binding config.Port. Tests only (#2067): a test that
+	// reserved a free port, closed it and bound it again later could lose
+	// it to a parallel test in between. Production never sets it.
+	prebound net.Listener
 	// bridgeConns follows the bridge's connections, so the drain knows
 	// which still carry a request (see drainBridge).
 	bridgeConns *flightSQLBridgeConns
@@ -289,13 +294,20 @@ func (s *FlightSQLServer) Listen() error {
 
 	bridgeLn, err := listenLoopback()
 	if err != nil {
+		if s.prebound != nil {
+			_ = s.prebound.Close()
+			s.prebound = nil
+		}
 		return fmt.Errorf("listen for internal Flight SQL query bridge: %w", err)
 	}
-	_, addr := ListenAddr(s.config.Host, s.config.Port)
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		_ = bridgeLn.Close()
-		return fmt.Errorf("listen for Flight SQL on %s: %w", addr, err)
+	ln := s.prebound
+	s.prebound = nil
+	if ln == nil {
+		_, addr := ListenAddr(s.config.Host, s.config.Port)
+		if ln, err = net.Listen("tcp", addr); err != nil {
+			_ = bridgeLn.Close()
+			return fmt.Errorf("listen for Flight SQL on %s: %w", addr, err)
+		}
 	}
 	s.bridgeLn = bridgeLn
 	s.service.baseURL = "http://" + bridgeLn.Addr().String()

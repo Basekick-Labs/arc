@@ -36,9 +36,11 @@ func startSqlInfoTestServer(t *testing.T, version string, authManager *auth.Auth
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	port := ln.Addr().(*net.TCPAddr).Port
-	require.NoError(t, ln.Close())
+	// Handed to the server, never closed and bound again (#2067).
+	t.Cleanup(func() { _ = ln.Close() })
 	s, err := NewFlightSQLServer(qh, FlightSQLServerConfig{Host: "127.0.0.1", Port: port, Version: version}, zerolog.Nop())
 	require.NoError(t, err)
+	s.prebound = ln
 	startBridgeTestServer(t, s)
 	client, err := flightsql.NewClient(s.flight.Addr().String(), nil, nil, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
