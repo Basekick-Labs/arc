@@ -57,7 +57,7 @@ AWS_SECRET_ACCESS_KEY=${SEAWEEDFS_SECRET_KEY:-arcadmin123} \
       ARC_STORAGE_S3_SECRET_KEY: "${AWS_SECRET_ACCESS_KEY}"
 ```
 
-Keep `ARC_STORAGE_S3_PATH_STYLE: "false"` for AWS. The image's built-in `arc.toml` turns path-style addressing on (what SeaweedFS and MinIO need), so leaving the variable out keeps it on, and against AWS every read then fails with `403 AccessDenied`.
+Keep `ARC_STORAGE_S3_PATH_STYLE: "false"` for AWS, which expects virtual-hosted addressing. The image's built-in `arc.toml` turns path-style addressing on (what SeaweedFS and a default MinIO need), so leaving the variable out keeps it on.
 
 An endpoint written with `https://` or `http://` is used with that scheme, for writes and queries; `ARC_STORAGE_S3_USE_SSL` only applies to an endpoint written without one (`host:port`).
 
