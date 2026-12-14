@@ -21,6 +21,7 @@ import (
 	"github.com/basekick-labs/arc/internal/license"
 	"github.com/basekick-labs/arc/internal/logger"
 	"github.com/basekick-labs/arc/internal/metrics"
+	"github.com/basekick-labs/arc/internal/storage"
 	"github.com/basekick-labs/arc/internal/tiering"
 	"github.com/gofiber/fiber/v2"
 	"github.com/gofiber/fiber/v2/middleware/cors"
@@ -57,6 +58,13 @@ type Server struct {
 	// listener only opens after wiring, but the guard keeps tests and future
 	// reorderings safe). In-memory reads only — /health never probes S3.
 	storageStatus func() map[string]database.StorageTierStatus
+
+	// storageWriteHealth supplies, per tier ("hot", "cold"), what the
+	// tier's store answered this node's writes (#2055). Merged into the
+	// /health "storage" entries and sampled into
+	// arc_storage_write_consecutive_failures. Written by main.go before
+	// Start, like the other sources here, and only read after.
+	storageWriteHealth map[string]func() storage.WriteHealth
 
 	// mayAcceptIngest backs /ready/write. Nil means "this node takes writes
 	// whenever it is ready", which is right for a single-node deployment.
@@ -418,6 +426,33 @@ func (s *Server) SetStorageStatus(fn func() map[string]database.StorageTierStatu
 	s.storageCredsFailReady = failReady
 }
 
+// SetStorageWriteHealth wires tier's write-outcome source (#2055): the
+// tier's storage backend, which records what its store answered this node's
+// writes. Report only: neither /health's status nor any /ready endpoint
+// reads it. Call before Start.
+func (s *Server) SetStorageWriteHealth(tier string, fn func() storage.WriteHealth) {
+	if fn == nil {
+		return
+	}
+	if s.storageWriteHealth == nil {
+		s.storageWriteHealth = make(map[string]func() storage.WriteHealth, 2)
+	}
+	s.storageWriteHealth[tier] = fn
+}
+
+// sampleStorageWriteHealth refreshes arc_storage_write_consecutive_failures
+// from the wired sources. A tier with no source reports 0.
+func (s *Server) sampleStorageWriteHealth() {
+	m := metrics.Get()
+	for _, tier := range metrics.StorageWriteTiers {
+		var n int64
+		if fn := s.storageWriteHealth[tier]; fn != nil {
+			n = fn().ConsecutiveFailures
+		}
+		m.SetStorageWriteConsecutiveFailures(tier, n)
+	}
+}
+
 // SetDBStats wires the DuckDB connection-pool stats source
 // (database.DuckDB.Stats) into the metrics endpoints.
 //
@@ -454,10 +489,19 @@ func (s *Server) sampleDBStats() {
 // a reader served green /health for ~21h while every S3 query failed on
 // expired credentials (#603).
 //
-// "status" stays "ok" regardless of credential state: /health is LIVENESS.
-// Killing a pod over expired credentials would loop it through restarts that
-// mask the problem; traffic routing on credential state is /ready's job
-// (opt-in knob).
+// A tier's "state" is its CREDENTIAL state. What the store answered this
+// node's writes is in last_write ("ok"/"failed"), consecutive_write_failures,
+// last_write_ok_at and last_write_failed_at (#2055): absent until a write
+// has been recorded, so a node that never writes shows none. No error text:
+// store errors carry bucket and host names. Not covered: writes made by the
+// compaction subprocess (its own backend instance), server-side copies and
+// moves, and failures of the caller's own body or spent deadline.
+//
+// "status" stays "ok" regardless of credential state or write outcomes:
+// /health is LIVENESS, and both Helm charts point liveness and startup probes
+// here. Killing a pod over expired credentials or a refusing store would loop
+// it through restarts that mask the problem; traffic routing on credential
+// state is /ready's job (opt-in knob), and write outcomes route nothing.
 func (s *Server) healthHandler(c *fiber.Ctx) error {
 	uptime := time.Since(startTime)
 	payload := fiber.Map{
@@ -468,6 +512,21 @@ func (s *Server) healthHandler(c *fiber.Ctx) error {
 	}
 	if s.storageStatus != nil {
 		if st := s.storageStatus(); len(st) > 0 {
+			// Only tiers the credential status reports get write outcomes:
+			// a tier entry needs its backend and credentials to make sense.
+			// The gauge reports every wired tier.
+			for tier, fn := range s.storageWriteHealth {
+				ts, ok := st[tier]
+				if !ok {
+					continue
+				}
+				wh := fn()
+				ts.LastWrite = wh.LastWrite
+				ts.ConsecutiveWriteFailures = wh.ConsecutiveFailures
+				ts.LastWriteOKAt = wh.LastOK
+				ts.LastWriteFailedAt = wh.LastFailed
+				st[tier] = ts
+			}
 			payload["storage"] = st
 		}
 	}
@@ -588,6 +647,7 @@ func (s *Server) metricsHandler(c *fiber.Ctx) error {
 	// rather than pushed, so an unsampled read would serve a stale snapshot
 	// (#809).
 	s.sampleDBStats()
+	s.sampleStorageWriteHealth()
 	m := metrics.Get()
 
 	// Check Accept header for format preference
@@ -607,6 +667,7 @@ func (s *Server) apiMetricsHandler(c *fiber.Ctx) error {
 	// rather than pushed, so an unsampled read would serve a stale snapshot
 	// (#809).
 	s.sampleDBStats()
+	s.sampleStorageWriteHealth()
 	m := metrics.Get()
 	snapshot := m.Snapshot()
 	snapshot["timestamp"] = time.Now().UTC().Format(time.RFC3339)
@@ -677,6 +738,7 @@ func (s *Server) queryPoolMetricsHandler(c *fiber.Ctx) error {
 	// rather than pushed, so an unsampled read would serve a stale snapshot
 	// (#809).
 	s.sampleDBStats()
+	s.sampleStorageWriteHealth()
 	m := metrics.Get()
 	snapshot := m.Snapshot()
 

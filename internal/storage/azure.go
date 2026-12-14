@@ -24,6 +24,9 @@ import (
 
 // AzureBlobBackend implements the Backend interface for Azure Blob Storage
 type AzureBlobBackend struct {
+	// writes records what the store answered writes, for /health (#2055).
+	writes writeOutcomes
+
 	client        *azblob.Client
 	containerName string
 	prefix        string // blob-name prefix within the container (validated, with trailing /)
@@ -341,12 +344,20 @@ func (b *AzureBlobBackend) writeReader(ctx context.Context, path string, reader 
 
 	blobClient := b.client.ServiceClient().NewContainerClient(b.containerName).NewBlockBlobClient(key)
 
+	// A failure of an unrewindable body (a peer fetch, a tiering pipe) is the
+	// caller's, not the store's (#2055).
+	seekable := isSeekable(reader)
+	attempt := b.writes.begin(ctx, seekable)
+	if !seekable {
+		reader = attempt.track(reader)
+	}
 	_, err = blobClient.UploadStream(ctx, reader, &azblob.UploadStreamOptions{
 		HTTPHeaders: &blob.HTTPHeaders{
 			BlobContentType: &contentType,
 		},
 		Metadata: azureMetadata(meta),
 	})
+	attempt.done(err)
 	if err != nil {
 		recordStorageError(ctx, err)
 		b.logger.Error().
@@ -390,6 +401,7 @@ func (b *AzureBlobBackend) WriteIfAbsent(ctx context.Context, path string, data 
 	}
 	contentType := "application/octet-stream"
 	blobClient := b.client.ServiceClient().NewContainerClient(b.containerName).NewBlockBlobClient(key)
+	attempt := b.writes.begin(ctx, true)
 	_, err = blobClient.UploadBuffer(ctx, data, &azblob.UploadBufferOptions{
 		HTTPHeaders: &blob.HTTPHeaders{BlobContentType: &contentType},
 		AccessConditions: &blob.AccessConditions{
@@ -398,11 +410,14 @@ func (b *AzureBlobBackend) WriteIfAbsent(ctx context.Context, path string, data 
 	})
 	if err != nil {
 		if bloberror.HasCode(err, bloberror.BlobAlreadyExists, bloberror.ConditionNotMet) {
+			attempt.done(nil) // the store answered: the blob exists
 			return false, nil
 		}
+		attempt.done(err)
 		recordStorageError(ctx, err)
 		return false, fmt.Errorf("failed to write to Azure Blob Storage: %w", err)
 	}
+	attempt.done(nil)
 	metrics.Get().IncStorageWrites()
 	metrics.Get().IncStorageWriteBytes(int64(len(data)))
 	return true, nil

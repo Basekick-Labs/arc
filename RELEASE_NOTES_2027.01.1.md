@@ -2,6 +2,26 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Fix: `/health` reports what the storage tiers answered this node's writes, so a store that refuses them no longer reads healthy ([#2055](https://github.com/Basekick-Labs/arc/issues/2055))
+
+**Who is affected:** anyone who watches `/health` to see whether storage works.
+
+Each tier's `state` in `/health` is a credential state: with static keys it reads `ok` for as long as the process runs. So when the store stopped answering, for example an S3 endpoint that went away, a revoked write permission or a full disk, `/health` stayed green while every flush failed and the rows waited in the WAL.
+
+Each tier entry under `storage` now also reports its writes:
+- `last_write`: `ok` or `failed`, the outcome of the most recent write to that tier's store.
+- `consecutive_write_failures`: failed writes since the last successful one.
+- `last_write_ok_at` and `last_write_failed_at`.
+
+They are absent until the tier has been written, so a node that never writes (a reader, a fresh start) shows none. A new gauge, `arc_storage_write_consecutive_failures{tier="hot"|"cold"}`, carries the count. Alert on it, for example `> 0` for a few minutes.
+
+**Report only.** `/health` still answers 200 with `status: ok`, because it is the liveness probe, and both Helm charts point liveness and startup probes at it. Restarting a pod does not fix a store that refuses writes. `/ready`, `/ready/write` and `/ready/read` do not read these fields.
+
+What counts as a failed write:
+- A write the store refused or did not answer. An expired deadline counts when the data was already in hand and the write had at least 5 seconds.
+- **Not counted:** the caller's own failures. These are a cancelled write (shutdown), a write whose deadline was spent before it started, and a body that failed or had the wrong length while streaming in, such as a peer fetch or an edge upload cut short.
+- **Not covered:** writes made by the compaction subprocess, which uses its own connection to the store, and server-side copies and moves. The fields carry no error text; the error is in the log.
+
 ## Fix: S3 queries use path-style addressing wherever writes do, for an IP endpoint or a bucket name with a dot ([#2058](https://github.com/Basekick-Labs/arc/issues/2058))
 
 **Who is affected:** S3 or S3-compatible storage with `s3_path_style = false` (the built-in default) whose endpoint host is an IP address, such as `http://10.0.0.5:9000`, or whose bucket name cannot be a DNS label: it contains a dot, has upper case, or is shorter than three characters. This holds whether the endpoint is configured or comes from `AWS_ENDPOINT_URL`.

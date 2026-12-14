@@ -25,6 +25,9 @@ const maxDirCacheEntries = 8192
 
 // LocalBackend implements the Backend interface for local filesystem storage
 type LocalBackend struct {
+	// writes records what the store answered writes, for /health (#2055).
+	writes writeOutcomes
+
 	basePath string
 	// basePath plus a trailing separator, precomputed so validatePath is one
 	// concatenation. Computed rather than assumed because a root of "/" is
@@ -93,12 +96,15 @@ func NewLocalBackend(basePath string, logger zerolog.Logger) (*LocalBackend, err
 }
 
 // Write writes data to the specified path with atomic write (write to temp, then rename)
-func (b *LocalBackend) Write(ctx context.Context, path string, data []byte) error {
+func (b *LocalBackend) Write(ctx context.Context, path string, data []byte) (retErr error) {
 	// Reject the key unless it names something inside the root
 	fullPath, err := b.validatePath(path)
 	if err != nil {
 		return fmt.Errorf("invalid path: %w", err)
 	}
+	// Past validation every failure is the disk's (#2055).
+	attempt := b.writes.begin(ctx, true)
+	defer func() { attempt.done(retErr) }()
 
 	dir := filepath.Dir(fullPath)
 	if err := b.ensureDir(dir); err != nil {
@@ -184,11 +190,15 @@ func (b *LocalBackend) Write(ctx context.Context, path string, data []byte) erro
 // with it (#1813) after the table's 000NN-<uuid>.metadata.json, which sort
 // first, so the directory is not empty either. A new caller writing into a directory that can be
 // empty needs the retry Write has.
-func (b *LocalBackend) WriteIfAbsent(ctx context.Context, path string, data []byte) (bool, error) {
+func (b *LocalBackend) WriteIfAbsent(ctx context.Context, path string, data []byte) (_ bool, retErr error) {
 	fullPath, err := b.validatePath(path)
 	if err != nil {
 		return false, fmt.Errorf("invalid path: %w", err)
 	}
+	// Past validation every failure is the disk's (#2055); a file already in
+	// place is an answer, not a failure.
+	attempt := b.writes.begin(ctx, true)
+	defer func() { attempt.done(retErr) }()
 	dir := filepath.Dir(fullPath)
 	if err := b.ensureDir(dir); err != nil {
 		return false, err
@@ -258,11 +268,17 @@ func partPath(fullPath string) string {
 // final path, and the directory is fsynced (local_durable.go). On a copy error
 // the staging file is left in place so the puller can resume from it; on an
 // fsync error it is removed (see below).
-func (b *LocalBackend) WriteReader(ctx context.Context, path string, reader io.Reader, size int64) error {
+func (b *LocalBackend) WriteReader(ctx context.Context, path string, reader io.Reader, size int64) (retErr error) {
 	fullPath, err := b.validatePath(path)
 	if err != nil {
 		return fmt.Errorf("invalid path: %w", err)
 	}
+	// Past validation a failure is the disk's, except a copy error that did
+	// not come from the staging file: a peer fetch or an edge upload cut
+	// short is the caller's (#2055). The body is not wrapped, so io.Copy
+	// keeps WriterTo/ReaderFrom.
+	attempt := b.writes.begin(ctx, isSeekable(reader))
+	defer func() { attempt.done(retErr) }()
 
 	dir := filepath.Dir(fullPath)
 	if err := b.ensureDir(dir); err != nil {
@@ -287,6 +303,9 @@ func (b *LocalBackend) WriteReader(ctx context.Context, path string, reader io.R
 	}
 
 	written, copyErr := io.Copy(stagingFile, reader)
+	if copyErr != nil && !diskError(copyErr, stagingPath) {
+		attempt.blameCaller()
+	}
 	var syncErr error
 	if copyErr == nil {
 		syncErr = syncFileFn(stagingFile)
@@ -642,7 +661,7 @@ func (b *LocalBackend) StatFile(ctx context.Context, path string) (int64, error)
 // must call WriteReader (or the coordinator renames the file externally).
 //
 // This satisfies AppendingBackend, which the puller type-asserts before calling.
-func (b *LocalBackend) AppendReader(ctx context.Context, path string, reader io.Reader, appendSize int64) error {
+func (b *LocalBackend) AppendReader(ctx context.Context, path string, reader io.Reader, appendSize int64) (retErr error) {
 	fullPath, err := b.validatePath(path)
 	if err != nil {
 		return fmt.Errorf("invalid path: %w", err)
@@ -654,9 +673,17 @@ func (b *LocalBackend) AppendReader(ctx context.Context, path string, reader io.
 		metrics.Get().IncStorageErrors()
 		return fmt.Errorf("failed to open staging file for append: %w", err)
 	}
+	// Recorded from here: a missing .part above is the caller's stale offset,
+	// and a copy error that did not come from the .part is the body's (a
+	// resumed peer fetch), the caller's too (#2055).
+	attempt := b.writes.begin(ctx, false)
+	defer func() { attempt.done(retErr) }()
 	// Close exactly once on every path, including a failed copy. Closing
 	// before promotion also makes close errors visible to the caller.
 	written, copyErr := io.Copy(file, reader)
+	if copyErr != nil && !diskError(copyErr, stagingPath) {
+		attempt.blameCaller()
+	}
 	promote := copyErr == nil && written == appendSize
 	var syncErr error
 	if promote {
