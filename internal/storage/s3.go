@@ -169,17 +169,10 @@ func NewS3Backend(cfg *S3Config, logger zerolog.Logger) (*S3Backend, error) {
 
 	// Custom endpoint for MinIO
 	var clientEndpoint string
-	if cfg.Endpoint != "" {
-		endpoint := cfg.Endpoint
-		// Ensure endpoint has protocol
-		if !strings.HasPrefix(endpoint, "http://") && !strings.HasPrefix(endpoint, "https://") {
-			if cfg.UseSSL {
-				endpoint = "https://" + endpoint
-			} else {
-				endpoint = "http://" + endpoint
-			}
-		}
-
+	// A written scheme wins; a bare host takes it from UseSSL. DuckDB's query
+	// secret follows the same rule (S3ClientEndpoint, #2039). A whitespace-only
+	// value is no endpoint, as it is for the query secret.
+	if endpoint := S3ClientEndpoint(cfg.Endpoint, cfg.UseSSL); endpoint != "" {
 		clientEndpoint = endpoint
 		s3Opts = append(s3Opts, func(o *s3.Options) {
 			o.BaseEndpoint = aws.String(endpoint)

@@ -100,14 +100,19 @@ local_path = "./data/arc"
 # S3/MinIO (when backend = "s3")
 #
 # NOTE: the values below are the MinIO/local-dev defaults. For real AWS S3 you
-# MUST set s3_use_ssl = true and s3_path_style = false, or every read fails with
-# "403 Forbidden / AccessDenied" (plaintext HTTP + path-style addressing against
-# s3.amazonaws.com). Arc's built-in defaults are already the AWS-correct ones —
-# it is this sample file that opts into MinIO.
+# MUST set s3_path_style = false, or every read fails with "403 Forbidden /
+# AccessDenied" (path-style addressing against s3.amazonaws.com). Arc's
+# built-in defaults are already the AWS-correct ones — it is this sample file
+# that opts into MinIO.
+#
+# s3_use_ssl applies only to an s3_endpoint written WITHOUT a scheme
+# ("minio:9000"). An endpoint written with one ("https://<acct>.r2.
+# cloudflarestorage.com", "http://minio:9000") is used with that scheme, and
+# an empty endpoint (AWS) always uses HTTPS — for writes and queries alike.
 s3_bucket = "arc-test"
 s3_region = "us-east-2"
 s3_endpoint = ""            # Empty for AWS, set for MinIO
-s3_use_ssl = false          # MinIO/dev. AWS S3: true
+s3_use_ssl = false          # MinIO/dev: a bare-host endpoint is plain HTTP
 s3_path_style = true        # MinIO/dev. AWS S3: false
 # Credentials via env: ARC_STORAGE_S3_ACCESS_KEY, ARC_STORAGE_S3_SECRET_KEY
 # On EKS with IRSA, leave both unset: Arc detects AWS_ROLE_ARN +
@@ -712,7 +717,7 @@ s3_region = "us-east-1"
 # s3_endpoint = "localhost:9000"
 # s3_access_key = "minioadmin"   # configured keys take precedence over the
 # s3_secret_key = "minioadmin"   # AWS chain, so these disable IRSA detection
-# s3_use_ssl = false
+# s3_use_ssl = false             # only for an endpoint written without http:// or https://
 # s3_path_style = true
 # Cold objects are written with no storage class set (S3 Standard) and read in
 # place; there is deliberately no storage-class key. Keep bucket lifecycle
@@ -853,7 +858,7 @@ local_path = "./data/backups"           # Directory for local backups; see the r
 # s3_prefix = "arc/backups"
 # s3_region = "us-east-1"
 # s3_endpoint = ""                       # set for MinIO/SeaweedFS
-# s3_use_ssl = true
+# s3_use_ssl = true                      # only for an endpoint written without http:// or https://
 # s3_path_style = false                  # required for MinIO
 # s3_access_key = ""                     # prefer ARC_BACKUP_TARGETS_AUDIT_S3_ACCESS_KEY
 # s3_secret_key = ""                     # prefer ARC_BACKUP_TARGETS_AUDIT_S3_SECRET_KEY

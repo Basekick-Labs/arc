@@ -71,7 +71,7 @@ storage:
     bucket: my-arc-bucket
     region: us-east-1
     endpoint: https://s3.us-east-1.amazonaws.com
-    useSSL: true
+    useSSL: true                           # ignored: the endpoint's https:// decides
     usePathStyle: false
     credentials:
       existingSecret: arc-s3-credentials   # must contain access-key, secret-key
@@ -100,7 +100,7 @@ storage:
     bucket: my-arc-bucket
     region: us-east-1
     endpoint: https://s3.us-east-1.amazonaws.com
-    useSSL: true
+    useSSL: true                           # ignored: the endpoint's https:// decides
     usePathStyle: false
     credentials:
       useIRSA: true                        # no static keys; use the pod IAM role

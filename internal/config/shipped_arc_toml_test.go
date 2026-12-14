@@ -49,8 +49,9 @@ func TestShippedArcTomlHasNoLiveColdTierConnectionValues(t *testing.T) {
 			"over the AWS credential chain, so they silently disable IRSA and instance-role detection")
 	}
 	if !cold.S3UseSSL {
-		t.Error("arc.toml sets tiered_storage.cold.s3_use_ssl = false; against real S3 that is " +
-			"plaintext HTTP and every read fails with AccessDenied")
+		t.Error("arc.toml sets tiered_storage.cold.s3_use_ssl = false; the built-in default is " +
+			"true, and false makes any cold endpoint an operator later sets without a scheme " +
+			"(\"host:port\") plain HTTP for writes and queries")
 	}
 	if cold.S3PathStyle {
 		t.Error("arc.toml sets tiered_storage.cold.s3_path_style = true; against real S3 that is " +

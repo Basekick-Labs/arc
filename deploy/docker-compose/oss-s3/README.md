@@ -57,6 +57,8 @@ AWS_SECRET_ACCESS_KEY=${SEAWEEDFS_SECRET_KEY:-arcadmin123} \
       ARC_STORAGE_S3_SECRET_KEY: "${AWS_SECRET_ACCESS_KEY}"
 ```
 
+An endpoint written with `https://` or `http://` is used with that scheme, for writes and queries; `ARC_STORAGE_S3_USE_SSL` only applies to an endpoint written without one (`host:port`).
+
 ## When to use this example
 
 - Testing the S3 code path locally before going to production

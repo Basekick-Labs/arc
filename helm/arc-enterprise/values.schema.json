@@ -213,7 +213,8 @@
               "type": "boolean"
             },
             "useSSL": {
-              "type": "boolean"
+              "type": "boolean",
+              "description": "HTTPS for an endpoint written without a scheme (host:port). An endpoint written with http:// or https:// uses that scheme, and an empty endpoint (AWS) uses HTTPS, for writes and queries alike."
             },
             "credentials": {
               "type": "object",
