@@ -2,6 +2,14 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Bug fixes
+
+### Compaction no longer skips partitions when a manifest disappears after listing ([#2041](https://github.com/Basekick-Labs/arc/issues/2041))
+
+A concurrent job can remove its manifest between listing the manifests and reading them. Arc now skips that missing object and continues with the remaining manifests. Transient read errors and a missing store still fail closed.
+
+Contributed by [@efegokdemir](https://github.com/efegokdemir) in [#2042](https://github.com/Basekick-Labs/arc/pull/2042).
+
 ## Fix: memory freed by DuckDB queries returns to the OS, instead of building up after each query ([#2032](https://github.com/Basekick-Labs/arc/issues/2032))
 
 **Who is affected:** Linux deployments, mostly small ones. Memory that DuckDB freed after a query stayed in the Arc process, and it grew with each heavy query. A long-lived 1 GiB instance gradually lost the headroom its budgets were sized for.
