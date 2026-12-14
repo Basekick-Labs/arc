@@ -122,6 +122,36 @@ func orUnset(v string) string {
 	return v
 }
 
+// resolveTargetCACertFile validates a backup target's or an edge-sync relay
+// target's s3_ca_cert_file (#2051) in place, with the rules
+// resolveS3CACertFiles applies to the storage tiers: the file must load, and
+// it is stored as an absolute path. These targets are written by the AWS SDK
+// only (no DuckDB secret), so each may name its own file. A value on a target
+// that is not s3/minio is ignored with a warning (appended to c.Warnings,
+// since the validators that call this return only an error) and blanked, as
+// for a tier.
+func (c *Config) resolveTargetCACertFile(key string, t *BackupTargetConfig) error {
+	t.S3CACertFile = strings.TrimSpace(t.S3CACertFile)
+	if t.S3CACertFile == "" {
+		return nil
+	}
+	if t.Type != "s3" && t.Type != "minio" {
+		c.Warnings = append(c.Warnings, LoadWarning{Key: key, Value: t.S3CACertFile,
+			Message: key + " has no effect: it applies only to an s3 or minio target"})
+		t.S3CACertFile = ""
+		return nil
+	}
+	abs, err := filepath.Abs(t.S3CACertFile)
+	if err != nil {
+		return fmt.Errorf("%s: %w", key, err)
+	}
+	if _, err := storage.LoadCACertPool(abs); err != nil {
+		return fmt.Errorf("%s: %w", key, err)
+	}
+	t.S3CACertFile = abs
+	return nil
+}
+
 // EffectiveS3CACertFile is the CA bundle DuckDB's S3 queries trust
 // (ca_cert_file), "" for the default trust store. resolveS3CACertFiles makes
 // it unambiguous: two active S3 tiers name the same file or neither does, and
