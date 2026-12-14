@@ -30,7 +30,9 @@ func TestFlightSQLServesOnTheAdoptedListener(t *testing.T) {
 
 	startBridgeTestServer(t, s)
 	require.Nil(t, s.prebound, "Listen keeps no reference to the listener it adopted")
-	require.Equal(t, port, s.flightLn.Addr().(*net.TCPAddr).Port, "the server serves on the reserved port")
+	// The very listener, not the same port bound again: a Listen that closed
+	// the reservation and rebound its port would reopen the race.
+	require.Same(t, reserved, s.flightLn.Listener, "the server serves on the reserved listener itself")
 	conn, err := net.DialTimeout("tcp", s.flightLn.Addr().String(), 5*time.Second)
 	require.NoError(t, err)
 	conn.Close()

@@ -104,7 +104,8 @@ type FlightSQLServer struct {
 	// prebound, when set before Listen, is the Flight SQL listener Listen
 	// adopts instead of binding config.Port. Tests only (#2067): a test that
 	// reserved a free port, closed it and bound it again later could lose
-	// it to a parallel test in between. Production never sets it.
+	// it to a parallel test in between. Production never sets it. Until
+	// Listen adopts it, closing it is the caller's job.
 	prebound net.Listener
 	// bridgeConns follows the bridge's connections, so the drain knows
 	// which still carry a request (see drainBridge).
@@ -294,10 +295,6 @@ func (s *FlightSQLServer) Listen() error {
 
 	bridgeLn, err := listenLoopback()
 	if err != nil {
-		if s.prebound != nil {
-			_ = s.prebound.Close()
-			s.prebound = nil
-		}
 		return fmt.Errorf("listen for internal Flight SQL query bridge: %w", err)
 	}
 	ln := s.prebound
