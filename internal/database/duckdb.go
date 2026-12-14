@@ -436,8 +436,11 @@ const (
 
 // s3SecretParams describes one DuckDB S3 secret to create.
 type s3SecretParams struct {
-	name      string // secret name (must be unique per credential set)
-	scope     string // s3://bucket/prefix/ this secret applies to; "" = unscoped
+	name  string // secret name (must be unique per credential set)
+	scope string // s3://bucket/prefix/ this secret applies to; "" = unscoped
+	// bucket is the tier's bucket. The secret is created before any query,
+	// so URL_STYLE is decided once per tier from it (#2058).
+	bucket    string
 	accessKey string
 	secretKey string
 	region    string
@@ -499,6 +502,7 @@ func primaryS3SecretParams(cfg *Config) s3SecretParams {
 	return s3SecretParams{
 		name:      arcS3PrimarySecretName,
 		scope:     s3SecretScope(cfg.S3Bucket, cfg.S3Prefix),
+		bucket:    cfg.S3Bucket,
 		accessKey: cfg.S3AccessKey,
 		secretKey: cfg.S3SecretKey,
 		region:    cfg.S3Region,
@@ -599,8 +603,12 @@ func buildS3SecretSQL(p s3SecretParams) (string, error) {
 		b.WriteString(escapeSQLString(stripped))
 		b.WriteString("'")
 	}
+	// The addressing the S3 backend's client uses for this bucket and
+	// endpoint (#2058): s3_path_style, or the SDK's own path-style fallback
+	// for an IP endpoint or a bucket that cannot be a host label, which
+	// DuckDB does not apply by itself.
 	urlStyle := "vhost"
-	if p.pathStyle {
+	if storage.S3UsesPathStyle(p.bucket, p.region, p.endpoint, p.useSSL, p.pathStyle) {
 		urlStyle = "path"
 	}
 	b.WriteString(",\n\tURL_STYLE '")
@@ -1639,6 +1647,7 @@ func (d *DuckDB) ConfigureS3(s3cfg *S3Config) error {
 	params := s3SecretParams{
 		name:      arcS3ColdSecretName,
 		scope:     s3SecretScope(s3cfg.Bucket, s3cfg.Prefix),
+		bucket:    s3cfg.Bucket,
 		accessKey: s3cfg.AccessKey,
 		secretKey: s3cfg.SecretKey,
 		region:    s3cfg.Region,

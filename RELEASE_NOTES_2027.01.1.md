@@ -2,6 +2,13 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Fix: S3 queries use path-style addressing wherever writes do, for an IP endpoint or a bucket name with a dot ([#2058](https://github.com/Basekick-Labs/arc/issues/2058))
+
+**Who is affected:** S3-compatible storage with `s3_path_style = false` (the built-in default) whose endpoint host is an IP address, such as `http://10.0.0.5:9000`, or whose bucket name cannot be a DNS label: it contains a dot, has upper case, or is shorter than three characters. This holds whether the endpoint is configured or comes from `AWS_ENDPOINT_URL`.
+
+The AWS SDK, which Arc uses for writes, quietly falls back to path-style addressing in those cases: `http://10.0.0.5:9000/arc/...`. The DuckDB secret queries use did not fall back, and sent every query to `http://arc.10.0.0.5:9000/...`. That address does not resolve, and for a dotted bucket over HTTPS it fails the certificate check. Ingest worked; every query failed.
+
+The query secret now asks the AWS SDK's own endpoint resolver how it addresses each tier's bucket, and uses the same style. The primary and cold tiers are decided separately, from their own bucket and endpoint. `s3_path_style = true`, the workaround, keeps working and is no longer needed for this.
 ## New: the enterprise Helm chart mounts a private CA bundle for S3 ([#2050](https://github.com/Basekick-Labs/arc/issues/2050))
 
 `storage.s3CaBundle` in the `arc-enterprise` chart names an existing Secret or ConfigMap holding a PEM CA bundle, and the key inside it (default `ca.crt`). Examples are a trust-manager Bundle target, or OpenShift's injected bundle with `key: ca-bundle.crt`.
@@ -49,7 +56,6 @@ Behaviour changes:
 Unchanged:
 - The configuration keeps the value as written. The cold tier's identity across a cluster, and the store-overlap checks, are built from it; every node must still be configured alike.
 - A GCS store reached through its S3-compatible API still needs its host in `s3_endpoint`: Arc's GCS handling keys off that setting.
-- With `s3_path_style = false`, an endpoint whose host is an IP address, or a bucket name with a dot, still splits: the AWS SDK falls back to path-style addressing and queries do not. This applies to a configured endpoint as well. Set `s3_path_style = true` ([#2058](https://github.com/Basekick-Labs/arc/issues/2058)).
 
 ## Fix: the S3 compose examples set the path-style variable Arc reads ([#2047](https://github.com/Basekick-Labs/arc/issues/2047))
 
