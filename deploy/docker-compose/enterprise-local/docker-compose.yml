@@ -24,7 +24,7 @@ x-arc-env: &arc-env
   # path). Required on every node; the value MUST be identical across
   # the cluster. Sourced from the .env file alongside this compose
   # file; generate via `openssl rand -hex 32`.
-  ARC_CLUSTER_SHARED_SECRET: "${ARC_CLUSTER_SHARED_SECRET}"
+  ARC_CLUSTER_SHARED_SECRET: "${ARC_CLUSTER_SHARED_SECRET:?export ARC_CLUSTER_SHARED_SECRET (openssl rand -hex 32)}"
   # Storage — local filesystem + peer replication.
   # Arc defaults storage.local_path to ./data/arc (resolves to /app/data/arc
   # inside the container), which already lives under the mounted volume.
