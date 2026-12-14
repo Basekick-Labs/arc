@@ -19,9 +19,14 @@ import (
 // profile whose credential setup is broken must not fail this where a backend
 // configured with static keys (which skips the credential chain) succeeds.
 // Nothing here dials: LoadDefaultConfig reads the environment and the shared
-// config files, and building the client resolves the base endpoint.
+// config files (the defaults mode is pinned, so "auto" cannot query IMDS),
+// and building the client resolves the base endpoint.
 func SDKS3Endpoint(ctx context.Context) (string, error) {
-	cfg, err := config.LoadDefaultConfig(ctx, config.WithCredentialsProvider(aws.AnonymousCredentials{}))
+	cfg, err := config.LoadDefaultConfig(ctx,
+		config.WithCredentialsProvider(aws.AnonymousCredentials{}),
+		// AWS_DEFAULTS_MODE=auto would ask IMDS for the region; the defaults
+		// mode does not change the endpoint, so this keeps the call offline.
+		config.WithDefaultsMode(aws.DefaultsModeStandard))
 	if err != nil {
 		return "", err
 	}

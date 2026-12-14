@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // hermeticSDKEndpointEnv points the SDK at a config file the test writes and
@@ -46,6 +47,7 @@ func TestSDKS3Endpoint(t *testing.T) {
 		want string
 	}{
 		{"none", nil, ""},
+		{"AWS_DEFAULTS_MODE=auto stays offline", map[string]string{"AWS_ENDPOINT_URL": "http://global:9000", "AWS_DEFAULTS_MODE": "auto"}, "http://global:9000"},
 		{"AWS_ENDPOINT_URL", map[string]string{"AWS_ENDPOINT_URL": "http://global:9000"}, "http://global:9000"},
 		{"_S3 wins over global", map[string]string{"AWS_ENDPOINT_URL": "http://global:9000", "AWS_ENDPOINT_URL_S3": "https://s3only:9443"}, "https://s3only:9443"},
 		{"profile endpoint_url", map[string]string{"AWS_PROFILE": "p"}, "http://profile-host:9000"},
@@ -59,10 +61,21 @@ func TestSDKS3Endpoint(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			hermeticSDKEndpointEnv(t, sdkEndpointConfig)
+			t.Setenv("AWS_DEFAULTS_MODE", "")
+			t.Setenv("AWS_EC2_METADATA_DISABLED", "") // let "auto" try IMDS if it would
 			for k, v := range c.env {
 				t.Setenv(k, v)
 			}
-			got, err := SDKS3Endpoint(context.Background())
+			// Production has the variables unset, not set to "": the s3
+			// package treats the two differently.
+			for _, k := range []string{"AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3", "AWS_DEFAULTS_MODE", "AWS_EC2_METADATA_DISABLED"} {
+				if c.env[k] == "" {
+					os.Unsetenv(k)
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			got, err := SDKS3Endpoint(ctx)
 			if err != nil || got != c.want {
 				t.Fatalf("SDKS3Endpoint = %q, %v; want %q", got, err, c.want)
 			}

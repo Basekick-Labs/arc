@@ -280,8 +280,9 @@ const duckdbS3EndpointEnv = "DUCKDB_S3_ENDPOINT"
 // sdkS3Endpoint is storage.SDKS3Endpoint; a variable so tests stay hermetic.
 var sdkS3Endpoint = storage.SDKS3Endpoint
 
-// sdkEndpointTimeout bounds the SDK's endpoint resolution. It reads only the
-// environment and the shared config files today; the bound keeps it that way.
+// sdkEndpointTimeout bounds the SDK's endpoint resolution, which reads only
+// the environment and the shared config files (storage.SDKS3Endpoint pins the
+// defaults mode so "auto" cannot query IMDS); the bound is a backstop.
 const sdkEndpointTimeout = 5 * time.Second
 
 // resolveQueryS3Endpoint is the endpoint DuckDB's S3 secret uses for a tier
