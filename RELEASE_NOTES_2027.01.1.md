@@ -4,9 +4,9 @@
 
 ## Fix: a compaction manifest removed while recovery parks it no longer marks the cycle failed ([#2044](https://github.com/Basekick-Labs/arc/issues/2044))
 
-**Who is affected:** clusters on shared object storage, and any deployment where an operator removes compaction manifests by hand.
+**Who is affected:** clusters on shared object storage during a compactor handoff, and any deployment where an operator removes compaction manifests by hand.
 
-Compaction recovery parks a crash-recovery manifest it cannot use under a `.quarantined` name: one whose body does not decode, or one that names an output key no backend can address. Parking reads the manifest again to copy it. If something else removed the manifest between recovery's first read and that copy (another node's recovery or job, or an operator), the copy failed with "not found". Recovery then logged `Failed to park unparseable manifest` at Error and reported the cycle `status=failed` with a discovery failure, for a manifest that was already out of the work set.
+Compaction recovery parks a crash-recovery manifest it cannot use under a `.quarantined` name: one whose body does not decode, or one that names an output key no backend can address. Parking reads the manifest again to copy it. If something else removed the manifest between recovery's first read and that copy (another node's recovery or job, or an operator), the copy failed with "not found". Recovery then logged `Failed to park unparseable manifest` (or, for an unusable output key, `Failed to recover manifest; retaining recovery state`) at Error and reported the cycle `status=failed` with a discovery failure, for a manifest that was already out of the work set.
 
 Now a manifest that is gone at that point is treated as done: no error, no park counted in `arc_compaction_manifests_parked_unparseable_total` or `arc_storage_invalid_path_quarantined_total`, and not counted as recovered. Any other failure of that read still fails the park and keeps the manifest for the next cycle, as before.
 

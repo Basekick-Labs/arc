@@ -113,6 +113,12 @@ func TestRecoveryUnusableOutputManifestVanishedBeforeParkIsNotAFailure(t *testin
 	if got := quarantineCount() - before; got != 0 {
 		t.Errorf("quarantine counter moved by %d for a manifest that was never parked", got)
 	}
+	if p := parkedFiles(t, b.Backend, ctx); len(p) != 0 {
+		t.Errorf("parked files %v, want none", p)
+	}
+	if ok, _ := b.Backend.Exists(ctx, input); !ok {
+		t.Error("the manifest's input was removed")
+	}
 }
 
 // Any other failure of the park's read still fails, and keeps the manifest

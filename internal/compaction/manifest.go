@@ -380,7 +380,10 @@ func (m *ManifestManager) recoverOrphanedManifestsWithHooks(ctx context.Context,
 			if !scope.matchesPath(path) {
 				continue
 			}
-			if parkErr := m.parkUnparseableManifest(ctx, path, err); parkErr != nil && !errors.Is(parkErr, errManifestGone) {
+			parkErr := m.parkUnparseableManifest(ctx, path, err)
+			if errors.Is(parkErr, errManifestGone) {
+				m.logger.Debug().Str("manifest", path).Msg("Compaction manifest was removed before it could be parked; nothing to do")
+			} else if parkErr != nil {
 				if ctx.Err() != nil {
 					return recovered, errors.Join(recoveryErr, parkErr, ctx.Err())
 				}
@@ -682,15 +685,6 @@ func quarantinePathFor(manifestPath string) (string, error) {
 	return parked, nil
 }
 
-// quarantineManifest parks a manifest whose contents name a permanently
-// unusable storage key, so recovery stops retrying work that cannot succeed
-// (#747) without discarding the record of what the manifest described. The
-// copy-then-delete mechanics and their ordering live in parkManifestCopy.
-//
-// A failure here returns an error, which keeps the manifest for the next cycle.
-// That is right for the transient case (the backend is down). The one way it
-// could loop forever, the parked name being too long to be a valid key itself,
-// is removed by quarantinePathFor falling back to a hashed name.
 // discardPartialOutput handles an output whose stored size disagrees with the
 // manifest: a partial upload. The output and the manifest both go, so the next
 // cycle rediscovers the inputs and redoes the job from scratch.
@@ -790,6 +784,17 @@ func (m *ManifestManager) missingInputs(ctx context.Context, manifest *Manifest)
 	return missing, nil
 }
 
+// quarantineManifest parks a manifest whose contents name a permanently
+// unusable storage key, so recovery stops retrying work that cannot succeed
+// (#747) without discarding the record of what the manifest described. The
+// copy-then-delete mechanics and their ordering live in parkManifestCopy.
+//
+// A failure here returns an error, which keeps the manifest for the next cycle.
+// errManifestGone is not a failure: the manifest was already removed, and the
+// recovery loop treats it as done (#2044).
+// That is right for the transient case (the backend is down). The one way it
+// could loop forever, the parked name being too long to be a valid key itself,
+// is removed by quarantinePathFor falling back to a hashed name.
 func (m *ManifestManager) quarantineManifest(ctx context.Context, manifestPath, badKey string, cause error) error {
 	parkedPath, err := quarantinePathFor(manifestPath)
 	if err != nil {
@@ -831,11 +836,14 @@ func (m *ManifestManager) quarantineManifest(ctx context.Context, manifestPath, 
 }
 
 // errManifestGone is parkManifestCopy finding the manifest already removed
-// when it reads it to make the copy: another node's recovery or job, or an
-// operator, took it out of the work set between recovery's first read and
-// this one (#2044). Nothing was parked and nothing needs to be. The park
-// functions return it before counting or logging a park, and the recovery
-// loop treats it as done: not an error, not a recovery.
+// when it reads it to make the copy: another node's recovery or job (during a
+// compactor handoff), or an operator, took it out of the work set between
+// recovery's first read and this one (#2044). Nothing was parked and nothing
+// needs to be. The park functions return it before counting or logging a
+// park, and the recovery loop treats it as done: not an error, not a
+// recovery. It is safe even if the read's not-found were wrong: this path
+// writes and deletes nothing, so a manifest that still exists is listed and
+// parked by the next cycle.
 var errManifestGone = errors.New("compaction manifest removed before it could be parked")
 
 // parkManifestCopy is the copy-then-delete that moves a manifest out of the
