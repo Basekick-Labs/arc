@@ -62,7 +62,6 @@ The AWS SDK, which Arc uses for writes, quietly falls back to path-style address
 - With a dotted bucket, queries failed to resolve the host (a custom endpoint), failed the certificate check (AWS), or, over plain HTTP on a local SeaweedFS, quietly returned no rows.
 
 The query secret now asks the AWS SDK's own endpoint resolver how it addresses each tier's bucket, and uses the same style. Arc logs an Info line at startup when a tier's queries use path-style although `s3_path_style` is false. The primary and cold tiers are decided separately, from their own bucket and endpoint. `s3_path_style = true`, the workaround, keeps working and is no longer needed for this.
-The query secret now asks the AWS SDK's own endpoint resolver how it addresses each tier's bucket, and uses the same style. The primary and cold tiers are decided separately, from their own bucket and endpoint. `s3_path_style = true`, the workaround, keeps working and is no longer needed for this.
 
 ## New: the enterprise Helm chart mounts a private CA bundle for S3 ([#2050](https://github.com/Basekick-Labs/arc/issues/2050))
 
