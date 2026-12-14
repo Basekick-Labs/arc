@@ -53,6 +53,16 @@ func caDir(t *testing.T) string {
 			t.Fatal(err)
 		}
 	}
+	if err := os.Symlink("ca.pem", filepath.Join(dir, "link.pem")); err != nil {
+		t.Fatal(err)
+	}
+	ca, err := os.ReadFile(filepath.Join(dir, "ca.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "copy.pem"), ca, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	// Resolve symlinks (macOS /var -> /private/var) so expected absolute
 	// paths match filepath.Abs run from inside the directory.
 	real, err := filepath.EvalSymlinks(dir)
@@ -198,6 +208,8 @@ func TestS3CACertFile_TwoS3TiersMustAgree(t *testing.T) {
 		refuse              bool
 	}{
 		{"same file, two spellings", "./ca.pem", abs, false},
+		{"same file through a symlink", "ca.pem", "link.pem", false},
+		{"identical contents, different files", "ca.pem", "copy.pem", true},
 		{"both empty", "", "", false},
 		{"different files", "ca.pem", "ca.pem.bak", true},
 		{"sibling name", "ca.pem.bak", "ca.pem", true},

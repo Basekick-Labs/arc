@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -74,6 +75,12 @@ func (c *Config) resolveS3CACertFiles() ([]LoadWarning, error) {
 	}
 
 	p, k := c.Storage.S3CACertFile, c.TieredStorage.Cold.S3CACertFile
+	if primaryS3 && coldS3 && p != k && sameFile(p, k) {
+		// Two spellings of one file (a symlink): DuckDB is given the
+		// primary's, and both clients read the same bytes.
+		c.TieredStorage.Cold.S3CACertFile = p
+		k = p
+	}
 	if primaryS3 && coldS3 && p != k {
 		// No quotes: the log sanitiser masks quoted spans, and the operator
 		// needs to see both paths.
@@ -96,6 +103,16 @@ func (c *Config) resolveS3CACertFiles() ([]LoadWarning, error) {
 				"GCS queries will trust only the roots in this file. Include the system bundle in it, or GCS queries fail certificate verification"})
 	}
 	return warnings, nil
+}
+
+// sameFile reports whether two non-empty paths name one file.
+func sameFile(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	ia, errA := os.Stat(a)
+	ib, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(ia, ib)
 }
 
 func orUnset(v string) string {
