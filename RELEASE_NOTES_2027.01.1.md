@@ -2,6 +2,11 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Docs: `arc.toml` no longer claims path-style S3 addressing fails on AWS ([#2057](https://github.com/Basekick-Labs/arc/issues/2057))
+
+The shipped `arc.toml` said that real AWS S3 needs `s3_path_style = false`, "or every read fails with 403 Forbidden / AccessDenied". Tested against a new AWS bucket (us-east-2), path-style writes and queries both work, with no endpoint and with an explicit regional endpoint. They also work with `s3_use_ssl = false` on a build from before #2039's fix.
+
+The comment now says what holds: AWS recommends virtual-hosted style and treats path-style as legacy, so set `s3_path_style = false` for AWS. That is Arc's built-in default; the sample file sets `true` for MinIO and SeaweedFS.
 ## Fix: with `AWS_ENDPOINT_URL` and no `s3_endpoint`, queries read the store that writes go to ([#2046](https://github.com/Basekick-Labs/arc/issues/2046))
 
 **Who is affected:** an S3-compatible primary or cold tier whose endpoint comes from the AWS environment rather than from Arc's key. That means `storage.s3_endpoint` (or `tiered_storage.cold.s3_endpoint`) is empty, and one of these names the store:

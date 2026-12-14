@@ -54,8 +54,9 @@ func TestShippedArcTomlHasNoLiveColdTierConnectionValues(t *testing.T) {
 			"(\"host:port\") plain HTTP for writes and queries")
 	}
 	if cold.S3PathStyle {
-		t.Error("arc.toml sets tiered_storage.cold.s3_path_style = true; against real S3 that is " +
-			"path-style addressing and every read fails with AccessDenied")
+		t.Error("arc.toml sets tiered_storage.cold.s3_path_style = true; the built-in default is " +
+			"false (virtual-hosted style, which AWS recommends over legacy path-style), and a cold tier on AWS should not " +
+			"inherit the sample file's MinIO setting")
 	}
 	if cold.S3Bucket != "" {
 		t.Errorf("arc.toml sets tiered_storage.cold.s3_bucket = %q; the built-in default is empty "+

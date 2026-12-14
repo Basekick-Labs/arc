@@ -99,11 +99,11 @@ local_path = "./data/arc"
 
 # S3/MinIO (when backend = "s3")
 #
-# NOTE: the values below are the MinIO/local-dev defaults. For real AWS S3 you
-# MUST set s3_path_style = false, or every read fails with "403 Forbidden /
-# AccessDenied" (path-style addressing against s3.amazonaws.com). Arc's
-# built-in defaults are already the AWS-correct ones — it is this sample file
-# that opts into MinIO.
+# NOTE: the values below are the MinIO/local-dev defaults. For real AWS S3 set
+# s3_path_style = false: AWS recommends virtual-hosted style and treats
+# path-style as legacy, though it still serves path-style requests. Arc's
+# built-in default is already false; it is this sample file that opts into
+# path-style for MinIO and SeaweedFS, which need it.
 #
 # s3_use_ssl applies only to an s3_endpoint written WITHOUT a scheme
 # ("minio:9000"). An endpoint written with one ("https://<acct>.r2.
