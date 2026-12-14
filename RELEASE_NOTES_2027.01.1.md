@@ -6,7 +6,7 @@
 
 **Who needs it:** a backup target or an edge-sync relay bucket on an S3-compatible store whose TLS certificate comes from a private CA.
 
-These used to trust such a store only through the process-wide `AWS_CA_BUNDLE`.
+These used to trust such a store only through the process-wide `AWS_CA_BUNDLE` or the system trust store.
 
 The key is available on:
 - each S3 backup target: `[backup.targets.<name>] s3_ca_cert_file` (`ARC_BACKUP_TARGETS_<NAME>_S3_CA_CERT_FILE`);
@@ -18,6 +18,9 @@ How it is checked, and how it differs from the storage keys:
 - **Same checks at startup.** The file must exist and contain only PEM `CERTIFICATE` blocks that parse, or the boot is refused, naming the key. A key on a target that is not `s3` or `minio` is ignored with a warning.
 - **No same-file rule.** These targets are written by the AWS SDK alone, with no query-engine secret, so each target can name its own bundle. The primary and cold tiers' same-file rule does not apply.
 - **Validated only when the feature is on**, like the other target fields: `backup.enabled` for backup targets, and `relay.enabled` for each relay side.
+- **A relative path** resolves against Arc's working directory.
+- **Restart after changing the bundle.** Arc loads it when it starts, so a CA rotation on the store breaks backups or the relay until then.
+- **Without a key**, an endpoint signed by an unknown CA now logs a warning at startup that names `s3_ca_cert_file`, instead of "may need to create it". This applies to every S3 store.
 - **Restoring `arc.toml` from a backup does not restore the bundle.** Put it in place on a new host first, or the next start is refused.
 - **On Kubernetes**, a target can point at the bundle the enterprise chart mounts with `storage.s3CaBundle` (`/etc/arc/s3-ca/<key>`, [#2050](https://github.com/Basekick-Labs/arc/issues/2050)).
 

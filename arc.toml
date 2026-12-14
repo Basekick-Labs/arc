@@ -124,8 +124,8 @@ s3_path_style = true        # MinIO/dev. AWS S3: false
 # S3 cold tier too, both s3_ca_cert_file keys must name the same file. Arc
 # validates it at startup; restart after changing it. A relative path is
 # relative to Arc's working directory. Backup targets and the edge-sync relay
-# take their own s3_ca_cert_file (#2051); AWS_CA_BUNDLE still applies to AWS
-# credential calls.
+# take their own s3_ca_cert_file (#2051). AWS_CA_BUNDLE still applies to any
+# S3 store without one, and to AWS credential calls and Glue.
 # s3_ca_cert_file = "/etc/arc/s3-ca.pem"
 # Credentials via env: ARC_STORAGE_S3_ACCESS_KEY, ARC_STORAGE_S3_SECRET_KEY
 # On EKS with IRSA, leave both unset: Arc detects AWS_ROLE_ARN +
@@ -609,7 +609,7 @@ enabled = false
 # type = "s3"
 # s3_bucket = "arc-relay"
 # s3_prefix = "fleet-a/"
-# s3_ca_cert_file = ""        # a private CA: a PEM bundle this side trusts (#2051)
+# s3_ca_cert_file = ""        # a private CA: a PEM bundle this side trusts (#2051); restart after changing it
 #
 # [edge_sync.import.relay]
 # enabled = false
@@ -877,7 +877,7 @@ local_path = "./data/backups"           # Directory for local backups; see the r
 # s3_endpoint = ""                       # set for MinIO/SeaweedFS
 # s3_use_ssl = true                      # only for an endpoint written without http:// or https://
 # s3_path_style = false                  # true for MinIO/SeaweedFS
-# s3_ca_cert_file = ""                   # a private CA: a PEM bundle this target trusts (#2051)
+# s3_ca_cert_file = ""                   # a private CA: a PEM bundle this target trusts (#2051); restart after changing it
 # s3_access_key = ""                     # prefer ARC_BACKUP_TARGETS_AUDIT_S3_ACCESS_KEY
 # s3_secret_key = ""                     # prefer ARC_BACKUP_TARGETS_AUDIT_S3_SECRET_KEY
 #

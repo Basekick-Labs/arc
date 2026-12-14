@@ -42,6 +42,21 @@ func TestBackupTargetS3CACertFile(t *testing.T) {
 	}
 }
 
+// type minio takes the key like s3.
+func TestBackupTargetS3CACertFileOnMinioTarget(t *testing.T) {
+	dir := caDir(t)
+	backupTargetEnv(t, "s3")
+	t.Setenv("ARC_BACKUP_TARGETS_AUDIT_TYPE", "minio")
+	t.Setenv("ARC_BACKUP_TARGETS_AUDIT_S3_CA_CERT_FILE", "ca.pem")
+	cfg, err := loadIn(t, dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := cfg.Backup.Targets["audit"].S3CACertFile, filepath.Join(dir, "ca.pem"); got != want {
+		t.Fatalf("minio target S3CACertFile = %q, want %q", got, want)
+	}
+}
+
 func TestBackupTargetS3CACertFileRefusedWhenUnusable(t *testing.T) {
 	dir := caDir(t)
 	backupTargetEnv(t, "s3")
@@ -104,6 +119,12 @@ func TestEdgeSyncRelayS3CACertFile(t *testing.T) {
 	if _, err := loadIn(t, dir, ""); err == nil || !strings.Contains(err.Error(), "edge_sync.import.relay.s3_ca_cert_file") {
 		t.Errorf("missing import-relay bundle: err = %v, want a refusal naming the key", err)
 	}
+	t.Setenv("ARC_EDGE_SYNC_IMPORT_RELAY_S3_CA_CERT_FILE", "ca.pem.bak")
+	t.Setenv("ARC_EDGE_SYNC_SPOKE_RELAY_S3_CA_CERT_FILE", "missing.pem")
+	if _, err := loadIn(t, dir, ""); err == nil || !strings.Contains(err.Error(), "edge_sync.spoke.relay.s3_ca_cert_file") {
+		t.Errorf("missing spoke-relay bundle: err = %v, want a refusal naming the key", err)
+	}
+	t.Setenv("ARC_EDGE_SYNC_SPOKE_RELAY_S3_CA_CERT_FILE", "ca.pem")
 
 	// A disabled side is not validated, as for its other fields.
 	t.Setenv("ARC_EDGE_SYNC_IMPORT_RELAY_ENABLED", "false")

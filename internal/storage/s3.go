@@ -273,11 +273,17 @@ func NewS3Backend(cfg *S3Config, logger zerolog.Logger) (*S3Backend, error) {
 		switch {
 		case cfg.CACertFile != "" && errors.As(err, &unknownCA):
 			log.Error().Err(err).Str("bucket", cfg.Bucket).Str("ca_cert_file", cfg.CACertFile).
-				Msg("S3 endpoint's certificate is not signed by a CA in the configured s3_ca_cert_file (named in ca_cert_file); every operation on this store will fail")
+				Msg("S3 endpoint's certificate is not signed by a CA in the configured s3_ca_cert_file bundle; every operation on this store will fail")
 		case cfg.CACertFile != "" && errors.As(err, &certErr):
 			// Hostname mismatch, expiry: not the bundle's fault.
 			log.Error().Err(err).Str("bucket", cfg.Bucket).
 				Msg("S3 endpoint's certificate failed verification; every operation on this store will fail")
+		case errors.As(err, &unknownCA):
+			// No bundle configured and a private CA: the bucket check is not
+			// the problem, trust is. Point at the setting that fixes it
+			// (#2051); a Warn, as for any other startup probe failure.
+			log.Warn().Err(err).Str("bucket", cfg.Bucket).
+				Msg("S3 endpoint's certificate is signed by a CA this host does not trust: set this store's s3_ca_cert_file to the CA bundle (or AWS_CA_BUNDLE); every operation on it will fail until then")
 		default:
 			log.Warn().Err(err).Str("bucket", cfg.Bucket).Msg("Could not verify bucket exists (may need to create it)")
 		}
