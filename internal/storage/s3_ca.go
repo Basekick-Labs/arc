@@ -13,15 +13,17 @@ import (
 )
 
 // LoadCACertPool reads a PEM CA bundle for an S3 store (storage.s3_ca_cert_file,
-// tiered_storage.cold.s3_ca_cert_file, #2045) into a fresh pool.
+// tiered_storage.cold.s3_ca_cert_file, #2045; a backup or edge-sync relay
+// target's s3_ca_cert_file, #2051) into a fresh pool.
 //
 // The file is the complete set of roots the store's clients trust: the pool
 // does not start from the system roots, as neither AWS_CA_BUNDLE nor DuckDB's
-// ca_cert_file does. DuckDB reads the same file, so the check is strict where
-// Go would be lenient: every block must be a CERTIFICATE that parses. Go's
-// AppendCertsFromPEM skips a block it cannot parse and other block types
-// (TRUSTED CERTIFICATE) while OpenSSL may load them, and the two clients would
-// then trust different roots.
+// ca_cert_file does. For the storage tiers DuckDB reads the same file, so the
+// check is strict where Go would be lenient: every block must be a
+// CERTIFICATE that parses. Go's AppendCertsFromPEM skips a block it cannot
+// parse and other block types (TRUSTED CERTIFICATE) while OpenSSL may load
+// them, and the two clients would then trust different roots. Backup and
+// relay targets (SDK only) take the same rule, so one bundle works for both.
 //
 // os.Stat, not Lstat: a Kubernetes secret mount is a symlink.
 func LoadCACertPool(path string) (*x509.CertPool, error) {

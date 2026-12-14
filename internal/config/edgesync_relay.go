@@ -34,6 +34,10 @@ func (c *Config) validateEdgeSyncRelay() error {
 		if err := c.checkRelayTarget(k, s.Relay.Target); err != nil {
 			return err
 		}
+		// s is a copy of c.EdgeSync.Spoke: resolve on the config itself (#2051).
+		if err := c.resolveTargetCACertFile(k+".s3_ca_cert_file", &c.EdgeSync.Spoke.Relay.Target); err != nil {
+			return err
+		}
 	}
 	if h := c.EdgeSync.Import.Relay; h.Enabled {
 		const k = "edge_sync.import.relay"
@@ -47,6 +51,10 @@ func (c *Config) validateEdgeSyncRelay() error {
 			return fmt.Errorf("edge_sync.import.max_files must be >= 0 (got %d); 0 means \"use the default\"", c.EdgeSync.Import.MaxFiles)
 		}
 		if err := c.checkRelayTarget(k, h.Target); err != nil {
+			return err
+		}
+		// h is a copy of c.EdgeSync.Import.Relay: resolve on the config itself (#2051).
+		if err := c.resolveTargetCACertFile(k+".s3_ca_cert_file", &c.EdgeSync.Import.Relay.Target); err != nil {
 			return err
 		}
 		if err := c.checkRelayStagingDir(k, h.StagingDir); err != nil {

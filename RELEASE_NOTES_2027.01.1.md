@@ -2,6 +2,28 @@
 
 > **Status:** Planned — January 2027 release.
 
+## New: `s3_ca_cert_file` for backup targets and the edge-sync relay ([#2051](https://github.com/Basekick-Labs/arc/issues/2051))
+
+**Who needs it:** a backup target or an edge-sync relay bucket on an S3-compatible store whose TLS certificate comes from a private CA.
+
+These used to trust such a store only through the process-wide `AWS_CA_BUNDLE` or the system trust store.
+
+The key is available on:
+- each S3 backup target: `[backup.targets.<name>] s3_ca_cert_file` (`ARC_BACKUP_TARGETS_<NAME>_S3_CA_CERT_FILE`);
+- both relay sides: `[edge_sync.spoke.relay]` and `[edge_sync.import.relay]` (`ARC_EDGE_SYNC_SPOKE_RELAY_S3_CA_CERT_FILE`, `ARC_EDGE_SYNC_IMPORT_RELAY_S3_CA_CERT_FILE`).
+
+It names a PEM bundle that the target's S3 client trusts in place of the system trust store and `AWS_CA_BUNDLE`, as `storage.s3_ca_cert_file` does for primary storage ([#2045](https://github.com/Basekick-Labs/arc/issues/2045)).
+
+How it is checked, and how it differs from the storage keys:
+- **Same checks at startup.** The file must exist and contain only PEM `CERTIFICATE` blocks that parse, or the boot is refused, naming the key. A key on a target that is not `s3` or `minio` is ignored with a warning.
+- **No same-file rule.** These targets are written by the AWS SDK alone, with no query-engine secret, so each target can name its own bundle. The primary and cold tiers' same-file rule does not apply.
+- **Validated only when the feature is on**, like the other target fields: `backup.enabled` for backup targets, and `relay.enabled` for each relay side.
+- **A relative path** resolves against Arc's working directory.
+- **Restart after changing the bundle.** Arc loads it when it starts, so a CA rotation on the store breaks backups or the relay until then.
+- **Without a key**, an endpoint signed by an unknown CA now logs a warning at startup that names `s3_ca_cert_file`, instead of "may need to create it". This applies to every S3 store.
+- **Restoring `arc.toml` from a backup does not restore the bundle.** Put it in place on a new host first, or the next start is refused.
+- **On Kubernetes**, a target can point at the bundle the enterprise chart mounts with `storage.s3CaBundle` (`/etc/arc/s3-ca/<key>`, [#2050](https://github.com/Basekick-Labs/arc/issues/2050)).
+
 ## Fix: the enterprise-shared compose stack passes `ARC_CLUSTER_SHARED_SECRET` to its nodes ([#2056](https://github.com/Basekick-Labs/arc/issues/2056))
 
 **Who is affected:** anyone starting `deploy/docker-compose/enterprise-shared` as its README says: export `ARC_LICENSE_KEY` and `ARC_CLUSTER_SHARED_SECRET`, then `docker compose up -d`.
@@ -9,6 +31,7 @@
 The base `docker-compose.yml` never passed the secret to the containers; only the smoke-test override did. Cluster mode refuses to start without it, so every Arc node exited with `cluster.enabled requires ARC_CLUSTER_SHARED_SECRET to be set` and restarted in a loop.
 
 The base file now passes it to every Arc service. `docker compose up` stops with an error naming the variable when it is not exported, rather than starting nodes that cannot run. `enterprise-local` already passed it and now checks it the same way.
+
 ## Fix: `/health` reports what the storage tiers answered this node's writes, so a store that refuses them no longer reads healthy ([#2055](https://github.com/Basekick-Labs/arc/issues/2055))
 
 **Who is affected:** anyone who watches `/health` to see whether storage works.
@@ -39,7 +62,7 @@ The AWS SDK, which Arc uses for writes, quietly falls back to path-style address
 - With a dotted bucket, queries failed to resolve the host (a custom endpoint), failed the certificate check (AWS), or, over plain HTTP on a local SeaweedFS, quietly returned no rows.
 
 The query secret now asks the AWS SDK's own endpoint resolver how it addresses each tier's bucket, and uses the same style. Arc logs an Info line at startup when a tier's queries use path-style although `s3_path_style` is false. The primary and cold tiers are decided separately, from their own bucket and endpoint. `s3_path_style = true`, the workaround, keeps working and is no longer needed for this.
-The query secret now asks the AWS SDK's own endpoint resolver how it addresses each tier's bucket, and uses the same style. The primary and cold tiers are decided separately, from their own bucket and endpoint. `s3_path_style = true`, the workaround, keeps working and is no longer needed for this.
+
 ## New: the enterprise Helm chart mounts a private CA bundle for S3 ([#2050](https://github.com/Basekick-Labs/arc/issues/2050))
 
 `storage.s3CaBundle` in the `arc-enterprise` chart names an existing Secret or ConfigMap holding a PEM CA bundle, and the key inside it (default `ca.crt`). Examples are a trust-manager Bundle target, or OpenShift's injected bundle with `key: ca-bundle.crt`.
@@ -139,9 +162,7 @@ The file needs no `allowed_directories` entry in the query sandbox. **Restart af
 - The writers load it once.
 - DuckDB keeps reading the file it resolved at startup. With a Kubernetes secret volume mounted as a directory, an update makes S3 queries fail until the pod restarts. The enterprise Helm chart mounts it as a single file, which avoids this ([#2050](https://github.com/Basekick-Labs/arc/issues/2050), above).
 
-Unchanged, and still on `AWS_CA_BUNDLE` and the system trust store:
-- Backup targets and the edge-sync relay ([#2051](https://github.com/Basekick-Labs/arc/issues/2051)).
-- AWS credential calls (STS, SSO) and Glue, which go to AWS rather than to the store.
+Backup targets and the edge-sync relay take their own `s3_ca_cert_file` ([#2051](https://github.com/Basekick-Labs/arc/issues/2051), above). AWS credential calls (STS, SSO) and Glue go to AWS rather than to the store, so they stay on `AWS_CA_BUNDLE` and the system trust store.
 
 The enterprise Helm chart mounts it with `storage.s3CaBundle` ([#2050](https://github.com/Basekick-Labs/arc/issues/2050), above).
 

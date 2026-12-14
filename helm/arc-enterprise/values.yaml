@@ -186,7 +186,8 @@ storage:
   # the same file, so the chart sets both. Mounted as a single file, which
   # updates only when a container restarts: after changing the bundle, roll
   # every pod (kubectl rollout restart statefulset ...). An Arc image older
-  # than 27.01.1 ignores it.
+  # than 27.01.1 ignores it. A backup or edge-sync relay target set through
+  # extraEnv can name the same mounted file in its own s3_ca_cert_file.
   s3CaBundle:
     existingSecret: ""
     existingConfigMap: ""          # e.g. a trust-manager Bundle target

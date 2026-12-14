@@ -92,6 +92,11 @@ type BackupTargetConfig struct {
 	S3UseSSL    bool
 	S3PathStyle bool
 	S3Prefix    string
+	// S3CACertFile is <target>.s3_ca_cert_file (#2051): a PEM bundle, the
+	// only roots this target's S3 client trusts (as storage.s3_ca_cert_file
+	// is for primary storage). Absolute after Load; "" when unset or the
+	// target is not s3/minio.
+	S3CACertFile string
 
 	AzureContainer          string
 	AzurePrefix             string
@@ -128,14 +133,15 @@ func (t BackupTargetConfig) BackendSpec() storage.BackendSpec {
 		Type:      t.Type,
 		LocalPath: t.LocalPath,
 		S3: storage.S3Config{
-			Bucket:    t.S3Bucket,
-			Region:    t.S3Region,
-			Endpoint:  t.S3Endpoint,
-			AccessKey: t.S3AccessKey,
-			SecretKey: t.S3SecretKey,
-			UseSSL:    t.S3UseSSL,
-			PathStyle: t.S3PathStyle,
-			Prefix:    t.S3Prefix,
+			Bucket:     t.S3Bucket,
+			Region:     t.S3Region,
+			Endpoint:   t.S3Endpoint,
+			AccessKey:  t.S3AccessKey,
+			SecretKey:  t.S3SecretKey,
+			UseSSL:     t.S3UseSSL,
+			PathStyle:  t.S3PathStyle,
+			Prefix:     t.S3Prefix,
+			CACertFile: t.S3CACertFile,
 		},
 		Azure: storage.AzureBlobConfig{
 			ConnectionString:   t.AzureConnectionString,
@@ -275,6 +281,7 @@ func setObjectTargetDefaults(v *viper.Viper, k string) {
 	v.SetDefault(k+"s3_use_ssl", true)
 	v.SetDefault(k+"s3_path_style", false)
 	v.SetDefault(k+"s3_prefix", "")
+	v.SetDefault(k+"s3_ca_cert_file", "") // default trust store (#2051)
 	v.SetDefault(k+"azure_container", "")
 	v.SetDefault(k+"azure_prefix", "")
 	v.SetDefault(k+"azure_connection_string", "")
@@ -305,6 +312,7 @@ func readObjectTarget(v *viper.Viper, name, k string) BackupTargetConfig {
 		S3UseSSL:                v.GetBool(k + "s3_use_ssl"),
 		S3PathStyle:             v.GetBool(k + "s3_path_style"),
 		S3Prefix:                get("s3_prefix"),
+		S3CACertFile:            get("s3_ca_cert_file"),
 		AzureContainer:          get("azure_container"),
 		AzurePrefix:             get("azure_prefix"),
 		AzureConnectionString:   get("azure_connection_string"),
@@ -511,6 +519,12 @@ func (c *Config) validateBackupTargets() error {
 		default:
 			return fmt.Errorf("%stype %q is invalid; must be \"local\", \"s3\", \"minio\", \"azure\", \"azblob\" or \"gcs\"", key, t.Type)
 		}
+		// After the type is known good. t is a copy: the resolved path is
+		// written back to b.Targets (#2051).
+		if err := c.resolveTargetCACertFile(key+"s3_ca_cert_file", &t); err != nil {
+			return err
+		}
+		b.Targets[name] = t
 		// The prefix has to leave room for the keys a backup writes under it,
 		// and that is a LOAD-TIME refusal rather than a NewManager error.
 		// Between 969 and 1019 bytes a prefix passes ValidateObjectPrefix,

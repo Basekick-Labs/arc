@@ -159,6 +159,15 @@ func TestS3BackendTrustsExactlyCACertFile(t *testing.T) {
 	t.Run("no key, no AWS_CA_BUNDLE: untrusted", func(t *testing.T) {
 		t.Setenv("AWS_CA_BUNDLE", "")
 		b := newTestS3(t, srv.URL, "")
+		// The startup probe names the setting, not "create the bucket" (#2051).
+		var buf strings.Builder
+		if _, err := NewS3Backend(&S3Config{Bucket: "b", Region: "us-east-1", Endpoint: srv.URL, AccessKey: "k", SecretKey: "s", PathStyle: true},
+			zerolog.New(&buf)); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(buf.String(), "s3_ca_cert_file") || strings.Contains(buf.String(), "may need to create it") {
+			t.Errorf("startup log for an untrusted CA: %s", buf.String())
+		}
 		if _, err := b.Exists(ctx, "x"); !isCertErr(err) {
 			t.Fatalf("Exists err = %v, want a certificate verification error", err)
 		}
