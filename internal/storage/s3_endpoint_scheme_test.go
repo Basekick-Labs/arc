@@ -32,6 +32,9 @@ func TestS3ClientEndpoint(t *testing.T) {
 	}{
 		{"", true, ""},
 		{"  ", false, ""},
+		{"http://", false, ""}, // names no host: no endpoint, as on the query side
+		{" https://r2.example.com/ ", false, "https://r2.example.com/"},
+		{" minio:9000 ", true, "https://minio:9000"},
 		{"https://r2.example.com", false, "https://r2.example.com"},
 		{"http://minio:9000", true, "http://minio:9000"},
 		// Used to become "https://HTTPS://r2.example.com".

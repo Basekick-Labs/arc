@@ -15,7 +15,9 @@ Writes and the Iceberg export go through the AWS SDK, which uses the scheme the 
 - an endpoint written without one (`minio:9000`) still takes `s3_use_ssl`, for writes and queries alike;
 - no endpoint (AWS) uses HTTPS. The exception is when `AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_S3` or `DUCKDB_S3_ENDPOINT` is set: there `s3_use_ssl` keeps deciding, as before.
 
-A scheme written in upper or mixed case (`HTTPS://`) is now honoured by the write path too; it used to become `https://HTTPS://...`. At startup, Arc logs the query scheme whenever it differs from what `s3_use_ssl` alone would give: Info when it moves to HTTPS, Warn when it moves to plain HTTP. `duckdb_secrets()` shows the effective `use_ssl`.
+A scheme written in upper or mixed case (`HTTPS://`) is now honoured by the write path too; it used to become `https://HTTPS://...`. An endpoint that names no host (`http://` alone) now means no endpoint for writes too, as it always did for queries.
+
+At startup, Arc logs the query scheme whenever it differs from what `s3_use_ssl` alone would give: Info when it moves to HTTPS, Warn when it moves to plain HTTP. It also logs a Warn, on every start, when the endpoint comes only from `AWS_ENDPOINT_URL[_S3]`: writes follow that variable, queries do not ([#2046](https://github.com/Basekick-Labs/arc/issues/2046)). `duckdb_secrets()` shows the effective `use_ssl`.
 
 The workaround, `ARC_STORAGE_S3_USE_SSL=true` alongside an `https://` endpoint, keeps working and is no longer needed.
 
@@ -23,12 +25,15 @@ The workaround, `ARC_STORAGE_S3_USE_SSL=true` alongside an `https://` endpoint, 
 
 Three configurations that worked before change how queries connect:
 
-- **`https://` endpoint with `s3_use_ssl = false`, on a host that also answers plain HTTP** (AWS, many reverse proxies). Queries move from HTTP on port 80 to HTTPS on 443.
-  - With a publicly trusted certificate nothing else changes.
-  - **With a private CA, queries now fail certificate verification**: DuckDB checks the system trust store and does not read `AWS_CA_BUNDLE`.
-  - Fix it by adding the CA to the system bundle (`/etc/ssl/certs`), or by writing the endpoint without a scheme with `s3_use_ssl = false`. The second moves writes to plain HTTP too.
+- **`https://` endpoint with `s3_use_ssl = false`, on a host that also answers plain HTTP** (AWS, many reverse proxies). This is the default in the Docker image and the Helm chart, which both ship `false`. Queries move from HTTP on port 80 to HTTPS on 443.
+- **No endpoint with `s3_use_ssl = false`** (the Docker image on AWS) and no endpoint in the environment. Queries move from plain HTTP to HTTPS.
 - **`http://` endpoint with `s3_use_ssl = true`, on a host that also answers HTTPS.** Queries move from HTTPS to plain HTTP, the scheme the endpoint names and the writes already used. Arc logs a Warn at startup. Write `https://` to keep TLS.
-- **No endpoint with `s3_use_ssl = false`** (the Docker image on AWS). Queries move from plain HTTP to HTTPS.
+
+**Private CAs.** In the first two cases, a certificate from a public CA changes nothing. With a private CA, for example a TLS-intercepting proxy that the AWS SDK trusts through `AWS_CA_BUNDLE`, **queries now fail certificate verification**. DuckDB does not read `AWS_CA_BUNDLE`; it checks the operating system's trust store.
+
+Arc has no setting for this yet ([#2045](https://github.com/Basekick-Labs/arc/issues/2045)). Until it does:
+- install the CA into the host or image trust store. On Debian and Ubuntu, that means copying it into `/usr/local/share/ca-certificates/` and running `update-ca-certificates`. This is general guidance; it has not been verified with Arc.
+- or, for an endpoint, write it without a scheme and set `s3_use_ssl = false`. That moves writes to plain HTTP as well.
 
 ## Fix: a compaction cycle no longer skips partitions, or reports failed, when another job removes its manifest mid-cycle ([#2041](https://github.com/Basekick-Labs/arc/issues/2041))
 

@@ -214,7 +214,7 @@
             },
             "useSSL": {
               "type": "boolean",
-              "description": "HTTPS for an endpoint written without a scheme (host:port). An endpoint written with http:// or https:// uses that scheme, and an empty endpoint (AWS) uses HTTPS, for writes and queries alike."
+              "description": "HTTPS for an endpoint written without a scheme (host:port). An endpoint written with http:// or https:// uses that scheme, and an empty endpoint (AWS) uses HTTPS, for writes and queries alike, unless AWS_ENDPOINT_URL[_S3] or DUCKDB_S3_ENDPOINT is set in the environment."
             },
             "credentials": {
               "type": "object",

@@ -102,7 +102,7 @@ type S3Config struct {
 	Endpoint  string // Custom endpoint for MinIO (e.g., "http://localhost:9000")
 	AccessKey string
 	SecretKey string
-	UseSSL    bool
+	UseSSL    bool   // scheme for an Endpoint written without one; see S3ClientEndpoint
 	PathStyle bool   // Use path-style addressing (required for MinIO)
 	Prefix    string // Path prefix within the bucket (e.g., "instances/abc123/")
 }
@@ -170,8 +170,9 @@ func NewS3Backend(cfg *S3Config, logger zerolog.Logger) (*S3Backend, error) {
 	// Custom endpoint for MinIO
 	var clientEndpoint string
 	// A written scheme wins; a bare host takes it from UseSSL. DuckDB's query
-	// secret follows the same rule (S3ClientEndpoint, #2039). A whitespace-only
-	// value is no endpoint, as it is for the query secret.
+	// secret follows the same rule (S3ClientEndpoint, #2039). A value naming no
+	// host (whitespace, or only a scheme) is no endpoint, as it is for the
+	// query secret.
 	if endpoint := S3ClientEndpoint(cfg.Endpoint, cfg.UseSSL); endpoint != "" {
 		clientEndpoint = endpoint
 		s3Opts = append(s3Opts, func(o *s3.Options) {

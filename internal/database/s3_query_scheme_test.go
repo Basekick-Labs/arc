@@ -90,13 +90,6 @@ func TestS3QuerySchemeMatchesTheAWSClient(t *testing.T) {
 	clearS3EndpointEnv(t)
 	resolver := s3.NewDefaultEndpointResolverV2()
 	for _, c := range schemeCases {
-		if host, scheme := storage.ParseS3Endpoint(c.endpoint); host == "" && scheme != "" {
-			// A bare scheme names no host. The secret has always omitted it
-			// (no ENDPOINT, so AWS); the backend hands it to the SDK as is
-			// and no request can reach a host. Neither side works, so there
-			// is no client scheme to match.
-			continue
-		}
 		params := s3.EndpointParameters{
 			Bucket:         aws.String("arc"),
 			Region:         aws.String("us-east-1"),
@@ -107,8 +100,7 @@ func TestS3QuerySchemeMatchesTheAWSClient(t *testing.T) {
 		}
 		resolved, err := resolver.ResolveEndpoint(context.Background(), params)
 		if err != nil {
-			// A value the SDK refuses (a bare scheme) is one the backend
-			// cannot use either; the secret's answer for it is not compared.
+			t.Errorf("endpoint %q: the SDK refuses the endpoint the backend gives it (%v)", c.endpoint, err)
 			continue
 		}
 		clientTLS := resolved.URI.Scheme == "https"

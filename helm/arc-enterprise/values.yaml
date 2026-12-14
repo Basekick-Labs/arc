@@ -147,7 +147,7 @@ storage:
     endpoint: ""                   # auto-populated when bundled SeaweedFS; set for external S3
     prefix: ""                     # optional key prefix (multi-tenant bucket sharing)
     usePathStyle: true             # true for SeaweedFS, MinIO and most self-hosted S3 services
-    useSSL: false                  # only for an endpoint without http:// or https://; a written scheme wins, no endpoint (AWS) is HTTPS
+    useSSL: false                  # only for an endpoint without http:// or https://; a written scheme wins; no endpoint (AWS) is HTTPS unless AWS_ENDPOINT_URL is set
     credentials:
       # useIRSA: authenticate to S3 via the pod's IAM role (IRSA / instance
       # profile / env) instead of static keys. When true, the chart omits the
