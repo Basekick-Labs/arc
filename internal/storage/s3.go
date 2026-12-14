@@ -63,6 +63,9 @@ const (
 
 // S3Backend implements the Backend interface for S3 and MinIO storage
 type S3Backend struct {
+	// writes records what the store answered writes, for /health (#2055).
+	writes writeOutcomes
+
 	client    *s3.Client
 	uploader  *manager.Uploader
 	bucket    string
@@ -298,6 +301,7 @@ func (b *S3Backend) WriteIfAbsent(ctx context.Context, path string, data []byte)
 	if err != nil {
 		return false, err
 	}
+	attempt := b.writes.begin(ctx, true)
 	_, err = b.client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket:        aws.String(b.bucket),
 		Key:           aws.String(key),
@@ -308,12 +312,24 @@ func (b *S3Backend) WriteIfAbsent(ctx context.Context, path string, data []byte)
 	})
 	if err != nil {
 		var apiErr smithy.APIError
-		if errors.As(err, &apiErr) && apiErr.ErrorCode() == "PreconditionFailed" {
-			return false, nil
+		if errors.As(err, &apiErr) {
+			switch apiErr.ErrorCode() {
+			case "PreconditionFailed":
+				attempt.done(nil) // the store answered: the key exists
+				return false, nil
+			case "ConditionalRequestConflict":
+				// Another conditional write to the key is in flight: nothing
+				// was written and the caller retries. Neither outcome.
+			default:
+				attempt.done(err)
+			}
+		} else {
+			attempt.done(err)
 		}
 		recordStorageError(ctx, err)
 		return false, fmt.Errorf("failed to write to S3: %w", err)
 	}
+	attempt.done(nil)
 	metrics.Get().IncStorageWrites()
 	metrics.Get().IncStorageWriteBytes(int64(len(data)))
 	return true, nil
@@ -350,16 +366,21 @@ func (b *S3Backend) writeReader(ctx context.Context, path string, reader io.Read
 		contentType = "application/vnd.apache.parquet"
 	}
 
+	// Seekability is read before any wrapping: the wrappers hide io.Seeker.
 	seekable := isSeekable(reader)
+	attempt := b.writes.begin(ctx, seekable)
 	switch {
 	case size <= 0 || size >= multipartThreshold:
 		// Large or unknown length: the Uploader streams it in parts.
-		if !seekable && size > 0 {
-			reader = &exactLengthReader{ctx: ctx, r: reader, want: size}
+		if !seekable {
+			if size > 0 {
+				reader = &exactLengthReader{ctx: ctx, r: reader, want: size}
+			}
+			reader = attempt.track(reader)
 		}
-		return b.writeMultipart(ctx, path, reader, size, contentType, start, meta)
+		return b.writeMultipart(ctx, path, reader, size, contentType, start, meta, attempt)
 	case !seekable && size > multipartPartSize:
-		return b.writeMultipart(ctx, path, &exactLengthReader{ctx: ctx, r: reader, want: size}, size, contentType, start, meta)
+		return b.writeMultipart(ctx, path, attempt.track(&exactLengthReader{ctx: ctx, r: reader, want: size}), size, contentType, start, meta, attempt)
 	case !seekable:
 		// The request never leaves the process if the body is wrong, so this
 		// is the caller's error, not a storage error: not counted, and not
@@ -370,6 +391,9 @@ func (b *S3Backend) writeReader(ctx context.Context, path string, reader io.Read
 			return fmt.Errorf("failed to read body for S3 upload: %w", err)
 		}
 		reader = bytes.NewReader(buf)
+		// The body is in hand from here, and the store has not been asked
+		// yet: the attempt starts now (#2055).
+		attempt = b.writes.begin(ctx, true)
 	}
 
 	// For small files with known size, use simple PutObject
@@ -381,6 +405,7 @@ func (b *S3Backend) writeReader(ctx context.Context, path string, reader io.Read
 		ContentType:   aws.String(contentType),
 		Metadata:      meta,
 	})
+	attempt.done(err)
 	if err != nil {
 		recordStorageError(ctx, err)
 		b.logger.Error().
@@ -411,7 +436,10 @@ func (b *S3Backend) writeReader(ctx context.Context, path string, reader io.Read
 // A failed multipart upload is aborted, but only while ctx is live — a
 // cancelled context leaves parts behind, so a bucket that receives these
 // should carry an AbortIncompleteMultipartUpload lifecycle rule.
-func (b *S3Backend) writeMultipart(ctx context.Context, path string, reader io.Reader, size int64, contentType string, start time.Time, meta map[string]string) error {
+//
+// attempt records the outcome; a body the caller supplied unrewindable is
+// already wrapped by attempt.track.
+func (b *S3Backend) writeMultipart(ctx context.Context, path string, reader io.Reader, size int64, contentType string, start time.Time, meta map[string]string, attempt *writeAttempt) error {
 	key, err := b.prefixedKey(path)
 	if err != nil {
 		return err
@@ -423,6 +451,7 @@ func (b *S3Backend) writeMultipart(ctx context.Context, path string, reader io.R
 		ContentType: aws.String(contentType),
 		Metadata:    meta,
 	})
+	attempt.done(err)
 	if err != nil {
 		// A length mismatch is the caller's error, counted and logged the
 		// same way as on the spooled path: by the caller. Everything else is

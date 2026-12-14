@@ -17,6 +17,9 @@ import (
 // names *GCSBackend (type switches, the compaction subprocess) compiles
 // unchanged. Every method answers ErrGCSNotInFIPSBuild rather than panicking.
 type GCSBackend struct {
+	// writes records what the store answered writes, for /health (#2055).
+	writes writeOutcomes
+
 	bucket   string
 	prefix   string
 	endpoint string

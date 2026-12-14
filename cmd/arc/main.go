@@ -2996,6 +2996,12 @@ func main() {
 	// when the knob is set). In-memory reads from the credential refresher —
 	// never a live S3/Azure probe from the probe path.
 	server.SetStorageStatus(db.StorageCredentialStatus, cfg.Server.StorageCredentialsFailReady)
+	// #2055: what the hot store answered this node's writes, beside the
+	// credential state above. Report only. storageBackend is non-nil here:
+	// a failed NewBackend exits the process.
+	if wh, ok := storageBackend.(storage.WriteHealthReporter); ok {
+		server.SetStorageWriteHealth("hot", wh.WriteHealth)
+	}
 	// DuckDB pool telemetry. Sampled by the metrics handlers at read time; the
 	// server holds no database handle of its own, so it needs this source
 	// wired the same way the storage status is (#809).
@@ -5987,6 +5993,13 @@ func main() {
 					// /health "tiering": cold rows whose object is gone (#1551).
 					// ColdMissingObjects is nil until a cold sync has checked.
 					server.SetColdMissingObjects(tieringManager.ColdMissingObjects)
+					// /health and the gauge: what the cold store answered
+					// this node's writes (#2055). coldBackend is nil when the
+					// cold tier is off or failed to build; a nil interface
+					// does not assert, so nothing is wired then.
+					if wh, ok := coldBackend.(storage.WriteHealthReporter); ok {
+						server.SetStorageWriteHealth("cold", wh.WriteHealth)
+					}
 					// The cluster's cold mark is trusted only for the cold
 					// store it was seeded from (#1552).
 					if clusterCoordinator != nil {

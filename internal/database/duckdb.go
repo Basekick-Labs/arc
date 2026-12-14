@@ -83,6 +83,18 @@ type StorageTierStatus struct {
 	Source            string     `json:"source,omitempty"`
 	LastRefresh       *time.Time `json:"last_refresh,omitempty"`
 	ConsecutiveErrors int        `json:"consecutive_errors,omitempty"`
+
+	// How this node's writes to the tier's store went since the process
+	// started (#2055), filled by the API server from the tier's storage
+	// backend; StorageCredentialStatus leaves them empty. All absent until a
+	// write outcome has been recorded; from then on LastWrite and
+	// ConsecutiveWriteFailures (0 included) are always present.
+	// ConsecutiveWriteFailures counts failed writes, refusals and timeouts
+	// alike; ConsecutiveErrors above counts credential refreshes.
+	LastWrite                string     `json:"last_write,omitempty"`
+	ConsecutiveWriteFailures *int64     `json:"consecutive_write_failures,omitempty"`
+	LastWriteOKAt            *time.Time `json:"last_write_ok_at,omitempty"`
+	LastWriteFailedAt        *time.Time `json:"last_write_failed_at,omitempty"`
 }
 
 // Credential-mode labels for tiers without a refresher.
