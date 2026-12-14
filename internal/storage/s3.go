@@ -3,11 +3,11 @@ package storage
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -78,7 +78,12 @@ type S3Backend struct {
 	// client uses it (with scheme), "" for the SDK's own resolution.
 	awsCfg         aws.Config
 	clientEndpoint string
-	logger         zerolog.Logger
+	// caCertFile is S3Config.CACertFile, passed on to the compaction
+	// subprocess (ConfigJSON); storeHTTPClient is the client built from it,
+	// nil without one, shared with the Iceberg FileIO (ClientSettings).
+	caCertFile      string
+	storeHTTPClient aws.HTTPClient
+	logger          zerolog.Logger
 	// bucketCheckedAt is when a HeadBucket last answered conclusively
 	// (UnixNano; 0 = not yet), and bucketMissing what it answered. See
 	// confirmObjectAbsent.
@@ -105,6 +110,11 @@ type S3Config struct {
 	UseSSL    bool   // scheme for an Endpoint written without one; see S3ClientEndpoint
 	PathStyle bool   // Use path-style addressing (required for MinIO)
 	Prefix    string // Path prefix within the bucket (e.g., "instances/abc123/")
+	// CACertFile is a PEM bundle, the only roots the store's own clients (this
+	// backend's S3 client and the Iceberg FileIO that shares its settings)
+	// trust; empty keeps the default trust store and AWS_CA_BUNDLE (#2045).
+	// Credential (STS/SSO) and Glue calls keep the default trust either way.
+	CACertFile string
 }
 
 // NewS3Backend creates a new S3/MinIO backend
@@ -146,17 +156,21 @@ func NewS3Backend(cfg *S3Config, logger zerolog.Logger) (*S3Backend, error) {
 		log.Info().Msg("Using default credential chain for S3 (environment, IAM role, etc.)")
 	}
 
-	// Bounded HTTP transport: caps the idle-connection pool so per-connection
-	// HTTP/2 frame buffers and keep-alive metadata don't accumulate across
-	// long retention/delete sweeps. Honours AWS_CA_BUNDLE / proxy env vars
-	// because awshttp.NewBuildableClient builds on http.DefaultTransport.
-	httpClient := awshttp.NewBuildableClient().
-		WithTransportOptions(func(t *http.Transport) {
-			t.MaxIdleConns = s3MaxIdleConns
-			t.MaxIdleConnsPerHost = s3MaxIdleConnsPerHost
-			t.IdleConnTimeout = s3IdleConnTimeout
-		})
-	opts = append(opts, config.WithHTTPClient(httpClient))
+	opts = append(opts, config.WithHTTPClient(newS3HTTPClient(nil)))
+
+	// storage.s3_ca_cert_file (#2045): the store's own client trusts only the
+	// bundle, exactly the file DuckDB's queries trust. The credential chain
+	// (STS, SSO) and Glue keep the config's client and AWS_CA_BUNDLE: they go
+	// to AWS. See newS3HTTPClient for why this is a separate client.
+	var storeHTTPClient *awshttp.BuildableClient
+	if cfg.CACertFile != "" {
+		pool, err := LoadCACertPool(cfg.CACertFile)
+		if err != nil {
+			return nil, fmt.Errorf("s3_ca_cert_file: %w", err)
+		}
+		storeHTTPClient = newS3HTTPClient(pool)
+		log.Info().Str("ca_cert_file", cfg.CACertFile).Msg("S3 client trusts only the configured CA bundle")
+	}
 
 	// Load AWS config
 	awsCfg, err := config.LoadDefaultConfig(context.Background(), opts...)
@@ -180,6 +194,12 @@ func NewS3Backend(cfg *S3Config, logger zerolog.Logger) (*S3Backend, error) {
 			configureGCSS3Options(endpoint, o)
 		})
 		log.Info().Str("endpoint", endpoint).Msg("Using custom S3 endpoint")
+	}
+
+	if storeHTTPClient != nil {
+		s3Opts = append(s3Opts, func(o *s3.Options) {
+			o.HTTPClient = storeHTTPClient
+		})
 	}
 
 	// Path-style addressing (required for MinIO)
@@ -225,7 +245,11 @@ func NewS3Backend(cfg *S3Config, logger zerolog.Logger) (*S3Backend, error) {
 		secretKey:      secretKey,
 		awsCfg:         awsCfg,
 		clientEndpoint: clientEndpoint,
+		caCertFile:     cfg.CACertFile,
 		logger:         log,
+	}
+	if storeHTTPClient != nil {
+		backend.storeHTTPClient = storeHTTPClient
 	}
 
 	// Test connection by checking if bucket exists
@@ -236,7 +260,15 @@ func NewS3Backend(cfg *S3Config, logger zerolog.Logger) (*S3Backend, error) {
 		Bucket: aws.String(cfg.Bucket),
 	})
 	if err != nil {
-		log.Warn().Err(err).Str("bucket", cfg.Bucket).Msg("Could not verify bucket exists (may need to create it)")
+		// A certificate the configured bundle does not trust fails every
+		// write, not only this check: say which key to look at (#2045).
+		var certErr *tls.CertificateVerificationError
+		if cfg.CACertFile != "" && errors.As(err, &certErr) {
+			log.Error().Err(err).Str("bucket", cfg.Bucket).Str("ca_cert_file", cfg.CACertFile).
+				Msg("S3 endpoint's certificate is not signed by a CA in s3_ca_cert_file; writes and queries to this store will fail")
+		} else {
+			log.Warn().Err(err).Str("bucket", cfg.Bucket).Msg("Could not verify bucket exists (may need to create it)")
+		}
 	} else {
 		log.Info().Str("bucket", cfg.Bucket).Msg("Successfully connected to S3 bucket")
 	}
@@ -1037,6 +1069,11 @@ func (b *S3Backend) ConfigJSON() string {
 		"path_style": b.pathStyle,
 		"use_ssl":    b.useSSL,
 	}
+	// A path, not a secret: the compaction subprocess builds its S3 client
+	// with the same bundle (#2045). Omitted when unset.
+	if b.caCertFile != "" {
+		config["ca_cert_file"] = b.caCertFile
+	}
 	data, _ := json.Marshal(config)
 	return string(data)
 }
@@ -1302,6 +1339,11 @@ type S3ClientSettings struct {
 	Endpoint string
 	// PathStyle is path-style addressing.
 	PathStyle bool
+	// StoreHTTPClient is the client for requests to this store when
+	// s3_ca_cert_file is set (#2045), nil otherwise. AWS keeps the default
+	// client: it also serves calls that go to AWS itself (credentials, Glue).
+	// A client of the store's own bucket uses StoreHTTPClient when non-nil.
+	StoreHTTPClient aws.HTTPClient
 	// GCSInterop: the endpoint is Google Cloud Storage's S3-compatible XML
 	// API, which this backend reaches through a client option (a signer)
 	// another client built from AWS alone would not have.
@@ -1312,10 +1354,11 @@ type S3ClientSettings struct {
 // backend's bucket and credentials.
 func (b *S3Backend) ClientSettings() S3ClientSettings {
 	return S3ClientSettings{
-		AWS:        b.awsCfg,
-		Region:     b.region,
-		Endpoint:   b.clientEndpoint,
-		PathStyle:  b.pathStyle,
-		GCSInterop: IsGCSEndpoint(b.clientEndpoint),
+		AWS:             b.awsCfg,
+		Region:          b.region,
+		Endpoint:        b.clientEndpoint,
+		PathStyle:       b.pathStyle,
+		StoreHTTPClient: b.storeHTTPClient,
+		GCSInterop:      IsGCSEndpoint(b.clientEndpoint),
 	}
 }

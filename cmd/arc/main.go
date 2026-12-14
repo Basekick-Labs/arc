@@ -537,6 +537,9 @@ func main() {
 		// empty keys (PROVIDER CREDENTIAL_CHAIN) so IRSA / IAM role / env
 		// credentials authenticate DuckDB query reads against s3://.
 		S3IsPrimaryBackend: cfg.Storage.Backend == "s3" || cfg.Storage.Backend == "minio",
+		// ca_cert_file for every S3 query, primary and cold (#2045): one
+		// DuckDB setting, which config.Load keeps unambiguous.
+		S3CACertFile: cfg.EffectiveS3CACertFile(),
 		// Azure Blob Storage configuration for azure extension
 		AzureAccountName:      cfg.Storage.AzureAccountName,
 		AzureAccountKey:       cfg.Storage.AzureAccountKey,
@@ -977,6 +980,8 @@ func main() {
 			UseSSL:    cfg.Storage.S3UseSSL,
 			PathStyle: cfg.Storage.S3PathStyle,
 			Prefix:    cfg.Storage.S3Prefix,
+			// "" unless the primary is S3 (config.resolveS3CACertFiles).
+			CACertFile: cfg.Storage.S3CACertFile,
 		}
 		logStorageFatal = func(err error) {
 			log.Fatal().Err(err).
@@ -5839,6 +5844,8 @@ func main() {
 								UseSSL:    cold.S3UseSSL,
 								PathStyle: cold.S3PathStyle,
 								Prefix:    cold.S3Prefix,
+								// Validated at load (#2045).
+								CACertFile: cold.S3CACertFile,
 							},
 						}
 						if b, err := storage.NewBackend(coldSpec, logger.Get("tiering-cold-s3")); err != nil {

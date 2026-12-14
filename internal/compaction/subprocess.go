@@ -491,17 +491,22 @@ func backendSpecFromJob(config *SubprocessJobConfig, getenv func(string) string)
 			Endpoint  string `json:"endpoint"`
 			PathStyle bool   `json:"path_style"`
 			UseSSL    bool   `json:"use_ssl"`
+			// The parent's storage.s3_ca_cert_file (#2045): the child does
+			// not read arc.toml, and without it its client would fall back
+			// to the default trust store.
+			CACertFile string `json:"ca_cert_file"`
 		}
 		if err := json.Unmarshal([]byte(config.StorageConfig), &c); err != nil {
 			return spec, fmt.Errorf("failed to parse S3 storage config: %w", err)
 		}
 		spec.S3 = storage.S3Config{
-			Bucket:    c.Bucket,
-			Prefix:    c.Prefix,
-			Region:    c.Region,
-			Endpoint:  c.Endpoint,
-			PathStyle: c.PathStyle,
-			UseSSL:    c.UseSSL,
+			Bucket:     c.Bucket,
+			Prefix:     c.Prefix,
+			Region:     c.Region,
+			Endpoint:   c.Endpoint,
+			PathStyle:  c.PathStyle,
+			UseSSL:     c.UseSSL,
+			CACertFile: c.CACertFile,
 		}
 		// With no keys, NewS3Backend falls back to the AWS_* environment and
 		// the SDK chain, as the parent did: the subprocess inherits its

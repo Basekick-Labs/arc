@@ -57,8 +57,10 @@ func (e *Exporter) withAWS(ctx context.Context) context.Context {
 	return utils.WithAwsConfig(ctx, e.awsCfg)
 }
 
-// awsConfigOf returns a copy of the backend's aws.Config, or nil without an
-// S3 backend.
+// awsConfigOf returns a copy of the backend's aws.Config for a client of the
+// store itself (the FileIO), or nil without an S3 backend. With
+// s3_ca_cert_file set its HTTP client is the store's, which trusts only that
+// bundle (#2045); iceberg-go keeps a context config's HTTPClient.
 func awsConfigOf(backend storage.Backend) (*aws.Config, iceberg.Properties) {
 	sb, ok := backend.(s3Settings)
 	if !ok {
@@ -66,5 +68,8 @@ func awsConfigOf(backend storage.Backend) (*aws.Config, iceberg.Properties) {
 	}
 	set := sb.ClientSettings()
 	cfg := set.AWS.Copy()
+	if set.StoreHTTPClient != nil {
+		cfg.HTTPClient = set.StoreHTTPClient
+	}
 	return &cfg, s3CatalogProps(set)
 }

@@ -1,8 +1,12 @@
 package compaction
 
 import (
+	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/basekick-labs/arc/internal/storage"
@@ -47,6 +51,45 @@ func TestCreateStorageBackendFromConfig_PreservesS3Prefix(t *testing.T) {
 
 	// The rebuilt backend must serialize back to the same configuration —
 	// if the prefix were dropped, this comparison shows it.
+	if got, want := rebuilt.ConfigJSON(), parent.ConfigJSON(); got != want {
+		t.Errorf("rebuilt backend config differs from parent:\n  parent:  %s\n  rebuilt: %s", want, got)
+	}
+}
+
+// The same contract for storage.s3_ca_cert_file (#2045): the child does not
+// read arc.toml, so a bundle ConfigJSON emits but the parse drops would leave
+// the child's client on the default trust store, and compaction on a private
+// CA store would fail while ingest and queries work.
+func TestCreateStorageBackendFromConfig_PreservesS3CACertFile(t *testing.T) {
+	logger := zerolog.Nop()
+	srv := httptest.NewTLSServer(http.NotFoundHandler())
+	defer srv.Close()
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	parent, err := storage.NewS3Backend(&storage.S3Config{
+		Bucket:     "arc-data",
+		Region:     "us-west-2",
+		Endpoint:   "http://localhost:9000",
+		PathStyle:  true,
+		CACertFile: ca,
+	}, logger)
+	if err != nil {
+		t.Fatalf("NewS3Backend: %v", err)
+	}
+	if !strings.Contains(parent.ConfigJSON(), "ca_cert_file") {
+		t.Fatalf("parent ConfigJSON %s does not carry ca_cert_file", parent.ConfigJSON())
+	}
+	rebuilt, err := createStorageBackendFromConfig(&SubprocessJobConfig{
+		StorageType:   parent.Type(),
+		StorageConfig: parent.ConfigJSON(),
+	}, logger)
+	if err != nil {
+		t.Fatalf("createStorageBackendFromConfig: %v", err)
+	}
+	defer rebuilt.Close()
 	if got, want := rebuilt.ConfigJSON(), parent.ConfigJSON(); got != want {
 		t.Errorf("rebuilt backend config differs from parent:\n  parent:  %s\n  rebuilt: %s", want, got)
 	}
