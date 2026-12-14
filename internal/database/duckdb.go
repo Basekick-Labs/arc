@@ -365,6 +365,18 @@ func s3QueryUsesTLS(endpoint string, useSSL bool) bool {
 // endpoint is the resolved endpoint; fromSDK says it came from the AWS SDK's
 // configuration rather than the key. keyPrefix is the config prefix of the
 // endpoint/use_ssl keys, such as "storage." or "tiered_storage.cold.".
+// logS3URLStyle reports, once per secret configuration, a query secret that
+// uses path-style addressing although s3_path_style is false: the S3 client
+// falls back to it for this bucket and endpoint, and the secret follows
+// (#2058). Called beside logS3QueryScheme, never from buildS3SecretSQL.
+func logS3URLStyle(logger zerolog.Logger, secret, keyPrefix, bucket, region, endpoint string, useSSL, pathStyle bool) {
+	if pathStyle || !storage.S3UsesPathStyle(bucket, region, endpoint, useSSL, false) {
+		return
+	}
+	logger.Info().Str("secret", secret).Str("bucket", bucket).Str("endpoint", endpoint).
+		Msgf("S3 queries use path-style addressing although %ss3_path_style is false: the S3 client falls back to it for this bucket and endpoint (an IP-address host, or a bucket name that cannot be a DNS label), and queries now follow it", keyPrefix)
+}
+
 func logS3QueryScheme(logger zerolog.Logger, secret, keyPrefix, endpoint string, fromSDK, useSSL bool) {
 	host, scheme := storage.ParseS3Endpoint(endpoint)
 	if fromSDK {
@@ -436,8 +448,12 @@ const (
 
 // s3SecretParams describes one DuckDB S3 secret to create.
 type s3SecretParams struct {
-	name      string // secret name (must be unique per credential set)
-	scope     string // s3://bucket/prefix/ this secret applies to; "" = unscoped
+	name  string // secret name (must be unique per credential set)
+	scope string // s3://bucket/prefix/ this secret applies to; "" = unscoped
+	// bucket is the tier's bucket. The secret is created before any query, so
+	// URL_STYLE is decided per tier from it, not per query (#2058); the
+	// refresher re-decides it on each renewal, with the same answer.
+	bucket    string
 	accessKey string
 	secretKey string
 	region    string
@@ -499,6 +515,7 @@ func primaryS3SecretParams(cfg *Config) s3SecretParams {
 	return s3SecretParams{
 		name:      arcS3PrimarySecretName,
 		scope:     s3SecretScope(cfg.S3Bucket, cfg.S3Prefix),
+		bucket:    cfg.S3Bucket,
 		accessKey: cfg.S3AccessKey,
 		secretKey: cfg.S3SecretKey,
 		region:    cfg.S3Region,
@@ -599,8 +616,12 @@ func buildS3SecretSQL(p s3SecretParams) (string, error) {
 		b.WriteString(escapeSQLString(stripped))
 		b.WriteString("'")
 	}
+	// The addressing the S3 backend's client uses for this bucket and
+	// endpoint (#2058): s3_path_style, or the SDK's own path-style fallback
+	// for an IP endpoint or a bucket that cannot be a host label, which
+	// DuckDB does not apply by itself.
 	urlStyle := "vhost"
-	if p.pathStyle {
+	if storage.S3UsesPathStyle(p.bucket, p.region, p.endpoint, p.useSSL, p.pathStyle) {
 		urlStyle = "path"
 	}
 	b.WriteString(",\n\tURL_STYLE '")
@@ -1473,6 +1494,7 @@ func configureS3Access(db *sql.DB, cfg *Config, logger zerolog.Logger) error {
 	// Before the mode branch: in sdk_managed mode the refresher creates the
 	// secret, and the scheme line must still reach the operator (#2039).
 	logS3QueryScheme(logger, arcS3PrimarySecretName, "storage.", cfg.S3Endpoint, cfg.s3EndpointFromSDK, cfg.S3UseSSL)
+	logS3URLStyle(logger, arcS3PrimarySecretName, "storage.", cfg.S3Bucket, cfg.S3Region, cfg.S3Endpoint, cfg.S3UseSSL, cfg.S3PathStyle)
 	mode := s3CredentialMode(cfg.S3AccessKey, cfg.S3SecretKey)
 	if mode == s3ModeSDKManaged {
 		// No static keys: the secret is created and maintained by the credential
@@ -1639,6 +1661,7 @@ func (d *DuckDB) ConfigureS3(s3cfg *S3Config) error {
 	params := s3SecretParams{
 		name:      arcS3ColdSecretName,
 		scope:     s3SecretScope(s3cfg.Bucket, s3cfg.Prefix),
+		bucket:    s3cfg.Bucket,
 		accessKey: s3cfg.AccessKey,
 		secretKey: s3cfg.SecretKey,
 		region:    s3cfg.Region,
@@ -1647,6 +1670,7 @@ func (d *DuckDB) ConfigureS3(s3cfg *S3Config) error {
 		useSSL:    s3cfg.UseSSL,
 	}
 	logS3QueryScheme(d.logger, arcS3ColdSecretName, "tiered_storage.cold.", endpoint, fromSDK, s3cfg.UseSSL)
+	logS3URLStyle(d.logger, arcS3ColdSecretName, "tiered_storage.cold.", s3cfg.Bucket, s3cfg.Region, endpoint, s3cfg.UseSSL, s3cfg.PathStyle)
 	coldCreds := credModeStaticKeys
 	if s3CredentialMode(s3cfg.AccessKey, s3cfg.SecretKey) == s3ModeSDKManaged {
 		coldCreds = s3ModeSDKManaged
@@ -1685,6 +1709,7 @@ func (d *DuckDB) ConfigureS3(s3cfg *S3Config) error {
 		Str("region", s3cfg.Region).
 		Str("endpoint", endpoint).
 		Bool("path_style", s3cfg.PathStyle).
+		Bool("query_path_style", storage.S3UsesPathStyle(s3cfg.Bucket, s3cfg.Region, endpoint, s3cfg.UseSSL, s3cfg.PathStyle)).
 		Bool("use_ssl", s3QueryUsesTLS(endpoint, s3cfg.UseSSL)).
 		Str("secret", arcS3ColdSecretName).
 		Str("credential_mode", s3CredentialMode(s3cfg.AccessKey, s3cfg.SecretKey)).
