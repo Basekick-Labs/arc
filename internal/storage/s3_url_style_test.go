@@ -27,6 +27,8 @@ func TestS3UsesPathStyle(t *testing.T) {
 		{"", "http://10.0.0.5:9000", false, false, true},    // unscoped secret, IP host
 		{"", "http://minio:9000", false, false, false},      // unscoped secret, hostname
 		{"", "", true, false, false},
+		{"127", "http://127.0.0.1:9100", false, false, true}, // host begins with "bucket."
+		{"my.bucket", "https://my.bucket.example.com", true, false, true},
 	} {
 		if got := S3UsesPathStyle(c.bucket, "us-east-1", c.endpoint, c.useSSL, c.force); got != c.want {
 			t.Errorf("S3UsesPathStyle(%q, %q, ssl=%v, force=%v) = %v, want %v", c.bucket, c.endpoint, c.useSSL, c.force, got, c.want)

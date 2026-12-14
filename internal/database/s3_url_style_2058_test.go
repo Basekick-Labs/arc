@@ -39,8 +39,8 @@ func TestBuildS3SecretSQLURLStyleFollowsTheClient(t *testing.T) {
 	}
 }
 
-// Both tiers carry their bucket into the secret, so the decision is made per
-// tier: a primary on an IP endpoint and a cold tier on AWS get different styles.
+// The primary tier carries its bucket into the secret params (the cold tier's
+// is covered by TestColdS3SecretURLStyleFollowsTheClient).
 func TestS3SecretParamsCarryTheTiersBucket(t *testing.T) {
 	p := primaryS3SecretParams(&Config{S3Bucket: "hot", S3Endpoint: "http://10.0.0.5:9000"})
 	if p.bucket != "hot" {
@@ -55,7 +55,7 @@ func TestColdS3SecretURLStyleFollowsTheClient(t *testing.T) {
 	db, err := New(&Config{MaxConnections: 2, MemoryLimit: "256MB", TempDirectory: tmp,
 		LocalStorageRoot: tmp + "/d", ColdS3Bucket: "cold.b"}, zerolog.Nop())
 	if err != nil {
-		t.Skipf("New: %v", err)
+		t.Fatalf("New: %v", err)
 	}
 	defer db.Close()
 	// A dotted bucket on a hostname endpoint: only the bucket makes the

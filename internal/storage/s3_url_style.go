@@ -17,8 +17,8 @@ import (
 // bucket cannot be a host label (a dot in its name, upper case, too short or
 // long) or when the endpoint's host is an IP address. DuckDB's S3 secret has
 // no such fallback: told 'vhost', it sends every query to bucket.host, which
-// does not resolve for an IP endpoint and fails certificate checks for a
-// dotted bucket. So the secret asks this, and this asks the SDK's own
+// does not resolve for an IP endpoint or a dotted bucket on a custom host, and
+// fails the certificate check for a dotted bucket on AWS. So the secret asks this, and this asks the SDK's own
 // endpoint resolver, rather than re-implementing its rules, so the two
 // cannot drift. Nothing dials.
 //
@@ -30,28 +30,40 @@ func S3UsesPathStyle(bucket, region, endpoint string, useSSL, forcePathStyle boo
 	if forcePathStyle {
 		return true
 	}
-	clientEndpoint := S3ClientEndpoint(endpoint, useSSL)
 	if bucket == "" {
 		return endpointHostIsIP(endpoint)
 	}
 	if region == "" {
 		region = "us-east-1"
 	}
-	params := s3.EndpointParameters{
-		Bucket:         aws.String(bucket),
-		Region:         aws.String(region),
-		ForcePathStyle: aws.Bool(false),
+	clientEndpoint := S3ClientEndpoint(endpoint, useSSL)
+	resolve := func(forcePath bool) (string, bool) {
+		params := s3.EndpointParameters{
+			Bucket:         aws.String(bucket),
+			Region:         aws.String(region),
+			ForcePathStyle: aws.Bool(forcePath),
+		}
+		if clientEndpoint != "" {
+			params.Endpoint = aws.String(clientEndpoint)
+		}
+		r, err := s3.NewDefaultEndpointResolverV2().ResolveEndpoint(context.Background(), params)
+		if err != nil {
+			return "", false
+		}
+		return r.URI.String(), true
 	}
-	if clientEndpoint != "" {
-		params.Endpoint = aws.String(clientEndpoint)
-	}
-	resolved, err := s3.NewDefaultEndpointResolverV2().ResolveEndpoint(context.Background(), params)
-	if err != nil {
+	// Path-style exactly when the client's own choice is the address it
+	// would use if path-style were forced. Comparing the URIs, not looking
+	// for "bucket." at the front of the host, which an endpoint host can
+	// itself begin with (bucket "127" on 127.0.0.1).
+	auto, ok := resolve(false)
+	if !ok {
 		// The SDK cannot address this bucket at all; writes fail too. Keep
-		// the configured style rather than guess.
+		// virtual-hosted, the configured style.
 		return false
 	}
-	return !strings.HasPrefix(strings.ToLower(resolved.URI.Host), strings.ToLower(bucket)+".")
+	forced, ok := resolve(true)
+	return ok && auto == forced
 }
 
 // endpointHostIsIP reports whether the endpoint's host, port and brackets

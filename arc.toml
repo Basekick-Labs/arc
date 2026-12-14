@@ -873,7 +873,7 @@ local_path = "./data/backups"           # Directory for local backups; see the r
 # s3_region = "us-east-1"
 # s3_endpoint = ""                       # set for MinIO/SeaweedFS
 # s3_use_ssl = true                      # only for an endpoint written without http:// or https://
-# s3_path_style = false                  # required for MinIO
+# s3_path_style = false                  # true for MinIO/SeaweedFS
 #                                        # a private CA: AWS_CA_BUNDLE (no per-target key yet)
 # s3_access_key = ""                     # prefer ARC_BACKUP_TARGETS_AUDIT_S3_ACCESS_KEY
 # s3_secret_key = ""                     # prefer ARC_BACKUP_TARGETS_AUDIT_S3_SECRET_KEY

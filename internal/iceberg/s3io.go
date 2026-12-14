@@ -34,7 +34,10 @@ type s3Settings interface {
 //     resolution alone (FIPS, dual-stack, partitions), as Arc's client does.
 //   - s3.force-virtual-addressing is always present: iceberg-go defaults to
 //     path style whenever an endpoint is set, Arc to virtual-hosted style
-//     unless storage.s3_path_style is on.
+//     unless storage.s3_path_style is on. "true" only sets the client's
+//     UsePathStyle to false: the SDK still falls back to path-style for an
+//     IP-address host or a bucket that cannot be a DNS label, as Arc's own
+//     client and (since #2058) its query secret do.
 func s3CatalogProps(set storage.S3ClientSettings) iceberg.Properties {
 	props := iceberg.Properties{
 		iceio.S3EndpointURL:            set.Endpoint,

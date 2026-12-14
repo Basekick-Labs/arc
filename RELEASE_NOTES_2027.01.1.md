@@ -4,12 +4,13 @@
 
 ## Fix: S3 queries use path-style addressing wherever writes do, for an IP endpoint or a bucket name with a dot ([#2058](https://github.com/Basekick-Labs/arc/issues/2058))
 
-**Who is affected:** S3-compatible storage with `s3_path_style = false` (the built-in default) whose endpoint host is an IP address, such as `http://10.0.0.5:9000`, or whose bucket name cannot be a DNS label: it contains a dot, has upper case, or is shorter than three characters. This holds whether the endpoint is configured or comes from `AWS_ENDPOINT_URL`.
+**Who is affected:** S3 or S3-compatible storage with `s3_path_style = false` (the built-in default) whose endpoint host is an IP address, such as `http://10.0.0.5:9000`, or whose bucket name cannot be a DNS label: it contains a dot, has upper case, or is shorter than three characters. This holds whether the endpoint is configured or comes from `AWS_ENDPOINT_URL`.
 
 The AWS SDK, which Arc uses for writes, quietly falls back to path-style addressing in those cases: `http://10.0.0.5:9000/arc/...`. The DuckDB secret queries use did not fall back, and sent every query to `http://arc.10.0.0.5:9000/...`. Ingest worked, but queries did not:
 - With an IP endpoint, every query failed with `Could not resolve hostname`.
-- With a dotted bucket, queries either failed the certificate check over HTTPS, or, over plain HTTP on a local SeaweedFS, quietly returned no rows.
+- With a dotted bucket, queries failed to resolve the host (a custom endpoint), failed the certificate check (AWS), or, over plain HTTP on a local SeaweedFS, quietly returned no rows.
 
+The query secret now asks the AWS SDK's own endpoint resolver how it addresses each tier's bucket, and uses the same style. Arc logs an Info line at startup when a tier's queries use path-style although `s3_path_style` is false. The primary and cold tiers are decided separately, from their own bucket and endpoint. `s3_path_style = true`, the workaround, keeps working and is no longer needed for this.
 The query secret now asks the AWS SDK's own endpoint resolver how it addresses each tier's bucket, and uses the same style. The primary and cold tiers are decided separately, from their own bucket and endpoint. `s3_path_style = true`, the workaround, keeps working and is no longer needed for this.
 ## New: the enterprise Helm chart mounts a private CA bundle for S3 ([#2050](https://github.com/Basekick-Labs/arc/issues/2050))
 
