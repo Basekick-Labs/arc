@@ -2,11 +2,29 @@
 
 > **Status:** Planned — January 2027 release.
 
+## New: the enterprise Helm chart mounts a private CA bundle for S3 ([#2050](https://github.com/Basekick-Labs/arc/issues/2050))
+
+`storage.s3CaBundle` in the `arc-enterprise` chart names an existing Secret or ConfigMap holding a PEM CA bundle, and the key inside it (default `ca.crt`). Examples are a trust-manager Bundle target, or OpenShift's injected bundle with `key: ca-bundle.crt`.
+
+The chart mounts it read-only on the writer, reader and compactor at `/etc/arc/s3-ca/<key>`, and sets `storage.s3_ca_cert_file` for an external S3 store ([#2045](https://github.com/Basekick-Labs/arc/issues/2045)).
+
+- **An S3 cold tier** enabled through the roles' `extraEnv`: set `coldTier: true`. The chart then sets `tiered_storage.cold.s3_ca_cert_file` to the same file, and the primary key too when primary storage is S3, since Arc requires both to name the same file.
+- **Mounted as a single file** (`subPath`), which updates only when a container restarts. DuckDB keeps the path it resolved, so a directory mount's symlink swap on a Secret update would break every S3 query. After changing the bundle, roll every pod; Arc loads it once in any case.
+- **Render-time refusals:**
+  - both a Secret and a ConfigMap;
+  - `coldTier` without a bundle;
+  - a bundle nothing would read: the bundled SeaweedFS, which serves plain HTTP, or an `http://` endpoint;
+  - the same variables in a role's `extraEnv`;
+  - an S3 cold tier in `extraEnv` without `coldTier`, which Arc itself would refuse at startup.
+- **Arc version.** It needs Arc 27.01.1 or later; an older image ignores the variables, and the install notes say so.
+- **Trust store.** The bundle replaces the system trust store, as the Arc setting does. For a store with a public certificate, put the public roots in it too. With a GCS primary and an S3 cold tier this includes Google's roots: Arc's query engine keeps one bundle and uses it for `gs://` reads as well.
+
 ## Docs: `arc.toml` no longer claims path-style S3 addressing fails on AWS ([#2057](https://github.com/Basekick-Labs/arc/issues/2057))
 
 The shipped `arc.toml` said that real AWS S3 needs `s3_path_style = false`, "or every read fails with 403 Forbidden / AccessDenied". Tested against a new AWS bucket (us-east-2), path-style writes and queries both work, with no endpoint and with an explicit regional endpoint. They also work with `s3_use_ssl = false` on a build from before #2039's fix.
 
 The comment now says what holds: AWS recommends virtual-hosted style and treats path-style as legacy, so set `s3_path_style = false` for AWS. That is Arc's built-in default; the sample file sets `true` for MinIO and SeaweedFS.
+
 ## Fix: with `AWS_ENDPOINT_URL` and no `s3_endpoint`, queries read the store that writes go to ([#2046](https://github.com/Basekick-Labs/arc/issues/2046))
 
 **Who is affected:** an S3-compatible primary or cold tier whose endpoint comes from the AWS environment rather than from Arc's key. That means `storage.s3_endpoint` (or `tiered_storage.cold.s3_endpoint`) is empty, and one of these names the store:
@@ -82,13 +100,13 @@ A key set on a tier that is not an active S3 tier is ignored, with a warning. A 
 
 The file needs no `allowed_directories` entry in the query sandbox. **Restart after changing it**:
 - The writers load it once.
-- DuckDB keeps reading the file it resolved at startup. With a Kubernetes secret volume, an update makes S3 queries fail until the pod restarts.
+- DuckDB keeps reading the file it resolved at startup. With a Kubernetes secret volume mounted as a directory, an update makes S3 queries fail until the pod restarts. The enterprise Helm chart mounts it as a single file, which avoids this ([#2050](https://github.com/Basekick-Labs/arc/issues/2050), above).
 
 Unchanged, and still on `AWS_CA_BUNDLE` and the system trust store:
 - Backup targets and the edge-sync relay ([#2051](https://github.com/Basekick-Labs/arc/issues/2051)).
 - AWS credential calls (STS, SSO) and Glue, which go to AWS rather than to the store.
 
-The enterprise Helm chart cannot mount the file yet ([#2050](https://github.com/Basekick-Labs/arc/issues/2050)).
+The enterprise Helm chart mounts it with `storage.s3CaBundle` ([#2050](https://github.com/Basekick-Labs/arc/issues/2050), above).
 
 ## Fix: a compaction manifest that cannot be read at startup is retried until it reads, instead of skipped, so an interrupted compaction's rows stop being counted twice as soon as it does ([#2043](https://github.com/Basekick-Labs/arc/issues/2043))
 
@@ -946,7 +964,6 @@ taking the lease for the first time; on a shared bucket that is the lease holder
 run when it takes the lease instead of at its next timed pass. The final export at shutdown
 ([#1886](https://github.com/Basekick-Labs/arc/issues/1886)) does the same when the lease came back just
 before it.
-
 
 ## Change: an Iceberg pass that a compaction raced is retried within seconds, and counted ([#1755](https://github.com/Basekick-Labs/arc/issues/1755))
 

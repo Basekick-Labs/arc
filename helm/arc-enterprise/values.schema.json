@@ -257,6 +257,29 @@
               "type": "string"
             }
           }
+        },
+        "s3CaBundle": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "description": "Private CA bundle for S3 (#2050): an existing Secret or ConfigMap (one), mounted as storage.s3_ca_cert_file and, with coldTier, tiered_storage.cold.s3_ca_cert_file. Arc 27.01.1+.",
+          "properties": {
+            "existingSecret": {
+              "type": "string"
+            },
+            "existingConfigMap": {
+              "type": "string"
+            },
+            "key": {
+              "type": "string",
+              "pattern": "^[-_a-zA-Z0-9][-._a-zA-Z0-9]*$"
+            },
+            "coldTier": {
+              "type": "boolean"
+            }
+          }
         }
       }
     },

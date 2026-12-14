@@ -172,6 +172,27 @@ storage:
       credentialsSecret: ""        # Secret with a service-account key
       credentialsKey: key.json     # key inside that Secret
 
+  # A private CA for S3 (Arc 27.01.1+, #2045/#2050): a PEM bundle from an
+  # existing Secret or ConfigMap (one of them), mounted read-only on every
+  # Arc role at /etc/arc/s3-ca/<key> and passed as storage.s3_ca_cert_file.
+  # It REPLACES the system trust store for Arc's S3 writes and queries: for a
+  # store with a public certificate (or an AWS tier next to a private one),
+  # put the public roots in the same bundle; with a GCS primary and an S3
+  # cold tier, Arc's query engine uses it for gs:// reads too. Applies to an
+  # external S3 store (storage.mode=shared, shared.backend=s3,
+  # shared.external=true, an endpoint that is not plain HTTP). coldTier=true
+  # also passes it as tiered_storage.cold.s3_ca_cert_file, for an S3 cold
+  # tier enabled through the roles' extraEnv; Arc requires both keys to name
+  # the same file, so the chart sets both. Mounted as a single file, which
+  # updates only when a container restarts: after changing the bundle, roll
+  # every pod (kubectl rollout restart statefulset ...). An Arc image older
+  # than 27.01.1 ignores it.
+  s3CaBundle:
+    existingSecret: ""
+    existingConfigMap: ""          # e.g. a trust-manager Bundle target
+    key: ca.crt                    # OpenShift's injected bundle uses ca-bundle.crt
+    coldTier: false
+
   # Settings for local mode (peer replication). `storageClass` here is a
   # fallback used by any role that does not set its own persistence.storageClass.
   local:
