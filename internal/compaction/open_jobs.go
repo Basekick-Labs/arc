@@ -41,6 +41,13 @@ type OpenJobs struct {
 	// cached listing taken before it would lack the output while the inputs
 	// are already left out (SetOnOutputSeen).
 	onOutputSeen atomic.Pointer[func()]
+	// unresolved holds crash-recovery manifests that could not be read since
+	// startup, by path, each with the database its path names (#2043); the
+	// job each one records is missing from jobs. unresolvedAll is set while
+	// the manifest listing itself fails, which leaves every database unknown.
+	// Both are guarded by mu.
+	unresolved    map[string]string
+	unresolvedAll bool
 }
 
 // SetOnOutputSeen sets what runs the first time a job's output is seen in
@@ -99,13 +106,17 @@ func (a *OpenJobs) finish(output string, sourcesDeleted bool) {
 	}
 }
 
-// sync makes the registry agree with the crash-recovery manifests in storage:
-// a manifest is a job whose inputs may not all be gone; a finished entry
-// without one is over. Running entries are kept (their manifest may not be
-// written yet).
-func (a *OpenJobs) sync(manifests map[string]*Manifest) {
+// adopt registers the jobs recorded by crash-recovery manifests read from
+// storage: each one is a job whose output and inputs may both be in storage.
+// It only adds. An output already registered keeps its entry (a job this
+// process is running, or one an earlier adoption added), taking the
+// manifest's input list, and nothing is removed: entries leave through drop, finish and pruneFinished, which check
+// the job itself. Removing an entry because a listing lacked its manifest is
+// how a startup pass would drop a job a cycle registered meanwhile, or one
+// whose manifest it could not read (#2043). It reports the outputs it added.
+func (a *OpenJobs) adopt(manifests map[string]*Manifest) []string {
 	a.mu.Lock()
-	changed := false
+	var added []string
 	for path, man := range manifests {
 		if man == nil || man.OutputPath == "" {
 			continue
@@ -116,20 +127,38 @@ func (a *OpenJobs) sync(manifests map[string]*Manifest) {
 			continue
 		}
 		a.jobs[out] = &openJob{output: out, manifestPath: path, inputs: man.InputFiles}
-		changed = true
-	}
-	for out, j := range a.jobs {
-		if j.running {
-			continue
-		}
-		if _, ok := manifests[j.manifestPath]; !ok {
-			delete(a.jobs, out)
-			changed = true
-		}
+		added = append(added, out)
 	}
 	a.mu.Unlock()
-	if changed {
+	if len(added) > 0 {
 		a.gen.Add(1)
+	}
+	return added
+}
+
+// setUnresolved records which crash-recovery manifests could not be read
+// (path -> database), and whether the listing itself failed. Open reports
+// those databases open until a later call clears them.
+func (a *OpenJobs) setUnresolved(paths map[string]string, all bool) {
+	a.mu.Lock()
+	a.unresolved, a.unresolvedAll = paths, all
+	a.mu.Unlock()
+	a.gen.Add(1)
+}
+
+// dropIfManifestGone drops the job with this output when its manifest no
+// longer exists: an adoption that raced with recovery completing the job
+// (it read the manifest, then recovery deleted the inputs and the manifest)
+// must not leave an entry nothing on this node may ever prune.
+func (a *OpenJobs) dropIfManifestGone(ctx context.Context, output string) {
+	a.mu.Lock()
+	j, ok := a.jobs[output]
+	a.mu.Unlock()
+	if !ok || j.manifestPath == "" {
+		return
+	}
+	if exists, err := a.backend.Exists(ctx, j.manifestPath); err == nil && !exists {
+		a.drop(j)
 	}
 }
 
@@ -168,6 +197,17 @@ func (a *OpenJobs) Open(prefix string) bool {
 	defer a.mu.Unlock()
 	for out := range a.jobs {
 		if strings.HasPrefix(out, prefix) {
+			return true
+		}
+	}
+	// A job whose manifest could not be read is not in jobs, but it may be
+	// open under any measurement of its database (#2043): a read there must
+	// not be cached, and a re-home there must wait.
+	if a.unresolvedAll {
+		return true
+	}
+	for _, db := range a.unresolved {
+		if db == "" || strings.HasPrefix(prefix, db+"/") {
 			return true
 		}
 	}

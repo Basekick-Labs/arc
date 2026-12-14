@@ -141,8 +141,11 @@ type Metrics struct {
 	// compactionInputsMisfiled: inputs a job refused because they hold rows
 	// outside the partition they sit in (#1825); the gauge is how many files
 	// compaction leaves alone for that now.
-	compactionInputsMisfiled     atomic.Int64
-	compactionFilesMisfiled      atomic.Int64
+	compactionInputsMisfiled atomic.Int64
+	compactionFilesMisfiled  atomic.Int64
+	// compactionOpenJobsUnresolved: crash-recovery manifests that could not
+	// be read since startup, so their job is not yet in OpenJobs (#2043).
+	compactionOpenJobsUnresolved atomic.Int64
 	compactionFilesCompacted     atomic.Int64
 	compactionBytesRead          atomic.Int64
 	compactionBytesWritten       atomic.Int64
@@ -804,6 +807,7 @@ func (m *Metrics) compactionScheduledSkipsTotal() int64 {
 func (m *Metrics) SetCompactionPartitionsTooWide(n int64)  { m.compactionPartitionsTooWide.Store(n) }
 func (m *Metrics) AddCompactionInputsMisfiled(n int64)     { m.compactionInputsMisfiled.Add(n) }
 func (m *Metrics) SetCompactionFilesMisfiled(n int64)      { m.compactionFilesMisfiled.Store(n) }
+func (m *Metrics) SetCompactionOpenJobsUnresolved(n int64) { m.compactionOpenJobsUnresolved.Store(n) }
 func (m *Metrics) IncCompactionFilesCompacted(count int64) { m.compactionFilesCompacted.Add(count) }
 func (m *Metrics) IncCompactionBytesRead(bytes int64)      { m.compactionBytesRead.Add(bytes) }
 func (m *Metrics) IncCompactionBytesWritten(bytes int64)   { m.compactionBytesWritten.Add(bytes) }
@@ -1548,6 +1552,7 @@ func (m *Metrics) Snapshot() map[string]interface{} {
 		"compaction_partitions_too_wide":         m.compactionPartitionsTooWide.Load(),
 		"compaction_inputs_misfiled":             m.compactionInputsMisfiled.Load(),
 		"compaction_files_misfiled":              m.compactionFilesMisfiled.Load(),
+		"compaction_open_jobs_unresolved":        m.compactionOpenJobsUnresolved.Load(),
 		"compaction_files_compacted":             m.compactionFilesCompacted.Load(),
 		"compaction_bytes_read":                  m.compactionBytesRead.Load(),
 		"compaction_bytes_written":               m.compactionBytesWritten.Load(),
@@ -2056,6 +2061,10 @@ func (m *Metrics) PrometheusFormat() string {
 	b = append(b, "# HELP arc_compaction_files_misfiled Files compaction leaves alone on this node because they hold rows outside the hour or day of the directory they sit in (GET /api/v1/compaction/misfiled lists them)\n"...)
 	b = append(b, "# TYPE arc_compaction_files_misfiled gauge\n"...)
 	b = appendMetric(b, "arc_compaction_files_misfiled", float64(m.compactionFilesMisfiled.Load()))
+
+	b = append(b, "# HELP arc_compaction_open_jobs_unresolved Compaction crash-recovery manifests this node could not read since startup (1 while the manifest listing itself fails); until they are read, queries over their databases may count an interrupted compaction's rows twice\n"...)
+	b = append(b, "# TYPE arc_compaction_open_jobs_unresolved gauge\n"...)
+	b = appendMetric(b, "arc_compaction_open_jobs_unresolved", float64(m.compactionOpenJobsUnresolved.Load()))
 
 	b = append(b, "# HELP arc_compaction_files_compacted_total Input files compacted by successful compaction attempts (a staged job: before the cluster commits it)\n"...)
 	b = append(b, "# TYPE arc_compaction_files_compacted_total counter\n"...)

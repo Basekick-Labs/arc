@@ -2,6 +2,20 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Fix: a compaction manifest that cannot be read at startup no longer leaves an interrupted compaction's rows counted twice ([#2043](https://github.com/Basekick-Labs/arc/issues/2043))
+
+**Who is affected:** deployments where compaction was interrupted between writing its output and deleting its inputs (a crash, a kill, or a failed delete), and where, at the next start, reading that job's crash-recovery manifest failed for a transient reason. Examples are object-store throttling, a timeout, or credentials not yet available at boot.
+
+At startup, Arc reads every surviving manifest so that queries count each such job's rows once: the output, or the inputs, never both. A manifest whose read failed was silently skipped, and so was every manifest when the listing itself failed. Queries over that partition then returned every row twice until the next compaction cycle's recovery finished the job. That can be up to an hour with the default schedule, a day with only the daily tier, and never on a node that runs no compaction cycles. A continuous query that ran in that window stored the doubled result.
+
+Now:
+- A read that fails for any reason other than "not found" or "unparseable" is retried for a few seconds before queries are served.
+- Whatever is still unreadable is retried in the background until it reads, and each job is added as soon as its manifest reads.
+- While a manifest is unreadable, reads over its database are not cached and a re-home there waits. With the listing failing, this applies to every database.
+- Arc logs an Error naming the manifests, and the new gauge `arc_compaction_open_jobs_unresolved` reports how many remain. Alert on it if continuous queries matter to you.
+
+The startup pass also no longer removes jobs: a job a compaction cycle registered during a slow boot keeps its entry.
+
 ## Fix: queries over S3 use the endpoint's scheme, so an `https://` endpoint no longer reads over plain HTTP ([#2039](https://github.com/Basekick-Labs/arc/issues/2039))
 
 **Who is affected:** S3-compatible primary or cold storage whose `s3_endpoint` is written with a scheme that `s3_use_ssl` contradicts.

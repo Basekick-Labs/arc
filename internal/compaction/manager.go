@@ -237,7 +237,11 @@ func (o CycleRecord) clone() CycleRecord {
 type Manager struct {
 	// OpenJobs is the legacy jobs whose output and inputs can both be in
 	// storage; queries read one side of each (never nil).
-	OpenJobs        *OpenJobs
+	OpenJobs *OpenJobs
+	// openJobsPending is the crash-recovery manifests SyncOpenJobs could not
+	// read (#2043). SyncOpenJobs fills it; ResolveOpenJobs, started after it
+	// returns, then owns it.
+	openJobsPending openJobsPending
 	StorageBackend  storage.Backend
 	LockManager     *LockManager
 	ManifestManager *ManifestManager
@@ -3570,32 +3574,6 @@ func (m *Manager) JobHistory(limit int, cycleID int64) (page JobHistoryPage) {
 		page.Jobs = append(page.Jobs, copied)
 	}
 	return page
-}
-
-// SyncOpenJobs makes OpenJobs agree with the crash-recovery manifests in
-// storage: a job whose manifest survived (a failed delete, a crash, an
-// earlier process) still has inputs beside its output; a finished one whose
-// manifest is gone is over. Called at startup, before queries are served;
-// each cycle then drops finished jobs whose manifest recovery removed
-// (OpenJobs.pruneFinished).
-func (m *Manager) SyncOpenJobs(ctx context.Context) {
-	if m == nil || m.ManifestManager == nil {
-		return
-	}
-	paths, err := m.ManifestManager.ListManifests(ctx)
-	if err != nil {
-		m.logger.Warn().Err(err).Msg("Could not list compaction manifests; in-progress compaction outputs are not reconciled this time")
-		return
-	}
-	manifests := make(map[string]*Manifest, len(paths))
-	for _, p := range paths {
-		man, err := m.ManifestManager.ReadManifest(ctx, p)
-		if err != nil {
-			continue
-		}
-		manifests[p] = man
-	}
-	m.OpenJobs.sync(manifests)
 }
 
 // jobOver reports a subprocess result after which a job's output and inputs
