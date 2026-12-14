@@ -170,6 +170,46 @@ The identity needs `roles/storage.objectAdmin` on the bucket, plus
 bucket without hierarchical namespace or requester pays, and turn soft delete
 off: compaction deletes continuously.
 
+### Private CA for S3 (27.01.1+)
+
+When an external S3 store's certificate comes from a private CA (an on-prem
+MinIO or SeaweedFS, a TLS-intercepting proxy), hand Arc the CA bundle from an
+existing Secret or ConfigMap. The chart mounts it read-only on every Arc role
+and sets `storage.s3_ca_cert_file`, which both Arc's S3 writes and its DuckDB
+queries trust.
+
+```bash
+kubectl create configmap s3-ca --from-file=ca.crt=./ca.crt
+```
+
+```yaml
+storage:
+  mode: shared
+  shared:
+    external: true
+    endpoint: https://minio.corp.internal:9000
+  s3CaBundle:
+    existingConfigMap: s3-ca        # or existingSecret
+    key: ca.crt                     # OpenShift's injected bundle: ca-bundle.crt
+```
+
+- **The bundle replaces the system trust store.** For a store with a public
+  certificate, or a private primary next to an AWS cold tier, put the public
+  roots in the same bundle (`cat /etc/ssl/certs/ca-certificates.crt ca.crt`).
+- **An S3 cold tier** (enabled through the roles' `extraEnv`): set
+  `s3CaBundle.coldTier: true`. The chart then sets
+  `tiered_storage.cold.s3_ca_cert_file` to the same file, and, when primary
+  storage is S3 too, the primary key as well: Arc requires both to name the
+  same file. The chart refuses an S3 cold tier in `extraEnv` without it.
+- **Restart after changing the bundle.** It is mounted as a single file
+  (`subPath`), which never updates: a directory mount would swap the file
+  under DuckDB, which keeps the resolved path, and break every S3 query until
+  the pod restarted. Arc loads the bundle once anyway, so
+  `kubectl rollout restart statefulset ...` after a change.
+- The chart refuses a bundle on the bundled SeaweedFS (plain HTTP) or on an
+  `http://` endpoint, where nothing would read it, and the same variables in
+  `extraEnv`.
+
 ### Offline licence file (air-gapped clusters)
 
 Arc can verify an offline licence file from disk, with no activation calls to the licence server. Use it **instead of** `license.key`: Arc uses the file and ignores any key, so the chart refuses both.

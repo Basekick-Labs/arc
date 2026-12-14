@@ -15,6 +15,13 @@ Google Cloud Storage: gs://{{ .Values.storage.shared.bucket }}/{{ .Values.storag
 External object storage: {{ .Values.storage.shared.endpoint }}
   {{- end }}
 {{- end }}
+{{- if eq (include "arc-enterprise.s3CaBundleSet" .) "true" }}
+{{- $b := .Values.storage.s3CaBundle }}
+
+S3 CA bundle: {{ include "arc-enterprise.s3CaBundlePath" . }} ({{ if $b.existingSecret }}Secret {{ $b.existingSecret }}{{ else }}ConfigMap {{ $b.existingConfigMap }}{{ end }}), the only roots Arc trusts for{{ if eq (include "arc-enterprise.s3CaBundlePrimary" .) "true" }} primary storage{{ end }}{{ if and (eq (include "arc-enterprise.s3CaBundlePrimary" .) "true") (eq (include "arc-enterprise.s3CaBundleColdTier" .) "true") }} and{{ end }}{{ if eq (include "arc-enterprise.s3CaBundleColdTier" .) "true" }} the S3 cold tier (which takes effect only once the roles' extraEnv enables it){{ end }}.
+  Needs Arc 27.01.1 or later; an older image ignores it. Mounted as a single
+  file: after changing the bundle, restart the pods (kubectl rollout restart).
+{{- end }}
 
 Licence: {{ if eq (include "arc-enterprise.licenseFileSet" .) "true" }}offline file /etc/arc/license/{{ include "arc-enterprise.licenseFileKey" . }} (Secret {{ include "arc-enterprise.licenseFileSecretName" . }}){{ else }}key (Secret {{ include "arc-enterprise.licenseSecretName" . }}){{ end }}
   Check it took: GET /health on any pod; "license"."status" must not be

@@ -65,6 +65,7 @@ spec:
             - name: ARC_COMPACTION_ENABLED
               value: "true"
             {{- include "arc-enterprise.storageEnv" . | nindent 12 }}
+            {{- include "arc-enterprise.s3CaBundleEnv" . | nindent 12 }}
             {{- with .Values.compactor.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -72,6 +73,7 @@ spec:
             - name: data
               mountPath: /app/data
             {{- include "arc-enterprise.gcsVolumeMount" . | nindent 12 }}
+            {{- include "arc-enterprise.s3CaBundleVolumeMount" . | nindent 12 }}
             {{- if eq (include "arc-enterprise.licenseFileSet" .) "true" }}
             {{- include "arc-enterprise.licenseFileVolumeMount" . | nindent 12 }}
             {{- end }}
@@ -107,9 +109,10 @@ spec:
             periodSeconds: 5
           resources:
             {{- toYaml .Values.compactor.resources | nindent 12 }}
-      {{- if or .Values.cluster.tls.enabled (eq (include "arc-enterprise.gcsKeyMounted" .) "true") (eq (include "arc-enterprise.licenseFileSet" .) "true") }}
+      {{- if or .Values.cluster.tls.enabled (eq (include "arc-enterprise.gcsKeyMounted" .) "true") (eq (include "arc-enterprise.licenseFileSet" .) "true") (eq (include "arc-enterprise.s3CaBundleSet" .) "true") }}
       volumes:
         {{- include "arc-enterprise.gcsVolume" . | nindent 8 }}
+        {{- include "arc-enterprise.s3CaBundleVolume" . | nindent 8 }}
         {{- if eq (include "arc-enterprise.licenseFileSet" .) "true" }}
         {{- include "arc-enterprise.licenseFileVolume" . | nindent 8 }}
         {{- end }}

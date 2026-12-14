@@ -327,6 +327,12 @@ jobs:
       - name: Enterprise chart offline licence file
         run: bash scripts/test_enterprise_license_file.sh helm/arc-enterprise
 
+      # S3 CA bundle: a Secret or ConfigMap mounted as one file (subPath) on
+      # every Arc role with storage.s3_ca_cert_file (and, with coldTier, the
+      # cold key, as Arc requires both to match), and the refusals (#2050).
+      - name: Enterprise chart S3 CA bundle
+        run: bash scripts/test_enterprise_s3_ca_bundle.sh helm/arc-enterprise
+
       # writer.podManagementPolicy: OrderedReady rendered as no field,
       # Parallel when asked, and the live-StatefulSet check (switching an
       # installed release, scale-down under Parallel) (#1995).

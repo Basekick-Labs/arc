@@ -24,6 +24,7 @@ that template, so validation fires exactly once).
 {{- include "arc-enterprise.validate.externalStorageCredentials" . -}}
 {{- include "arc-enterprise.validate.seaweedfsCredentials" . -}}
 {{- include "arc-enterprise.validate.podDisruptionBudget" . -}}
+{{- include "arc-enterprise.validate.s3CaBundle" . -}}
 {{- include "arc-enterprise.validate.writerPodManagement" . -}}
 {{- end }}
 
@@ -419,3 +420,49 @@ Call as: include "arc-enterprise.writerPodManagementCheck" (dict "ctx" . "live" 
 {{- end -}}
 {{- end -}}
 {{- end }}
+
+{{/*
+storage.s3CaBundle (#2050). Refuses a bundle nothing would read, a cold-tier
+setup Arc itself would refuse at startup (it requires the primary and cold
+keys to name the same file when both tiers are S3), the same variables in a
+role's extraEnv, and a primary-only bundle on a plain-HTTP endpoint.
+*/}}
+{{- define "arc-enterprise.validate.s3CaBundle" -}}
+{{- $b := (.Values.storage | default dict).s3CaBundle | default dict -}}
+{{- $set := eq (include "arc-enterprise.s3CaBundleSet" .) "true" -}}
+{{- $primary := eq (include "arc-enterprise.s3CaBundlePrimary" .) "true" -}}
+{{- $cold := eq (include "arc-enterprise.s3CaBundleColdTier" .) "true" -}}
+{{- if and $b.existingSecret $b.existingConfigMap -}}
+{{- fail "set storage.s3CaBundle.existingSecret or storage.s3CaBundle.existingConfigMap, not both" -}}
+{{- end -}}
+{{- if and ($b.coldTier | default false) (not $set) -}}
+{{- fail "storage.s3CaBundle.coldTier=true needs a bundle: set storage.s3CaBundle.existingSecret or storage.s3CaBundle.existingConfigMap" -}}
+{{- end -}}
+{{- if and $set (not $primary) (not $cold) -}}
+{{- fail "storage.s3CaBundle is set but nothing would read it: it applies to an external S3 store (storage.mode=shared, storage.shared.backend=s3, storage.shared.external=true; the bundled SeaweedFS serves plain HTTP), or, with storage.s3CaBundle.coldTier=true, to an S3 cold tier enabled through the roles' extraEnv" -}}
+{{- end -}}
+{{- /* An S3 cold tier enabled through extraEnv (the backend defaults to s3). */ -}}
+{{- $coldS3 := false -}}
+{{- range $role := list "writer" "reader" "compactor" -}}
+{{- $env := dict -}}
+{{- range (index $.Values $role).extraEnv -}}
+{{- $_ := set $env (toString .name) (lower (toString (.value | default ""))) -}}
+{{- if and $set (has (toString .name) (list "ARC_STORAGE_S3_CA_CERT_FILE" "ARC_TIERED_STORAGE_COLD_S3_CA_CERT_FILE")) -}}
+{{- fail (printf "%s.extraEnv sets %s, which storage.s3CaBundle sets: remove it from extraEnv" $role .name) -}}
+{{- end -}}
+{{- end -}}
+{{- if and (eq (get $env "ARC_TIERED_STORAGE_ENABLED") "true") (eq (get $env "ARC_TIERED_STORAGE_COLD_ENABLED") "true") (has (get $env "ARC_TIERED_STORAGE_COLD_BACKEND") (list "" "s3")) -}}
+{{- $coldS3 = true -}}
+{{- end -}}
+{{- end -}}
+{{- if and $primary (not $cold) $coldS3 -}}
+{{- fail "the roles' extraEnv enables an S3 cold tier, and storage.s3CaBundle applies to primary storage: set storage.s3CaBundle.coldTier=true. Arc requires both tiers' s3_ca_cert_file to name the same file and refuses to start otherwise" -}}
+{{- end -}}
+{{- if and $primary (not $cold) -}}
+{{- $ep := lower (include "arc-enterprise.s3Endpoint" .) -}}
+{{- $useSSL := (.Values.storage.shared | default dict).useSSL | default false -}}
+{{- if or (hasPrefix "http://" $ep) (and $ep (not (contains "://" $ep)) (not $useSSL)) -}}
+{{- fail (printf "storage.s3CaBundle has no effect on a plain-HTTP endpoint (storage.shared.endpoint=%s, useSSL=%t): write https:// in storage.shared.endpoint" (include "arc-enterprise.s3Endpoint" .) $useSSL) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
