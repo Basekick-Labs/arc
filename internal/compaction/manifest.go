@@ -360,6 +360,13 @@ func (m *ManifestManager) recoverOrphanedManifestsWithHooks(ctx context.Context,
 			return recovered, errors.Join(recoveryErr, err)
 		}
 		manifest, err := m.ReadManifest(ctx, path)
+		if storage.IsNotFound(err) {
+			// Removed since the listing, by its job or by another node's
+			// recovery (#2041): there is nothing left to recover, and
+			// reporting it as a failure would mark the cycle failed for a
+			// manifest that is simply done. Not counted in recovered.
+			continue
+		}
 		if errors.Is(err, ErrManifestUnparseable) {
 			// The body will never decode on a later pass either, so retaining
 			// it would hold this file in the work set forever, and because
@@ -939,6 +946,18 @@ func (m *ManifestManager) GetFilesInManifests(ctx context.Context) (map[string]s
 				m.logger.Warn().Err(err).Str("manifest", manifestPath).
 					Msg("Compaction manifest cannot be parsed; candidate filtering ignores it until recovery parks it")
 			}
+			continue
+		}
+		if storage.IsNotFound(err) {
+			// Removed since the listing (#2041): a job of this cycle finished
+			// or failed, or recovery or parking removed it. Whoever removed
+			// it, a listing taken now would not name it either, so skipping
+			// it is the answer the next cycle gives; it exposes nothing that
+			// the delete had not already exposed. The one case this trusts
+			// the store for is a 404 for a key that exists, which none of
+			// the backends' read-after-write consistent stores answer, but a
+			// multi-site replica that lags (Ceph RGW across zones) can: there
+			// a live manifest's files become candidates for this cycle.
 			continue
 		}
 		if err != nil {
