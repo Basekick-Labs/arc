@@ -4,14 +4,20 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/feature/s3/manager"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/rs/zerolog"
 )
 
@@ -48,18 +54,10 @@ func TestWriteOutcomesClassification(t *testing.T) {
 		{"caller's body failed", context.Background, false, true, storeErr, ""},
 		{"cancelled error", context.Background, true, false, context.Canceled, ""},
 		{"context done at entry", expired, true, false, storeErr, ""},
-		{"deadline, body in hand, no caller deadline", context.Background, true, false, context.DeadlineExceeded, WriteFailed},
-		{"deadline, streamed body", context.Background, false, false, context.DeadlineExceeded, ""},
-		{"deadline, budget below the floor at entry", func() context.Context {
-			ctx, cancel := context.WithTimeout(context.Background(), writeDeadlineFloor/2)
-			t.Cleanup(cancel)
-			return ctx
-		}, true, false, context.DeadlineExceeded, ""},
-		{"deadline, budget above the floor at entry", func() context.Context {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*writeDeadlineFloor)
-			t.Cleanup(cancel)
-			return ctx
-		}, true, false, context.DeadlineExceeded, WriteFailed},
+		// A dial or response timeout with the caller's context live is the
+		// transport's: it counts, streamed or not.
+		{"transport timeout, body in hand", context.Background, true, false, fmt.Errorf("dial: %w", context.DeadlineExceeded), WriteFailed},
+		{"transport timeout, streamed body", context.Background, false, false, fmt.Errorf("dial: %w", context.DeadlineExceeded), WriteFailed},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -73,6 +71,37 @@ func TestWriteOutcomesClassification(t *testing.T) {
 			h := w.snapshot()
 			if h.LastWrite != tc.want {
 				t.Fatalf("LastWrite = %q, want %q", h.LastWrite, tc.want)
+			}
+		})
+	}
+}
+
+// The caller's own deadline firing counts only for a body in hand whose store
+// call ran at least writeDeadlineFloor.
+func TestWriteOutcomesCallerDeadline(t *testing.T) {
+	cases := []struct {
+		name    string
+		inHand  bool
+		elapsed time.Duration
+		want    string
+	}{
+		{"in hand, store call ran past the floor", true, 2 * writeDeadlineFloor, WriteFailed},
+		{"in hand, budget spent before the store was asked", true, 0, ""},
+		{"streamed body: the time may be the source's", false, 2 * writeDeadlineFloor, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(time.Hour))
+			defer cancel()
+			var w writeOutcomes
+			a := w.begin(ctx, tc.inHand)
+			a.start = time.Now().Add(-tc.elapsed)
+			expired, cancel2 := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+			defer cancel2()
+			a.ctx = expired
+			a.done(context.DeadlineExceeded)
+			if got := w.snapshot().LastWrite; got != tc.want {
+				t.Fatalf("LastWrite = %q, want %q", got, tc.want)
 			}
 		})
 	}
@@ -196,6 +225,53 @@ func TestS3StreamedBodyFailureIsTheCallers(t *testing.T) {
 		}
 		wantWrites(t, b, "", 0)
 	}
+}
+
+// The Uploader path with a wrapped (unrewindable, unknown-size) body: a store
+// failure counts there too, and a 409 conflict is neither outcome.
+func TestS3UploaderPathAndConflict(t *testing.T) {
+	var status atomic.Int32
+	status.Store(http.StatusInternalServerError)
+	b := s3BackendFor(t, s3Switch(&status))
+	b.uploader = manager.NewUploader(b.client)
+	if err := b.WriteReader(context.Background(), "db/m/x.parquet", &cutBody{}, 0); err == nil {
+		t.Fatal("WriteReader against a store answering 500 succeeded")
+	}
+	wantWrites(t, b, WriteFailed, 1)
+
+	conflict := s3BackendFor(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = io.WriteString(w, "<Error><Code>ConditionalRequestConflict</Code><Message>m</Message></Error>")
+	})
+	if _, err := conflict.WriteIfAbsent(context.Background(), "db/m/x.json", []byte("abc")); err == nil {
+		t.Fatal("WriteIfAbsent on a 409 succeeded")
+	}
+	wantWrites(t, conflict, "", 0)
+}
+
+// A store that cannot be reached at all fails a streamed write by a transport
+// timeout while the caller's context is still live: every cold migration
+// streams, so this must count.
+func TestS3UnreachableStoreFailsAStreamedWrite(t *testing.T) {
+	cfg := aws.Config{
+		Region:           "us-east-1",
+		Credentials:      credentials.NewStaticCredentialsProvider("key", "secret", ""),
+		RetryMaxAttempts: 1,
+		HTTPClient: &http.Client{Transport: &http.Transport{
+			DialContext: (&net.Dialer{Timeout: 200 * time.Millisecond}).DialContext,
+		}},
+	}
+	client := s3.NewFromConfig(cfg, func(o *s3.Options) {
+		o.BaseEndpoint = aws.String("http://10.255.255.1:9")
+		o.UsePathStyle = true
+	})
+	b := &S3Backend{client: client, uploader: manager.NewUploader(client), bucket: "b", logger: zerolog.Nop()}
+	if err := b.WriteReader(context.Background(), "db/m/x.parquet", &cutBody{}, 0); err == nil {
+		t.Fatal("WriteReader to an unreachable store succeeded")
+	}
+	wantWrites(t, b, WriteFailed, 1)
 }
 
 // --- Azure ---

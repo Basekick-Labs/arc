@@ -318,7 +318,8 @@ func (b *S3Backend) WriteIfAbsent(ctx context.Context, path string, data []byte)
 				attempt.done(nil) // the store answered: the key exists
 				return false, nil
 			case "ConditionalRequestConflict":
-				attempt.done(nil) // the store answered: another write is in flight
+				// Another conditional write to the key is in flight: nothing
+				// was written and the caller retries. Neither outcome.
 			default:
 				attempt.done(err)
 			}
@@ -390,6 +391,9 @@ func (b *S3Backend) writeReader(ctx context.Context, path string, reader io.Read
 			return fmt.Errorf("failed to read body for S3 upload: %w", err)
 		}
 		reader = bytes.NewReader(buf)
+		// The body is in hand from here, and the store has not been asked
+		// yet: the attempt starts now (#2055).
+		attempt = b.writes.begin(ctx, true)
 	}
 
 	// For small files with known size, use simple PutObject

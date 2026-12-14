@@ -124,3 +124,17 @@ func TestHealthOmitsWriteOutcomesBeforeAnyWrite(t *testing.T) {
 		t.Fatalf("unwired cold gauge = %d", n)
 	}
 }
+
+// Once a tier has been written, the failure count stays in the payload at 0,
+// so a consumer reads 0 rather than a missing field when writes recover.
+func TestHealthKeepsZeroFailuresOnceWritten(t *testing.T) {
+	okAt := time.Date(2026, 12, 14, 20, 0, 0, 0, time.UTC)
+	s := healthWriteServer(t, func() storage.WriteHealth {
+		return storage.WriteHealth{LastWrite: storage.WriteOK, LastOK: &okAt}
+	}, nil)
+	_, body := probeJSON(t, s, "/health")
+	hot := body["storage"].(map[string]any)["hot"].(map[string]any)
+	if hot["last_write"] != "ok" || hot["consecutive_write_failures"] != float64(0) {
+		t.Fatalf("hot = %v", hot)
+	}
+}

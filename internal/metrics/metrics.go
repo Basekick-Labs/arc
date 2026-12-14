@@ -1571,8 +1571,8 @@ func (m *Metrics) Snapshot() map[string]interface{} {
 		"storage_reads_total":                     m.storageReadsTotal.Load(),
 		"storage_read_bytes_total":                m.storageReadBytesTotal.Load(),
 		"storage_errors_total":                    m.storageErrorsTotal.Load(),
-		"storage_write_consecutive_failures_hot":  m.storageWriteConsecutiveFailures[0].Load(),
-		"storage_write_consecutive_failures_cold": m.storageWriteConsecutiveFailures[1].Load(),
+		"storage_write_consecutive_failures_hot":  m.StorageWriteConsecutiveFailures("hot"),
+		"storage_write_consecutive_failures_cold": m.StorageWriteConsecutiveFailures("cold"),
 
 		// Compaction
 		"compaction_jobs_total":                  m.compactionJobsTotal.Load(),

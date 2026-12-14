@@ -9,18 +9,19 @@
 Each tier's `state` in `/health` is a credential state: with static keys it reads `ok` for as long as the process runs. So when the store stopped answering, for example an S3 endpoint that went away, a revoked write permission or a full disk, `/health` stayed green while every flush failed and the rows waited in the WAL.
 
 Each tier entry under `storage` now also reports its writes:
-- `last_write`: `ok` or `failed`, the outcome of the most recent write to that tier's store.
-- `consecutive_write_failures`: failed writes since the last successful one.
+- `last_write`: `ok` or `failed`, the most recent recorded outcome of a write to that tier's store.
+- `consecutive_write_failures`: failed writes since the last successful one, `0` included.
 - `last_write_ok_at` and `last_write_failed_at`.
 
-They are absent until the tier has been written, so a node that never writes (a reader, a fresh start) shows none. A new gauge, `arc_storage_write_consecutive_failures{tier="hot"|"cold"}`, carries the count. Alert on it, for example `> 0` for a few minutes.
+They are absent until a write to the tier has been recorded, so a node that has not written since it started shows none. A new gauge, `arc_storage_write_consecutive_failures{tier="hot"|"cold"}`, carries the count; the JSON metrics carry it as `storage_write_consecutive_failures_hot` and `_cold`. Alert on it, for example `> 0` for a few minutes.
 
 **Report only.** `/health` still answers 200 with `status: ok`, because it is the liveness probe, and both Helm charts point liveness and startup probes at it. Restarting a pod does not fix a store that refuses writes. `/ready`, `/ready/write` and `/ready/read` do not read these fields.
 
 What counts as a failed write:
-- A write the store refused or did not answer. An expired deadline counts when the data was already in hand and the write had at least 5 seconds.
-- **Not counted:** the caller's own failures. These are a cancelled write (shutdown), a write whose deadline was spent before it started, and a body that failed or had the wrong length while streaming in, such as a peer fetch or an edge upload cut short.
-- **Not covered:** writes made by the compaction subprocess, which uses its own connection to the store, and server-side copies and moves. The fields carry no error text; the error is in the log.
+- A write the store refused, or one that failed reaching it: a refused connection, a DNS failure, a connection or response timeout.
+- When the caller's own deadline ran out, the write counts only if its data was already in hand and the store call itself ran for at least a second.
+- **Not counted:** the caller's own failures. These are a cancelled write (shutdown), a deadline spent before the store was asked, a body that failed or had the wrong length while streaming in (a peer fetch or an edge upload cut short), and a conditional write that lost a race with another one.
+- **Not covered:** writes made by the compaction subprocess, which uses its own connection to the store, and server-side copies, moves and adoptions of existing files. The fields carry no error text; the error is in the log.
 
 ## Fix: S3 queries use path-style addressing wherever writes do, for an IP endpoint or a bucket name with a dot ([#2058](https://github.com/Basekick-Labs/arc/issues/2058))
 

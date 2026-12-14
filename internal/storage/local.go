@@ -102,8 +102,9 @@ func (b *LocalBackend) Write(ctx context.Context, path string, data []byte) (ret
 	if err != nil {
 		return fmt.Errorf("invalid path: %w", err)
 	}
-	// Past validation every failure is the disk's (#2055).
-	attempt := b.writes.begin(ctx, true)
+	// Past validation every failure is the disk's (#2055). The disk does not
+	// honour ctx, so ctx does not decide the outcome either.
+	attempt := b.writes.begin(context.Background(), true)
 	defer func() { attempt.done(retErr) }()
 
 	dir := filepath.Dir(fullPath)
@@ -196,8 +197,8 @@ func (b *LocalBackend) WriteIfAbsent(ctx context.Context, path string, data []by
 		return false, fmt.Errorf("invalid path: %w", err)
 	}
 	// Past validation every failure is the disk's (#2055); a file already in
-	// place is an answer, not a failure.
-	attempt := b.writes.begin(ctx, true)
+	// place is an answer, not a failure. ctx is not honoured here either.
+	attempt := b.writes.begin(context.Background(), true)
 	defer func() { attempt.done(retErr) }()
 	dir := filepath.Dir(fullPath)
 	if err := b.ensureDir(dir); err != nil {
@@ -277,7 +278,7 @@ func (b *LocalBackend) WriteReader(ctx context.Context, path string, reader io.R
 	// not come from the staging file: a peer fetch or an edge upload cut
 	// short is the caller's (#2055). The body is not wrapped, so io.Copy
 	// keeps WriterTo/ReaderFrom.
-	attempt := b.writes.begin(ctx, isSeekable(reader))
+	attempt := b.writes.begin(context.Background(), isSeekable(reader))
 	defer func() { attempt.done(retErr) }()
 
 	dir := filepath.Dir(fullPath)
@@ -667,17 +668,22 @@ func (b *LocalBackend) AppendReader(ctx context.Context, path string, reader io.
 		return fmt.Errorf("invalid path: %w", err)
 	}
 
+	// Recorded past validation (#2055): a missing .part is the caller's stale
+	// offset, and a copy error that did not come from the .part is the
+	// body's (a resumed peer fetch), the caller's too. Any other failure to
+	// open the .part is the disk's.
+	attempt := b.writes.begin(context.Background(), false)
+	defer func() { attempt.done(retErr) }()
+
 	stagingPath := partPath(fullPath)
 	file, err := os.OpenFile(stagingPath, os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			attempt.blameCaller()
+		}
 		metrics.Get().IncStorageErrors()
 		return fmt.Errorf("failed to open staging file for append: %w", err)
 	}
-	// Recorded from here: a missing .part above is the caller's stale offset,
-	// and a copy error that did not come from the .part is the body's (a
-	// resumed peer fetch), the caller's too (#2055).
-	attempt := b.writes.begin(ctx, false)
-	defer func() { attempt.done(retErr) }()
 	// Close exactly once on every path, including a failed copy. Closing
 	// before promotion also makes close errors visible to the caller.
 	written, copyErr := io.Copy(file, reader)

@@ -20,10 +20,13 @@ import (
 //   - a failure of the caller's body (a peer fetch that dropped, an edge
 //     upload cut short, a body of the wrong length) is the caller's; see
 //     writeAttempt.track;
-//   - an expired deadline counts only for a body that was in hand when the
-//     write started and only when at least writeDeadlineFloor remained:
-//     with less, the caller had spent its budget before the store was asked,
-//     and with a streamed body the time may have gone to the source.
+//   - when the CALLER's deadline expired, the write counts only if its body
+//     was in hand and the store call itself had at least writeDeadlineFloor:
+//     with less the caller had spent its budget elsewhere (encoding, an
+//     earlier request), and with a streamed body the time may have gone to
+//     the source. A timeout while the caller's context is live is the
+//     transport's (a dial or response timeout against an unreachable store)
+//     and counts like any other store error, streamed or not.
 //
 // No error text is kept: /health is unauthenticated and store errors carry
 // bucket, host and key names.
@@ -48,9 +51,9 @@ type WriteHealthReporter interface {
 	WriteHealth() WriteHealth
 }
 
-// writeDeadlineFloor is the least time a write must have had for an expired
-// deadline to be the store's fault.
-const writeDeadlineFloor = 5 * time.Second
+// writeDeadlineFloor is the least time the store call must have run for the
+// caller's expired deadline to be the store's fault.
+const writeDeadlineFloor = time.Second
 
 // writeOutcomes is a backend's tracker. The zero value is ready to use, so a
 // backend built as a struct literal (tests) needs no setup.
@@ -92,29 +95,27 @@ func (w *writeOutcomes) snapshot() WriteHealth {
 	return h
 }
 
-// begin starts recording one write. inHand says the body was fully available
-// when the write started ([]byte, or a rewindable reader), which is what lets
-// an expired deadline count against the store.
+// begin starts recording one write, just before the store is asked. inHand
+// says the body is fully available ([]byte, or a rewindable reader), which
+// is what lets the caller's expired deadline count against the store.
 func (w *writeOutcomes) begin(ctx context.Context, inHand bool) *writeAttempt {
-	a := &writeAttempt{w: w, ctx: ctx}
+	a := &writeAttempt{w: w, ctx: ctx, inHand: inHand, start: time.Now()}
 	if ctx.Err() != nil {
 		a.skip = true
-		return a
-	}
-	if inHand {
-		dl, ok := ctx.Deadline()
-		a.deadlineCounts = !ok || time.Until(dl) >= writeDeadlineFloor
 	}
 	return a
 }
 
-// writeAttempt is one write in flight. done records its outcome once.
+// writeAttempt is one write in flight. done records its outcome once. Used
+// from the calling goroutine only; the body's failure flag is the one field
+// an SDK goroutine may write.
 type writeAttempt struct {
-	w              *writeOutcomes
-	ctx            context.Context
-	skip           bool
-	deadlineCounts bool
-	src            *sourceReader
+	w      *writeOutcomes
+	ctx    context.Context
+	inHand bool
+	start  time.Time
+	skip   bool
+	src    *sourceReader
 }
 
 // track wraps the caller's body so that a failure of the body is attributed
@@ -135,8 +136,13 @@ func (a *writeAttempt) blameCaller() {
 }
 
 // diskError reports whether a copy into the file at path failed on that file:
-// *os.File reports its own failures as a *fs.PathError naming it. Anything
-// else a copy returns came from the source.
+// *os.File reports its own failures as a *fs.PathError naming it, and a
+// source that is not a file or socket (an io.Pipe, an HTTP body: every
+// streamed caller today) returns its errors unwrapped. On Linux, a copy from
+// a file or socket goes through copy_file_range or splice and a failure on
+// the SOURCE side comes back as the same PathError; today's file sources are
+// local files on the node's own disks, so their read errors count against
+// local storage.
 func diskError(err error, path string) bool {
 	var pe *fs.PathError
 	return errors.As(err, &pe) && pe.Path == path
@@ -158,10 +164,12 @@ func (a *writeAttempt) done(err error) {
 	if errors.Is(err, context.Canceled) || errors.Is(a.ctx.Err(), context.Canceled) {
 		return
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(a.ctx.Err(), context.DeadlineExceeded) {
-		if !a.deadlineCounts {
-			return
-		}
+	// The caller's deadline fired. A transport timeout with the context
+	// still live (errors.Is(err, context.DeadlineExceeded) holds for a dial
+	// timeout too) falls through and counts.
+	if errors.Is(a.ctx.Err(), context.DeadlineExceeded) &&
+		(!a.inHand || time.Since(a.start) < writeDeadlineFloor) {
+		return
 	}
 	a.w.failed()
 }

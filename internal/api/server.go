@@ -489,13 +489,14 @@ func (s *Server) sampleDBStats() {
 // a reader served green /health for ~21h while every S3 query failed on
 // expired credentials (#603).
 //
-// A tier's "state" is its CREDENTIAL state. What the store answered this
-// node's writes is in last_write ("ok"/"failed"), consecutive_write_failures,
-// last_write_ok_at and last_write_failed_at (#2055): absent until a write
-// has been recorded, so a node that never writes shows none. No error text:
-// store errors carry bucket and host names. Not covered: writes made by the
-// compaction subprocess (its own backend instance), server-side copies and
-// moves, and failures of the caller's own body or spent deadline.
+// A tier's "state" is its CREDENTIAL state. How this node's writes to the
+// tier's store went is in last_write ("ok"/"failed": the most recent
+// recorded outcome), consecutive_write_failures, last_write_ok_at and
+// last_write_failed_at (#2055): absent until a write outcome has been
+// recorded. No error text: store errors carry bucket and host names. Not
+// covered: writes made by the compaction subprocess (its own backend
+// instance), server-side copies, moves and adoptions of existing files, and
+// failures of the caller's own body or spent deadline.
 //
 // "status" stays "ok" regardless of credential state or write outcomes:
 // /health is LIVENESS, and both Helm charts point liveness and startup probes
@@ -521,8 +522,12 @@ func (s *Server) healthHandler(c *fiber.Ctx) error {
 					continue
 				}
 				wh := fn()
+				if wh.LastWrite == "" {
+					continue // nothing recorded yet
+				}
+				n := wh.ConsecutiveFailures
 				ts.LastWrite = wh.LastWrite
-				ts.ConsecutiveWriteFailures = wh.ConsecutiveFailures
+				ts.ConsecutiveWriteFailures = &n
 				ts.LastWriteOKAt = wh.LastOK
 				ts.LastWriteFailedAt = wh.LastFailed
 				st[tier] = ts
