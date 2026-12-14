@@ -4382,13 +4382,33 @@ func main() {
 	var compactionJobs, clusterOpen api.OpenCompactions
 	if compactionManager != nil {
 		syncCtx, syncCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		compactionManager.SyncOpenJobs(syncCtx)
+		openJobsComplete := compactionManager.SyncOpenJobs(syncCtx)
 		syncCancel()
 		compactionJobs = compactionManager.OpenJobs
 		if cfg.Query.EnableS3Cache {
 			// A listing cached before a job's output appeared would lack it
 			// while its inputs are already left out of reads.
 			compactionManager.OpenJobs.SetOnOutputSeen(db.ClearHTTPCache)
+		}
+		if !openJobsComplete {
+			// Manifests SyncOpenJobs could not read are retried until read
+			// (#2043). The hook cancels the retries and waits for the one in
+			// flight: hooks run before every component, so storage is still
+			// open while it finishes.
+			resolveCtx, resolveCancel := context.WithCancel(context.Background())
+			resolveDone := make(chan struct{})
+			go func() {
+				defer close(resolveDone)
+				compactionManager.ResolveOpenJobs(resolveCtx)
+			}()
+			shutdownCoordinator.RegisterHook("compaction-open-jobs-resolver", func(ctx context.Context) error {
+				resolveCancel()
+				select {
+				case <-resolveDone:
+				case <-ctx.Done():
+				}
+				return nil
+			}, shutdown.PriorityCompaction)
 		}
 	}
 	if clusterCoordinator != nil {

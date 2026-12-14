@@ -71,7 +71,7 @@ func TestOpenJobsExcludesOneSide(t *testing.T) {
 
 // A failed delete keeps the entry until its manifest is gone; a manifest
 // found in storage (an earlier process, a crash) becomes an entry.
-func TestOpenJobsSync(t *testing.T) {
+func TestOpenJobsAdopt(t *testing.T) {
 	o, b := openJobsRig(t)
 	ctx := context.Background()
 	out := "db/m/2026/10/20/10/m_y_b1_compacted.parquet"
@@ -81,27 +81,37 @@ func TestOpenJobsSync(t *testing.T) {
 	_ = b.Write(ctx, out, []byte("parquet"))
 	o.finish(out, false) // inputs not all deleted
 	m := &Manifest{OutputPath: out, InputFiles: []string{in}}
-	o.sync(map[string]*Manifest{man: m})
+	o.adopt(map[string]*Manifest{man: m})
 	if got := excluded(o, "db/m/"); len(got) != 1 || got[0] != in {
 		t.Fatalf("after a failed delete: excluded %v, want the input", got)
 	}
-	o.sync(map[string]*Manifest{}) // recovery deleted the inputs and the manifest
+	// Recovery deleted the inputs and the manifest (never written to b here):
+	// the cycle's prune drops the entry.
+	o.pruneFinished(ctx)
 	if got := excluded(o, "db/m/"); len(got) != 0 {
 		t.Fatalf("after recovery: excluded %v, want none", got)
 	}
 	// Seeded from a surviving manifest at startup.
 	o2, b2 := openJobsRig(t)
 	_ = b2.Write(ctx, out, []byte("parquet"))
-	o2.sync(map[string]*Manifest{man: m})
+	o2.adopt(map[string]*Manifest{man: m})
 	if got := excluded(o2, "db/m/"); len(got) != 1 || got[0] != in {
 		t.Fatalf("seeded: excluded %v, want the input", got)
 	}
-	// A running job without a manifest yet survives a sync.
+	// An adoption never removes: a running job, and a finished one whose
+	// manifest the adoption's listing lacked (not yet written, or unreadable,
+	// #2043), both keep their entries.
 	o3, _ := openJobsRig(t)
 	o3.register(out, man, []string{in})
-	o3.sync(map[string]*Manifest{})
+	other := "db/m/2026/10/20/11/m_z_b1_compacted.parquet"
+	o3.register(other, "_compaction_state/hourly/db/job3.json", []string{in})
+	o3.finish(other, false)
+	o3.adopt(map[string]*Manifest{})
 	if _, ok := o3.jobs[out]; !ok {
-		t.Fatal("running job dropped by sync")
+		t.Fatal("running job dropped by an adoption")
+	}
+	if _, ok := o3.jobs[other]; !ok {
+		t.Fatal("finished job whose manifest the listing lacked dropped by an adoption")
 	}
 }
 
@@ -161,7 +171,7 @@ func TestOpenJobsDropsAnEntryWhoseManifestIsGone(t *testing.T) {
 	ctx := context.Background()
 	out := "db/m/2026/10/20/10/m_w_b1_compacted.parquet"
 	_ = b.Write(ctx, out, []byte("parquet"))
-	o.sync(map[string]*Manifest{"_compaction_state/hourly/db/job4.json": {OutputPath: out}})
+	o.adopt(map[string]*Manifest{"_compaction_state/hourly/db/job4.json": {OutputPath: out}})
 	o.jobs[out].inputs = nil // force a manifest read
 	g := o.Generation()
 	if got := excluded(o, "db/m/"); len(got) != 0 {
