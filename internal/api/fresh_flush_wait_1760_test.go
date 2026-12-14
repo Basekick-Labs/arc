@@ -72,6 +72,12 @@ func newFreshOnRig(t *testing.T, waiter FreshFlushWaiter, edit func(*FreshFlushC
 	dataDir := filepath.Join(root, "data")
 	backend, err := storage.NewLocalBackend(dataDir, logger)
 	require.NoError(t, err)
+	if storageFoldsNames(backend) {
+		// freshBegin refuses x-arc-freshness on such a volume (#1509), so
+		// every request here would be a 400 (#2068). macOS's default APFS
+		// folds case; CI runs these on Linux.
+		t.Skip("the temp volume folds names, where x-arc-freshness refuses every request; these tests run on Linux")
+	}
 	buffer := ingest.NewArrowBuffer(&config.IngestConfig{
 		MaxBufferSize: 100000, MaxBufferAgeMS: 600000, Compression: "snappy",
 		FlushWorkers: 8, FlushQueueSize: 16, ShardCount: 1, DataPageVersion: "2.0",
@@ -435,17 +441,33 @@ func TestFreshFlush_Busy(t *testing.T) {
 		return nil
 	}}
 	r := newFreshOnRig(t, w, func(c *FreshFlushConfig) { c.MaxWaiters = 1 })
-	done := make(chan freshAnswer)
+	// A failure below must fail the test, not hang the package to its
+	// timeout (#2068): the held waiter is released on the way out, the
+	// first query's answer has room to land, and every wait is bounded.
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	done := make(chan freshAnswer, 1)
 	go func() { a, _ := r.query(t, "/api/v1/query", "SELECT * FROM sample.cpu", "", true); done <- a }()
-	<-entered
+	select {
+	case <-entered:
+	case a := <-done:
+		t.Fatalf("the first fresh query answered without reaching the waiter: %d %s", a.status, a.body)
+	case <-time.After(30 * time.Second):
+		t.Fatal("the first fresh query never reached the waiter")
+	}
 	errs := queryMetricInt(t, "query_errors_total")
 	a, hd := r.query(t, "/api/v1/query", "SELECT * FROM sample.cpu", "", true)
 	require.Equal(t, http.StatusServiceUnavailable, a.status, a.body)
 	require.Equal(t, "busy", a.reason)
 	require.Equal(t, "5", hd.Get(fiber.HeaderRetryAfter))
 	require.Equal(t, errs+1, queryMetricInt(t, "query_errors_total"), "busy is counted as an error, as governance's 429")
-	close(release)
-	require.Equal(t, "flushed", (<-done).fresh)
+	releaseOnce.Do(func() { close(release) })
+	select {
+	case a := <-done:
+		require.Equal(t, "flushed", a.fresh, a.body)
+	case <-time.After(30 * time.Second):
+		t.Fatal("the held fresh query never answered after its wait was released")
+	}
 	w.fn = nil
 	a, _ = r.query(t, "/api/v1/query", "SELECT * FROM sample.cpu", "", true)
 	require.Equal(t, "flushed", a.fresh, "the slot was not released")
