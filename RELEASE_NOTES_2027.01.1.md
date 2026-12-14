@@ -2,6 +2,13 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Fix: the enterprise-shared compose stack passes `ARC_CLUSTER_SHARED_SECRET` to its nodes ([#2056](https://github.com/Basekick-Labs/arc/issues/2056))
+
+**Who is affected:** anyone starting `deploy/docker-compose/enterprise-shared` as its README says: export `ARC_LICENSE_KEY` and `ARC_CLUSTER_SHARED_SECRET`, then `docker compose up -d`.
+
+The base `docker-compose.yml` never passed the secret to the containers; only the smoke-test override did. Cluster mode refuses to start without it, so every Arc node exited with `cluster.enabled requires ARC_CLUSTER_SHARED_SECRET to be set` and restarted in a loop.
+
+The base file now passes it to every Arc service. `docker compose up` stops with an error naming the variable when it is not exported, rather than starting nodes that cannot run. `enterprise-local` already passed it and now checks it the same way.
 ## Fix: `/health` reports what the storage tiers answered this node's writes, so a store that refuses them no longer reads healthy ([#2055](https://github.com/Basekick-Labs/arc/issues/2055))
 
 **Who is affected:** anyone who watches `/health` to see whether storage works.
