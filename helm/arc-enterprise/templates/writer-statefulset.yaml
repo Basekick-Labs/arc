@@ -68,7 +68,9 @@ spec:
             - name: ARC_CLUSTER_SEEDS
               value: {{ include "arc-enterprise.writerSeeds" . | quote }}
             {{- include "arc-enterprise.storageEnv" . | nindent 12 }}
+            {{- if eq (include "arc-enterprise.s3CaBundleSet" .) "true" }}
             {{- include "arc-enterprise.s3CaBundleEnv" . | nindent 12 }}
+            {{- end }}
             {{- with .Values.writer.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -76,7 +78,9 @@ spec:
             - name: data
               mountPath: /app/data
             {{- include "arc-enterprise.gcsVolumeMount" . | nindent 12 }}
+            {{- if eq (include "arc-enterprise.s3CaBundleSet" .) "true" }}
             {{- include "arc-enterprise.s3CaBundleVolumeMount" . | nindent 12 }}
+            {{- end }}
             {{- if eq (include "arc-enterprise.licenseFileSet" .) "true" }}
             {{- include "arc-enterprise.licenseFileVolumeMount" . | nindent 12 }}
             {{- end }}
@@ -115,7 +119,9 @@ spec:
       {{- if or .Values.cluster.tls.enabled (eq (include "arc-enterprise.gcsKeyMounted" .) "true") (eq (include "arc-enterprise.licenseFileSet" .) "true") (eq (include "arc-enterprise.s3CaBundleSet" .) "true") }}
       volumes:
         {{- include "arc-enterprise.gcsVolume" . | nindent 8 }}
+        {{- if eq (include "arc-enterprise.s3CaBundleSet" .) "true" }}
         {{- include "arc-enterprise.s3CaBundleVolume" . | nindent 8 }}
+        {{- end }}
         {{- if eq (include "arc-enterprise.licenseFileSet" .) "true" }}
         {{- include "arc-enterprise.licenseFileVolume" . | nindent 8 }}
         {{- end }}

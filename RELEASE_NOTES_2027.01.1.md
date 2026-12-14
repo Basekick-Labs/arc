@@ -9,7 +9,7 @@
 The chart mounts it read-only on the writer, reader and compactor at `/etc/arc/s3-ca/<key>`, and sets `storage.s3_ca_cert_file` for an external S3 store ([#2045](https://github.com/Basekick-Labs/arc/issues/2045)).
 
 - **An S3 cold tier** enabled through the roles' `extraEnv`: set `coldTier: true`. The chart then sets `tiered_storage.cold.s3_ca_cert_file` to the same file, and the primary key too when primary storage is S3, since Arc requires both to name the same file.
-- **Mounted as a single file** (`subPath`). DuckDB keeps the path it resolved, so a directory mount's symlink swap on a Secret update would break every S3 query. After changing the bundle, restart the pods; Arc loads it once in any case.
+- **Mounted as a single file** (`subPath`), which updates only when a container restarts. DuckDB keeps the path it resolved, so a directory mount's symlink swap on a Secret update would break every S3 query. After changing the bundle, roll every pod; Arc loads it once in any case.
 - **Render-time refusals:**
   - both a Secret and a ConfigMap;
   - `coldTier` without a bundle;
@@ -17,7 +17,7 @@ The chart mounts it read-only on the writer, reader and compactor at `/etc/arc/s
   - the same variables in a role's `extraEnv`;
   - an S3 cold tier in `extraEnv` without `coldTier`, which Arc itself would refuse at startup.
 - **Arc version.** It needs Arc 27.01.1 or later; an older image ignores the variables, and the install notes say so.
-- **Trust store.** The bundle replaces the system trust store, as the Arc setting does. For a store with a public certificate, put the public roots in it too.
+- **Trust store.** The bundle replaces the system trust store, as the Arc setting does. For a store with a public certificate, put the public roots in it too. With a GCS primary and an S3 cold tier this includes Google's roots: Arc's query engine keeps one bundle and uses it for `gs://` reads as well.
 
 ## Docs: `arc.toml` no longer claims path-style S3 addressing fails on AWS ([#2057](https://github.com/Basekick-Labs/arc/issues/2057))
 

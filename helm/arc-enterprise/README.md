@@ -194,18 +194,27 @@ storage:
 ```
 
 - **The bundle replaces the system trust store.** For a store with a public
-  certificate, or a private primary next to an AWS cold tier, put the public
-  roots in the same bundle (`cat /etc/ssl/certs/ca-certificates.crt ca.crt`).
+  certificate, a private primary next to an AWS cold tier, or a GCS primary
+  with an S3 cold tier (Arc's query engine keeps one bundle, used for `gs://`
+  reads too), put the public roots in the same bundle
+  (`cat /etc/ssl/certs/ca-certificates.crt ca.crt`).
 - **An S3 cold tier** (enabled through the roles' `extraEnv`): set
   `s3CaBundle.coldTier: true`. The chart then sets
   `tiered_storage.cold.s3_ca_cert_file` to the same file, and, when primary
   storage is S3 too, the primary key as well: Arc requires both to name the
-  same file. The chart refuses an S3 cold tier in `extraEnv` without it.
-- **Restart after changing the bundle.** It is mounted as a single file
-  (`subPath`), which never updates: a directory mount would swap the file
-  under DuckDB, which keeps the resolved path, and break every S3 query until
-  the pod restarted. Arc loads the bundle once anyway, so
+  same file. The chart refuses an S3 cold tier in `extraEnv` without it; it
+  sees literal values only (`true`, `1`, `t`), not `valueFrom`. A role whose
+  `extraEnv` does not enable the cold tier logs Arc's "has no effect"
+  warning for the cold key; that is expected.
+- **Roll every pod after changing the bundle.** It is mounted as a single file
+  (`subPath`), which updates only when a container restarts, so pods would
+  otherwise disagree after any one of them restarts. A directory mount would
+  swap the file under DuckDB, which keeps the resolved path, and break every
+  S3 query until the pod restarted. Arc loads the bundle once anyway, so
   `kubectl rollout restart statefulset ...` after a change.
+- **Troubleshooting.** Pods stuck in `ContainerCreating`: `kubectl describe
+  pod` shows the mount event (a missing Secret, ConfigMap or key). Pods in
+  `CrashLoopBackOff`: the Arc log names the CA file problem.
 - The chart refuses a bundle on the bundled SeaweedFS (plain HTTP) or on an
   `http://` endpoint, where nothing would read it, and the same variables in
   `extraEnv`.

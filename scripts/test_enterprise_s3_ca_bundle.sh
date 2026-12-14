@@ -114,6 +114,18 @@ refused "plain-HTTP endpoint" --set storage.shared.external=true --set storage.s
 refused "s3CaBundle" "${external[@]}" --set storage.s3CaBundle.existingSecret=corp-ca --set storage.s3CaBundle.key=../x
 refused "s3CaBundle" "${external[@]}" --set storage.s3CaBundle.existingConfigmap=typo
 
+# Arc's bool spellings are seen too (viper: 1, t, true).
+refused "set storage.s3CaBundle.coldTier=true" "${external[@]}" --set storage.s3CaBundle.existingSecret=corp-ca \
+  --set 'writer.extraEnv[0].name=ARC_TIERED_STORAGE_ENABLED' --set-string 'writer.extraEnv[0].value=1' \
+  --set 'writer.extraEnv[1].name=ARC_TIERED_STORAGE_COLD_ENABLED' --set-string 'writer.extraEnv[1].value=T'
+
+# GCS primary with an S3 cold tier: NOTES says the bundle covers gs:// too.
+notes=$(helm install --dry-run arc "$chart" --set cluster.sharedSecret.value=x --set license.key=x \
+  --set storage.shared.backend=gcs --set storage.shared.external=true --set storage.shared.bucket=b \
+  --set storage.s3CaBundle.existingSecret=corp-ca --set storage.s3CaBundle.coldTier=true 2>&1 || true)
+grep -q "every gs:// query" <<<"$notes" || fail "NOTES must warn that a GCS primary's queries use the bundle: $notes"
+echo "ok: GCS primary NOTES warning"
+
 # An S3 cold tier on azure/gcs backends is not S3: no coldTier demand.
 render "${external[@]}" --set storage.s3CaBundle.existingSecret=corp-ca "${cold_env[@]}" \
   --set 'writer.extraEnv[2].name=ARC_TIERED_STORAGE_COLD_BACKEND' --set 'writer.extraEnv[2].value=azure' >/dev/null \

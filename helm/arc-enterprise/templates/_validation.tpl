@@ -451,7 +451,10 @@ role's extraEnv, and a primary-only bundle on a plain-HTTP endpoint.
 {{- fail (printf "%s.extraEnv sets %s, which storage.s3CaBundle sets: remove it from extraEnv" $role .name) -}}
 {{- end -}}
 {{- end -}}
-{{- if and (eq (get $env "ARC_TIERED_STORAGE_ENABLED") "true") (eq (get $env "ARC_TIERED_STORAGE_COLD_ENABLED") "true") (has (get $env "ARC_TIERED_STORAGE_COLD_BACKEND") (list "" "s3")) -}}
+{{- /* Arc reads these with viper's bool parsing: 1, t and true (any case). An
+     entry set through valueFrom cannot be seen here (README says so). */ -}}
+{{- $on := list "1" "t" "true" -}}
+{{- if and (has (get $env "ARC_TIERED_STORAGE_ENABLED") $on) (has (get $env "ARC_TIERED_STORAGE_COLD_ENABLED") $on) (has (get $env "ARC_TIERED_STORAGE_COLD_BACKEND") (list "" "s3")) -}}
 {{- $coldS3 = true -}}
 {{- end -}}
 {{- end -}}

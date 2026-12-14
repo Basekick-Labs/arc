@@ -18,9 +18,16 @@ External object storage: {{ .Values.storage.shared.endpoint }}
 {{- if eq (include "arc-enterprise.s3CaBundleSet" .) "true" }}
 {{- $b := .Values.storage.s3CaBundle }}
 
-S3 CA bundle: {{ include "arc-enterprise.s3CaBundlePath" . }} ({{ if $b.existingSecret }}Secret {{ $b.existingSecret }}{{ else }}ConfigMap {{ $b.existingConfigMap }}{{ end }}), the only roots Arc trusts for{{ if eq (include "arc-enterprise.s3CaBundlePrimary" .) "true" }} primary storage{{ end }}{{ if and (eq (include "arc-enterprise.s3CaBundlePrimary" .) "true") (eq (include "arc-enterprise.s3CaBundleColdTier" .) "true") }} and{{ end }}{{ if eq (include "arc-enterprise.s3CaBundleColdTier" .) "true" }} the S3 cold tier (which takes effect only once the roles' extraEnv enables it){{ end }}.
+{{- $pri := and (eq (include "arc-enterprise.s3CaBundlePrimary" .) "true") (.Values.storage.shared | default dict).external }}
+{{- $cold := eq (include "arc-enterprise.s3CaBundleColdTier" .) "true" }}
+{{- $gcs := and (eq .Values.storage.mode "shared") (eq (include "arc-enterprise.sharedBackend" .) "gcs") }}
+S3 CA bundle: {{ include "arc-enterprise.s3CaBundlePath" . }} ({{ if $b.existingSecret }}Secret {{ $b.existingSecret }}{{ else }}ConfigMap {{ $b.existingConfigMap }}{{ end }}), the only roots Arc trusts for{{ if $pri }} primary storage{{ end }}{{ if and $pri $cold }} and{{ end }}{{ if $cold }} the S3 cold tier (which takes effect only once the roles' extraEnv enables it){{ end }}{{ if and $cold $gcs }}, and for every gs:// query on primary storage too: Arc's query engine keeps one CA bundle, so include the public roots in it{{ end }}.
   Needs Arc 27.01.1 or later; an older image ignores it. Mounted as a single
-  file: after changing the bundle, restart the pods (kubectl rollout restart).
+  file, which updates only when a container restarts: after changing the
+  bundle, roll every pod (kubectl rollout restart statefulset ...).
+  Pods stuck in ContainerCreating: kubectl describe pod (a missing Secret,
+  ConfigMap or key fails the mount). CrashLoopBackOff: the Arc log names the
+  CA file problem.
 {{- end }}
 
 Licence: {{ if eq (include "arc-enterprise.licenseFileSet" .) "true" }}offline file /etc/arc/license/{{ include "arc-enterprise.licenseFileKey" . }} (Secret {{ include "arc-enterprise.licenseFileSecretName" . }}){{ else }}key (Secret {{ include "arc-enterprise.licenseSecretName" . }}){{ end }}

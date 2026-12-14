@@ -72,7 +72,9 @@ spec:
             - name: ARC_CLUSTER_SEEDS
               value: {{ include "arc-enterprise.writerSeeds" . | quote }}
             {{- include "arc-enterprise.storageEnv" . | nindent 12 }}
+            {{- if eq (include "arc-enterprise.s3CaBundleSet" .) "true" }}
             {{- include "arc-enterprise.s3CaBundleEnv" . | nindent 12 }}
+            {{- end }}
             {{- with .Values.reader.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -80,7 +82,9 @@ spec:
             - name: data
               mountPath: /app/data
             {{- include "arc-enterprise.gcsVolumeMount" . | nindent 12 }}
+            {{- if eq (include "arc-enterprise.s3CaBundleSet" .) "true" }}
             {{- include "arc-enterprise.s3CaBundleVolumeMount" . | nindent 12 }}
+            {{- end }}
             {{- if eq (include "arc-enterprise.licenseFileSet" .) "true" }}
             {{- include "arc-enterprise.licenseFileVolumeMount" . | nindent 12 }}
             {{- end }}
@@ -125,7 +129,9 @@ spec:
           emptyDir: {}
         {{- end }}
         {{- include "arc-enterprise.gcsVolume" . | nindent 8 }}
+        {{- if eq (include "arc-enterprise.s3CaBundleSet" .) "true" }}
         {{- include "arc-enterprise.s3CaBundleVolume" . | nindent 8 }}
+        {{- end }}
         {{- if .Values.cluster.tls.enabled }}
         - name: tls
           secret:
