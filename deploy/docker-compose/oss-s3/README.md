@@ -51,11 +51,13 @@ AWS_SECRET_ACCESS_KEY=${SEAWEEDFS_SECRET_KEY:-arcadmin123} \
 
 ```yaml
       ARC_STORAGE_S3_ENDPOINT: "https://s3.us-east-1.amazonaws.com"
-      ARC_STORAGE_S3_FORCE_PATH_STYLE: "false"
+      ARC_STORAGE_S3_PATH_STYLE: "false"
       ARC_STORAGE_S3_USE_SSL: "true"
       ARC_STORAGE_S3_ACCESS_KEY: "${AWS_ACCESS_KEY_ID}"
       ARC_STORAGE_S3_SECRET_KEY: "${AWS_SECRET_ACCESS_KEY}"
 ```
+
+Keep `ARC_STORAGE_S3_PATH_STYLE: "false"` for AWS, which expects virtual-hosted addressing. The image's built-in `arc.toml` turns path-style addressing on (what SeaweedFS and a default MinIO need), so leaving the variable out keeps it on.
 
 An endpoint written with `https://` or `http://` is used with that scheme, for writes and queries; `ARC_STORAGE_S3_USE_SSL` only applies to an endpoint written without one (`host:port`).
 
