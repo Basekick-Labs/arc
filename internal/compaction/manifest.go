@@ -380,7 +380,7 @@ func (m *ManifestManager) recoverOrphanedManifestsWithHooks(ctx context.Context,
 			if !scope.matchesPath(path) {
 				continue
 			}
-			if parkErr := m.parkUnparseableManifest(ctx, path, err); parkErr != nil {
+			if parkErr := m.parkUnparseableManifest(ctx, path, err); parkErr != nil && !errors.Is(parkErr, errManifestGone) {
 				if ctx.Err() != nil {
 					return recovered, errors.Join(recoveryErr, parkErr, ctx.Err())
 				}
@@ -397,6 +397,12 @@ func (m *ManifestManager) recoverOrphanedManifestsWithHooks(ctx context.Context,
 		}
 		if err == nil {
 			err = m.recoverLoadedManifest(ctx, path, manifest, onKeptOutput, onConsumedInputs, hooks)
+		}
+		if errors.Is(err, errManifestGone) {
+			// Removed between the read above and the park's own read (#2044):
+			// someone else finished with it. Not a failure, not a recovery.
+			m.logger.Debug().Str("manifest", path).Msg("Compaction manifest was removed before it could be parked; nothing to do")
+			continue
 		}
 		if err != nil {
 			if ctx.Err() != nil {
@@ -824,6 +830,14 @@ func (m *ManifestManager) quarantineManifest(ctx context.Context, manifestPath, 
 	return nil
 }
 
+// errManifestGone is parkManifestCopy finding the manifest already removed
+// when it reads it to make the copy: another node's recovery or job, or an
+// operator, took it out of the work set between recovery's first read and
+// this one (#2044). Nothing was parked and nothing needs to be. The park
+// functions return it before counting or logging a park, and the recovery
+// loop treats it as done: not an error, not a recovery.
+var errManifestGone = errors.New("compaction manifest removed before it could be parked")
+
 // parkManifestCopy is the copy-then-delete that moves a manifest out of the
 // ".json" work set while keeping its raw bytes under parkedPath. It is a copy
 // rather than a rename because the Backend interface has no rename, and it
@@ -833,6 +847,9 @@ func (m *ManifestManager) quarantineManifest(ctx context.Context, manifestPath, 
 // pass re-parks idempotently, whereas the reverse order could lose the record.
 func (m *ManifestManager) parkManifestCopy(ctx context.Context, manifestPath, parkedPath string) error {
 	raw, err := m.backend.Read(ctx, manifestPath)
+	if storage.IsNotFound(err) {
+		return fmt.Errorf("quarantine manifest %s: %w", manifestPath, errManifestGone)
+	}
 	if err != nil {
 		return fmt.Errorf("quarantine manifest %s: read: %w", manifestPath, err)
 	}
