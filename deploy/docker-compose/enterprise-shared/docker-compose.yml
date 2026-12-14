@@ -28,6 +28,10 @@ x-arc-env: &arc-env
   ARC_CLUSTER_SEEDS: "arc-writer1:9100,arc-writer2:9100,arc-writer3:9100"
   ARC_CLUSTER_COORDINATOR_ADDR: ":9100"
   ARC_CLUSTER_RAFT_BIND_ADDR: ":9200"
+  # Every node must share it: cluster mode refuses to start without one,
+  # because join and heartbeat messages are authenticated with it. Compose
+  # stops at `up` with this message when it is not exported (#2056).
+  ARC_CLUSTER_SHARED_SECRET: "${ARC_CLUSTER_SHARED_SECRET:?export ARC_CLUSTER_SHARED_SECRET (openssl rand -hex 32)}"
   # Pattern 2 multi-writer: all RoleWriter nodes accept writes
   # concurrently and PUT to the shared bucket. Writer failover
   # is suppressed (LB does failover via retry). Singleton background
