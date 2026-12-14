@@ -321,13 +321,13 @@ func logS3QueryScheme(logger zerolog.Logger, secret, keyPrefix, endpoint string,
 	host, scheme := storage.ParseS3Endpoint(endpoint)
 	if host == "" {
 		if name, value := s3EndpointFromEnv(); name != "" {
-			logger.Warn().Str("component", "database").Str("secret", secret).
+			logger.Warn().Str("secret", secret).
 				Str("env", name).Str("env_endpoint", value).Bool("use_ssl", useSSL).
 				Msgf("%ss3_endpoint is empty but %s is set: S3 writes follow AWS_ENDPOINT_URL[_S3], DuckDB queries follow only DUCKDB_S3_ENDPOINT, and %ss3_use_ssl decides the query scheme. Set %ss3_endpoint so both use one endpoint", keyPrefix, name, keyPrefix, keyPrefix)
 			return
 		}
 		if !useSSL {
-			logger.Info().Str("component", "database").Str("secret", secret).
+			logger.Info().Str("secret", secret).
 				Msgf("S3 queries use HTTPS: %ss3_endpoint is empty, so the store is AWS, which the S3 client reaches over HTTPS too; %ss3_use_ssl=false applies only to an endpoint written without a scheme", keyPrefix, keyPrefix)
 		}
 		return
@@ -336,12 +336,12 @@ func logS3QueryScheme(logger zerolog.Logger, secret, keyPrefix, endpoint string,
 		return
 	}
 	if scheme == "http" {
-		logger.Warn().Str("component", "database").Str("secret", secret).
+		logger.Warn().Str("secret", secret).
 			Str("endpoint", endpoint).
 			Msgf("S3 queries use plain HTTP: %ss3_endpoint is written with http://, which the S3 client already uses for writes; %ss3_use_ssl=true applies only to an endpoint written without a scheme. Write https:// to use TLS", keyPrefix, keyPrefix)
 		return
 	}
-	logger.Info().Str("component", "database").Str("secret", secret).
+	logger.Info().Str("secret", secret).
 		Str("endpoint", endpoint).
 		Msgf("S3 queries use HTTPS: %ss3_endpoint is written with https://, which the S3 client already uses for writes; %ss3_use_ssl=false applies only to an endpoint written without a scheme", keyPrefix, keyPrefix)
 }
