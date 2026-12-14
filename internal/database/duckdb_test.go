@@ -456,9 +456,11 @@ func hermeticAWSEnv(t *testing.T) {
 		"AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_PROFILE",
 		"AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
 		"AWS_CONTAINER_AUTHORIZATION_TOKEN", "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
-		// An endpoint in the environment changes what "no endpoint" means
-		// for the secret's USE_SSL (s3QueryUsesTLS, #2039).
+		// An endpoint in the environment is resolved into the secret
+		// (#2046) or changes what "no endpoint" means for its USE_SSL
+		// (s3QueryUsesTLS, #2039).
 		"AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3", "DUCKDB_S3_ENDPOINT",
+		"AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "AWS_DEFAULT_PROFILE",
 	} {
 		t.Setenv(k, "")
 	}

@@ -2,6 +2,32 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Fix: with `AWS_ENDPOINT_URL` and no `s3_endpoint`, queries read the store that writes go to ([#2046](https://github.com/Basekick-Labs/arc/issues/2046))
+
+**Who is affected:** an S3-compatible primary or cold tier whose endpoint comes from the AWS environment rather than from Arc's key. That means `storage.s3_endpoint` (or `tiered_storage.cold.s3_endpoint`) is empty, and one of these names the store:
+- `AWS_ENDPOINT_URL_S3`;
+- `AWS_ENDPOINT_URL`;
+- an AWS profile's `endpoint_url` (or its `services` section).
+
+Writes went through the AWS SDK, which reads those, so they reached that store. Queries went through DuckDB, which reads none of them, so they went to AWS's `s3.amazonaws.com`: they found nothing or failed on credentials. It only worked with `DUCKDB_S3_ENDPOINT` also set by hand.
+
+Arc now asks the AWS SDK which endpoint it resolves for the tier, and puts that endpoint and its scheme into DuckDB's S3 secret, for the primary and the cold tier alike. The same rules decide it for both clients:
+- `AWS_ENDPOINT_URL_S3` comes first, then `AWS_ENDPOINT_URL`, then the profile.
+- `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true` turns all of them off.
+- A configured `s3_endpoint` still wins over all of them.
+
+At startup Arc logs, at Info, the endpoint queries use and which variable named it.
+
+Behaviour changes:
+- **`DUCKDB_S3_ENDPOINT` set alongside `AWS_ENDPOINT_URL[_S3]`** (the old workaround) is no longer used: queries follow the AWS variable, as writes do. Remove it.
+- **`DUCKDB_S3_ENDPOINT` set alone**, with no endpoint the AWS SDK knows, still splits writes (AWS) from queries (that endpoint), and Arc still logs a Warn naming it. Set `s3_endpoint` instead.
+- **The query scheme follows the endpoint's written `http://` or `https://`**, as for a configured endpoint. `s3_use_ssl` no longer decides it when the endpoint comes from `AWS_ENDPOINT_URL[_S3]` or a profile. An AWS variable written without a scheme is unusable by the AWS SDK, so writes fail; Arc logs a Warn.
+
+Unchanged:
+- The configuration keeps the value as written. The cold tier's identity across a cluster, and the store-overlap checks, are built from it; every node must still be configured alike.
+- A GCS store reached through its S3-compatible API still needs its host in `s3_endpoint`: Arc's GCS handling keys off that setting.
+- With `s3_path_style = false`, an endpoint whose host is an IP address, or a bucket name with a dot, still splits: the AWS SDK falls back to path-style addressing and queries do not. This applies to a configured endpoint as well. Set `s3_path_style = true` ([#2058](https://github.com/Basekick-Labs/arc/issues/2058)).
+
 ## Fix: the S3 compose examples set the path-style variable Arc reads ([#2047](https://github.com/Basekick-Labs/arc/issues/2047))
 
 The `oss-s3` and `enterprise-shared` compose files, and the AWS example in the `oss-s3` README, set `ARC_STORAGE_S3_FORCE_PATH_STYLE`. Arc does not read that variable. The key is `storage.s3_path_style`, whose variable is `ARC_STORAGE_S3_PATH_STYLE`, and all three now set it.
@@ -86,11 +112,11 @@ Writes and the Iceberg export go through the AWS SDK, which uses the scheme the 
 
 - an endpoint written with `https://` or `http://` uses that scheme;
 - an endpoint written without one (`minio:9000`) still takes `s3_use_ssl`, for writes and queries alike;
-- no endpoint (AWS) uses HTTPS. The exception is when `AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_S3` or `DUCKDB_S3_ENDPOINT` is set: there `s3_use_ssl` keeps deciding, as before.
+- no endpoint (AWS) uses HTTPS. The exception is when `DUCKDB_S3_ENDPOINT` is set: there `s3_use_ssl` keeps deciding, as before. An endpoint from `AWS_ENDPOINT_URL[_S3]` is now used by queries too, with its scheme ([#2046](https://github.com/Basekick-Labs/arc/issues/2046), above).
 
 A scheme written in upper or mixed case (`HTTPS://`) is now honoured by the write path too; it used to become `https://HTTPS://...`. An endpoint that names no host (`http://` alone) now means no endpoint for writes too, as it always did for queries.
 
-At startup, Arc logs the query scheme whenever it differs from what `s3_use_ssl` alone would give: Info when it moves to HTTPS, Warn when it moves to plain HTTP. It also logs a Warn, on every start, when the endpoint comes only from `AWS_ENDPOINT_URL[_S3]`: writes follow that variable, queries do not ([#2046](https://github.com/Basekick-Labs/arc/issues/2046)). `duckdb_secrets()` shows the effective `use_ssl`.
+At startup, for a configured endpoint, Arc logs the query scheme whenever it differs from what `s3_use_ssl` alone would give: Info when it moves to HTTPS, Warn when it moves to plain HTTP. `duckdb_secrets()` shows the effective `use_ssl`.
 
 The workaround, `ARC_STORAGE_S3_USE_SSL=true` alongside an `https://` endpoint, keeps working and is no longer needed.
 
@@ -915,7 +941,6 @@ taking the lease for the first time; on a shared bucket that is the lease holder
 run when it takes the lease instead of at its next timed pass. The final export at shutdown
 ([#1886](https://github.com/Basekick-Labs/arc/issues/1886)) does the same when the lease came back just
 before it.
-
 
 
 ## Change: an Iceberg pass that a compaction raced is retried within seconds, and counted ([#1755](https://github.com/Basekick-Labs/arc/issues/1755))
