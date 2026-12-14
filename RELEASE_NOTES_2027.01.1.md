@@ -22,7 +22,7 @@ Both default to empty, which keeps today's behaviour.
 
 **The file replaces the system trust store for both clients; it does not add to it.** This is how `AWS_CA_BUNDLE` and DuckDB's own setting behave.
 - A bundle holding only a private CA breaks any S3 endpoint with a public certificate that shares it. For example, an AWS cold tier next to a private primary.
-- When a store needs public roots as well, put the private CA and the public roots in one bundle, for example `cat /etc/ssl/certs/ca-certificates.crt private-ca.pem > bundle.pem`.
+- When a store needs public roots as well, put the private CA and the public roots in one bundle, for example `cat /etc/ssl/certs/ca-certificates.crt private-ca.pem > bundle.pem`. That is the Debian, Ubuntu and Arc-image path; on RHEL the system bundle is `/etc/pki/tls/certs/ca-bundle.crt`.
 
 A relative path resolves against Arc's working directory, not the config file's directory.
 

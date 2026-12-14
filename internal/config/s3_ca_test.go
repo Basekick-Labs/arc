@@ -244,6 +244,7 @@ func TestS3CACertFile_TwoS3TiersMustAgree(t *testing.T) {
 
 // gs:// shares httpfs and so the bundle: warned, not refused.
 func TestS3CACertFile_GCSTierWarns(t *testing.T) {
+	skipGCSInFIPSBuild(t)
 	dir := caDir(t)
 	cfg, err := loadIn(t, dir, gcsPrimary+withKey(s3Cold, "s3_ca_cert_file", "ca.pem"))
 	if err != nil {
