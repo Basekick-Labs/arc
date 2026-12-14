@@ -584,6 +584,12 @@ type Config struct {
 	// (empty keys) still get a primary secret with PROVIDER CREDENTIAL_CHAIN.
 	// See the gate in configureDatabase.
 	S3IsPrimaryBackend bool
+	// S3CACertFile is DuckDB's ca_cert_file (#2045): the PEM bundle every
+	// httpfs read trusts instead of the system store. One process-wide
+	// setting for the primary and the cold S3 tier (and gs://); config.Load
+	// validates the file and refuses two tiers naming different ones. Empty
+	// leaves DuckDB's default trust store.
+	S3CACertFile string
 	// Azure Blob Storage configuration for azure extension
 	AzureAccountName string
 	AzureAccountKey  string
@@ -1233,6 +1239,10 @@ func configureDatabase(db *sql.DB, cfg *Config, logger zerolog.Logger) error {
 		return err
 	}
 
+	if err := configureCACertFile(db, cfg, logger); err != nil {
+		return err
+	}
+
 	// Final step: lock down DuckDB's file-access surface so user-supplied SQL
 	// cannot reach arbitrary local files or remote URLs. Must run AFTER every
 	// INSTALL/LOAD above (enable_external_access=false blocks future LOADs).
@@ -1240,6 +1250,48 @@ func configureDatabase(db *sql.DB, cfg *Config, logger zerolog.Logger) error {
 		return fmt.Errorf("failed to lock down DuckDB external access: %w", err)
 	}
 
+	return nil
+}
+
+// configureCACertFile sets httpfs's ca_cert_file to Config.S3CACertFile
+// (#2045), so S3 queries trust the roots the S3 backend's writes trust.
+//
+// Runs once, here, rather than with each secret: the setting is global, the
+// runtime cold-tier ConfigureS3 must not overwrite it, and it covers secrets
+// created before and after it. Placed just before the lockdown, after every
+// INSTALL/LOAD, so no extension download runs under the private bundle.
+// Measured on DuckDB 1.5.6 (darwin and Linux): curl reads the file itself,
+// not through DuckDB's file system, so it needs no allowed_directories entry;
+// a missing path is accepted here and fails at query time, which is why
+// config.Load checks the file; the path is stored resolved, so a change to
+// the file takes a restart (as it does for the S3 backend's in-memory pool).
+// A failure is fatal: queries would otherwise
+// run under the system trust store the operator chose to replace.
+func configureCACertFile(db *sql.DB, cfg *Config, logger zerolog.Logger) error {
+	if cfg.S3CACertFile == "" {
+		return nil
+	}
+	// Re-checked here: config.Load validated it, but DuckDB accepts a path
+	// that has since gone, and only every query would then fail.
+	if _, err := storage.LoadCACertPool(cfg.S3CACertFile); err != nil {
+		return fmt.Errorf("storage.s3_ca_cert_file / tiered_storage.cold.s3_ca_cert_file: %w", err)
+	}
+	path := filepath.ToSlash(cfg.S3CACertFile)
+	if _, err := db.Exec("SET GLOBAL ca_cert_file='" + escapeSQLString(path) + "'"); err != nil {
+		return fmt.Errorf("failed to set ca_cert_file (storage.s3_ca_cert_file / tiered_storage.cold.s3_ca_cert_file): %w", err)
+	}
+	var got string
+	if err := db.QueryRow("SELECT current_setting('ca_cert_file')::VARCHAR").Scan(&got); err != nil {
+		return fmt.Errorf("read back ca_cert_file: %w", err)
+	}
+	// Not compared with path: DuckDB stores the path with every symlink
+	// resolved (/var -> /private/var, a Kubernetes ..data link to its
+	// timestamped directory). That is also why a file replaced through a
+	// symlink swap needs a restart: DuckDB keeps reading the old target.
+	if got == "" {
+		return fmt.Errorf("ca_cert_file did not take effect: set %q, read back empty", path)
+	}
+	logger.Info().Str("ca_cert_file", path).Str("resolved", got).Msg("DuckDB S3 queries trust only the configured CA bundle")
 	return nil
 }
 

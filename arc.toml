@@ -116,6 +116,15 @@ s3_region = "us-east-2"
 s3_endpoint = ""            # Empty for AWS, set for MinIO
 s3_use_ssl = false          # MinIO/dev: a bare-host endpoint is plain HTTP
 s3_path_style = true        # MinIO/dev. AWS S3: false
+# A store whose TLS certificate comes from a private CA: a PEM bundle that is
+# the ONLY set of roots Arc's S3 writes and DuckDB's S3 queries trust for it
+# (#2045). It replaces the system trust store, so it must hold every root the
+# store needs. DuckDB keeps one bundle for all S3 (and gs://) queries: with an
+# S3 cold tier too, both s3_ca_cert_file keys must name the same file. Arc
+# validates it at startup; restart after changing it. A relative path is
+# relative to Arc's working directory. AWS_CA_BUNDLE still
+# applies to backup targets, the edge-sync relay and AWS credential calls.
+# s3_ca_cert_file = "/etc/arc/s3-ca.pem"
 # Credentials via env: ARC_STORAGE_S3_ACCESS_KEY, ARC_STORAGE_S3_SECRET_KEY
 # On EKS with IRSA, leave both unset: Arc detects AWS_ROLE_ARN +
 # AWS_WEB_IDENTITY_TOKEN_FILE and authenticates via the pod's IAM role.
@@ -721,6 +730,8 @@ s3_region = "us-east-1"
 # s3_secret_key = "minioadmin"   # AWS chain, so these disable IRSA detection
 # s3_use_ssl = false             # only for an endpoint written without http:// or https://
 # s3_path_style = true
+# s3_ca_cert_file = "/etc/arc/s3-ca.pem"   # private CA; see storage.s3_ca_cert_file.
+#                                          # Must equal it when the primary is S3 too.
 # Cold objects are written with no storage class set (S3 Standard) and read in
 # place; there is deliberately no storage-class key. Keep bucket lifecycle
 # rules off the cold prefix — Glacier or Deep Archive objects cannot be queried.
@@ -862,6 +873,7 @@ local_path = "./data/backups"           # Directory for local backups; see the r
 # s3_endpoint = ""                       # set for MinIO/SeaweedFS
 # s3_use_ssl = true                      # only for an endpoint written without http:// or https://
 # s3_path_style = false                  # required for MinIO
+#                                        # a private CA: AWS_CA_BUNDLE (no per-target key yet)
 # s3_access_key = ""                     # prefer ARC_BACKUP_TARGETS_AUDIT_S3_ACCESS_KEY
 # s3_secret_key = ""                     # prefer ARC_BACKUP_TARGETS_AUDIT_S3_SECRET_KEY
 #

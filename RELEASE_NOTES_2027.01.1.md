@@ -2,6 +2,47 @@
 
 > **Status:** Planned — January 2027 release.
 
+## New: `storage.s3_ca_cert_file`, one private CA for S3 writes and queries ([#2045](https://github.com/Basekick-Labs/arc/issues/2045))
+
+**Who needs it:** an S3-compatible primary or cold tier whose TLS certificate comes from a private CA. Examples: an on-prem MinIO or SeaweedFS, or a TLS-intercepting proxy.
+
+Arc's two S3 clients used to trust certificates differently, so a private CA could satisfy writes and fail queries:
+- Writes (the AWS SDK) honour `AWS_CA_BUNDLE`.
+- Queries (DuckDB httpfs) do not read `AWS_CA_BUNDLE`; they use the operating system's trust store.
+
+Two new keys name a PEM bundle that both clients use:
+- `storage.s3_ca_cert_file` (`ARC_STORAGE_S3_CA_CERT_FILE`): primary storage.
+- `tiered_storage.cold.s3_ca_cert_file` (`ARC_TIERED_STORAGE_COLD_S3_CA_CERT_FILE`): the S3 cold tier.
+
+What a key covers:
+- Arc's writes, reads and lists against that store, the compaction subprocess, and the Iceberg export's data and metadata files.
+- DuckDB's queries, through its `ca_cert_file` setting.
+
+Both default to empty, which keeps today's behaviour.
+
+**The file replaces the system trust store for both clients; it does not add to it.** This is how `AWS_CA_BUNDLE` and DuckDB's own setting behave.
+- A bundle holding only a private CA breaks any S3 endpoint with a public certificate that shares it. For example, an AWS cold tier next to a private primary.
+- When a store needs public roots as well, put the private CA and the public roots in one bundle, for example `cat /etc/ssl/certs/ca-certificates.crt private-ca.pem > bundle.pem`. That is the Debian, Ubuntu and Arc-image path; on RHEL the system bundle is `/etc/pki/tls/certs/ca-bundle.crt`.
+
+A relative path resolves against Arc's working directory, not the config file's directory.
+
+**DuckDB keeps one bundle for every S3 query.** Arc therefore enforces three rules at startup:
+- **Two S3 tiers must agree.** When both the primary and the cold tier are S3, both keys must name the same file, or both be empty. Otherwise startup is refused: one tier's queries would run under the other's roots. For a private store next to an AWS one, name one bundle holding both on both keys, for example `cat /etc/ssl/certs/ca-certificates.crt private-ca.pem > bundle.pem`.
+- **The file must be usable.** It must exist, be readable, and contain only PEM `CERTIFICATE` blocks that parse; otherwise startup is refused. DuckDB itself would accept a missing path and fail every query.
+- **GCS shares DuckDB's HTTP client.** A key set alongside a GCS tier logs a warning, because `gs://` queries then trust only the bundle too.
+
+A key set on a tier that is not an active S3 tier is ignored, with a warning. A cold-tier key is checked whenever `tiered_storage` and its cold tier are enabled with an S3 backend, even on a node whose licence does not run tiering.
+
+The file needs no `allowed_directories` entry in the query sandbox. **Restart after changing it**:
+- The writers load it once.
+- DuckDB keeps reading the file it resolved at startup. With a Kubernetes secret volume, an update makes S3 queries fail until the pod restarts.
+
+Unchanged, and still on `AWS_CA_BUNDLE` and the system trust store:
+- Backup targets and the edge-sync relay ([#2051](https://github.com/Basekick-Labs/arc/issues/2051)).
+- AWS credential calls (STS, SSO) and Glue, which go to AWS rather than to the store.
+
+The enterprise Helm chart cannot mount the file yet ([#2050](https://github.com/Basekick-Labs/arc/issues/2050)).
+
 ## Fix: a compaction manifest that cannot be read at startup is retried until it reads, instead of skipped, so an interrupted compaction's rows stop being counted twice as soon as it does ([#2043](https://github.com/Basekick-Labs/arc/issues/2043))
 
 **Who is affected:** deployments where compaction was interrupted between writing its output and deleting its inputs (a crash, a kill, or a failed delete), and where, at the next start, reading that job's crash-recovery manifest failed for a transient reason. Examples are object-store throttling, a timeout, or credentials not yet available at boot.
@@ -47,7 +88,7 @@ Three configurations that worked before change how queries connect:
 
 **Private CAs.** In the first two cases, a certificate from a public CA changes nothing. With a private CA, for example a TLS-intercepting proxy that the AWS SDK trusts through `AWS_CA_BUNDLE`, **queries now fail certificate verification**. DuckDB does not read `AWS_CA_BUNDLE`; it checks the operating system's trust store.
 
-Arc has no setting for this yet ([#2045](https://github.com/Basekick-Labs/arc/issues/2045)). Until it does:
+Set `storage.s3_ca_cert_file`, or `tiered_storage.cold.s3_ca_cert_file` for the cold tier, to the CA bundle ([#2045](https://github.com/Basekick-Labs/arc/issues/2045), above). Writes and queries then both trust it. Other remedies:
 - install the CA into the host or image trust store. On Debian and Ubuntu, that means copying it into `/usr/local/share/ca-certificates/` and running `update-ca-certificates`. This is general guidance; it has not been verified with Arc.
 - or, for an endpoint, write it without a scheme and set `s3_use_ssl = false`. That moves writes to plain HTTP as well.
 
@@ -736,7 +777,6 @@ Compaction cycle ids are counted from 1 in each Arc process. A client that keeps
 
 Ids stay numeric and still restart at 1. Seeding them from the clock would have made `arcli compaction run --wait` report a cycle as finished after a restart, because it compares the id against `/stats`' `current_cycle_id`.
 
-
 ## Fix: files flushed at shutdown reach the Iceberg table, and Glue, before Arc exits ([#1886](https://github.com/Basekick-Labs/arc/issues/1886))
 
 On SIGTERM, ingest's final flush writes what is still buffered. The Iceberg export had already stopped by then, so the files from that flush were not added to their tables. Files waiting for their next ingest export (up to `iceberg.ingest_export_interval`, 60 s by default) were left out too, along with export requests the loop had taken but not served. The tables stayed behind the bucket until Arc started again; on a node that does not come back (decommissioned, scaled away) they stayed behind. Glue, stopped earlier still, never learned of a version published that late.
@@ -762,7 +802,6 @@ This uses what is left of `server.shutdown_timeout` after the buffer's close, le
 - **A pass that ignores cancellation.** The loop's stop is bounded. If a pass does not stop in time (for example, a cluster manifest barrier), the drain and the catalog close are skipped, and that pass may still be running while the components after it close.
 
 Verified with a binary on S3 (SeaweedFS): two writes ten seconds apart, then SIGTERM straight after the second. Before, the second file was in the bucket and not in the table when Arc exited; now it is in the table. The same holds with the WAL on (`ack_mode = durable`), with `iceberg.ingest_export_interval = 300`, with `iceberg.ingest_append_enabled = false`, and with `server.shutdown_timeout = 5`.
-
 
 ## Fix: Arc no longer prints the admin token you configured at startup ([#1883](https://github.com/Basekick-Labs/arc/issues/1883))
 
@@ -806,7 +845,6 @@ With a short value and auth on, Arc used to keep running with no admin token, so
 - **`auth.force_bootstrap` without `auth.bootstrap_token` logs a warning at load.** The flag acts only together with a token.
 
 The check for whether the value is installed reads the token table directly. It does not stamp `last_used_at` on the admin token at every start, as authenticating with it would. On a cluster the check is not exact on a follower, so Arc logs what to do at Info without claiming the value is absent.
-
 
 ## Fix: re-home jobs run with `iceberg.warehouse` outside the storage root ([#1906](https://github.com/Basekick-Labs/arc/issues/1906))
 
@@ -861,7 +899,6 @@ taking the lease for the first time; on a shared bucket that is the lease holder
 run when it takes the lease instead of at its next timed pass. The final export at shutdown
 ([#1886](https://github.com/Basekick-Labs/arc/issues/1886)) does the same when the lease came back just
 before it.
-
 
 
 
@@ -1598,7 +1635,6 @@ table agreeing after every one: `ingest_append_enabled = false`, `warehouse` set
 subdirectory of the storage root, `layout = "colocated"`, `retain_snapshots = 1`,
 `ingest_export_interval = 0`, `reconcile_concurrency = 1`.
 
-
 ## New: moving a misfiled file's rows with tiered storage on, for a file on the hot tier ([#1825](https://github.com/Basekick-Labs/arc/issues/1825))
 
 `POST /api/v1/rehome` now runs with `tiered_storage.enabled = true` on a standalone node
@@ -1661,7 +1697,6 @@ tier only is moved as described in the next section.
 
 Run with `tiered_storage.default_hot_max_age_days = 1`, `migration_batch_size = 1` and
 `migration_max_concurrent = 1` (non-default) together with the Iceberg export.
-
 
 ## Fix: Iceberg reconcile passes fail on a table that has a cold file the export must read ([#1825](https://github.com/Basekick-Labs/arc/issues/1825))
 
@@ -1800,7 +1835,6 @@ Now:
 - The log line for kept files now says that they are read twice and what finishes them. Before, it said reconciliation would.
 
 **Rebuilding a node from the cold tier on fresh volumes:** each node rebuilds its cold rows from the cold listing at startup. That listing must fit in `tiered_storage.scan_timeout`; check `last_scan` in `GET /api/v1/tiering/status`. Fresh volumes also wipe what the data directory holds besides hot data: by default the Raft state (`raft/`), `arc.db` (API tokens, tier rows, retention policies, continuous queries) and the WAL. A writer whose Raft state is empty bootstraps a new cluster, so rebuild every node together, never one node's Raft state alone.
-
 
 ## Fix: with Flight SQL on, a normal stop no longer exits 1 and in-flight Flight queries get their grace period ([#1835](https://github.com/Basekick-Labs/arc/pull/1835))
 
@@ -10991,7 +11025,6 @@ Two smaller fixes on shared storage:
   entry with no object that made DELETEs on that measurement answer `503`
   until the hourly repair.
 
-
 ### A failover no longer floods the logs with two errors per refused write ([#1268](https://github.com/Basekick-Labs/arc/issues/1268))
 
 A writer that refuses writes (it lost contact with the cluster leader, another
@@ -12092,7 +12125,6 @@ Cluster join requests are unchanged. The core count there is an enforcement
 input checked against the license's limit, is covered by the join MAC, and is
 read after the limit is applied by design.
 
-
 ### Cancel queries when the client disconnects ([#979](https://github.com/Basekick-Labs/arc/issues/979))
 
 Queries now stop when Arc detects that the client connection has closed before
@@ -12319,7 +12351,6 @@ Fixed alongside: `scanTiers` never copied `HotRowsWritten` out of the walk, so
 every consumer read zero. The cache invalidations keyed on it never fired,
 including the one a standalone node needs on its first boot, when the scan
 writes every hot row it has.
-
 
 ### The manual compaction trigger now requires the compactor lease
 
