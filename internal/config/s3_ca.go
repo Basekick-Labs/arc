@@ -52,7 +52,7 @@ func (c *Config) resolveS3CACertFiles() ([]LoadWarning, error) {
 		}
 		if !applies {
 			warnings = append(warnings, LoadWarning{Key: key, Value: *value,
-				Message: key + " has no effect: it applies only to an S3 tier"})
+				Message: key + " has no effect: it applies only to an active S3 tier"})
 			*value = ""
 			return nil
 		}

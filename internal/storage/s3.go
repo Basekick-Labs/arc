@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -263,10 +264,16 @@ func NewS3Backend(cfg *S3Config, logger zerolog.Logger) (*S3Backend, error) {
 		// A certificate the configured bundle does not trust fails every
 		// write, not only this check: say which key to look at (#2045).
 		var certErr *tls.CertificateVerificationError
-		if cfg.CACertFile != "" && errors.As(err, &certErr) {
+		var unknownCA x509.UnknownAuthorityError
+		switch {
+		case cfg.CACertFile != "" && errors.As(err, &unknownCA):
 			log.Error().Err(err).Str("bucket", cfg.Bucket).Str("ca_cert_file", cfg.CACertFile).
 				Msg("S3 endpoint's certificate is not signed by a CA in s3_ca_cert_file; writes and queries to this store will fail")
-		} else {
+		case cfg.CACertFile != "" && errors.As(err, &certErr):
+			// Hostname mismatch, expiry: not the bundle's fault.
+			log.Error().Err(err).Str("bucket", cfg.Bucket).
+				Msg("S3 endpoint's certificate failed verification; writes and queries to this store will fail")
+		default:
 			log.Warn().Err(err).Str("bucket", cfg.Bucket).Msg("Could not verify bucket exists (may need to create it)")
 		}
 	} else {

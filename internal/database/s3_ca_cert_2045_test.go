@@ -95,6 +95,20 @@ func TestS3CACertFile_PrimaryQueries(t *testing.T) {
 	}
 }
 
+// A bundle that vanished between config.Load and the DuckDB setup fails
+// startup here, not every query later (DuckDB accepts a missing path).
+func TestS3CACertFile_MissingAtConfigureFails(t *testing.T) {
+	hermeticAWSEnv(t)
+	clearS3EndpointEnv(t)
+	_, err := New(&Config{
+		MaxConnections: 1, MemoryLimit: "256MB", TempDirectory: t.TempDir(),
+		ColdS3Bucket: "coldb", S3CACertFile: filepath.Join(t.TempDir(), "gone.pem"),
+	}, zerolog.Nop())
+	if err == nil || !strings.Contains(err.Error(), "s3_ca_cert_file") {
+		t.Fatalf("New err = %v, want an s3_ca_cert_file error", err)
+	}
+}
+
 // The cold tier's secret is created after the lockdown (ConfigureS3), on a
 // node whose primary is not S3: the setting made at startup covers it.
 func TestS3CACertFile_ColdQueriesAfterLockdown(t *testing.T) {

@@ -8,7 +8,7 @@
 
 Arc's two S3 clients used to trust certificates differently, so a private CA could satisfy writes and fail queries:
 - Writes (the AWS SDK) honour `AWS_CA_BUNDLE`.
-- Queries (DuckDB httpfs) read neither `AWS_CA_BUNDLE` nor `SSL_CERT_FILE`; they use the operating system's trust store.
+- Queries (DuckDB httpfs) do not read `AWS_CA_BUNDLE`; they use the operating system's trust store.
 
 Two new keys name a PEM bundle that both clients use:
 - `storage.s3_ca_cert_file` (`ARC_STORAGE_S3_CA_CERT_FILE`): primary storage.
@@ -20,14 +20,18 @@ What a key covers:
 
 Both default to empty, which keeps today's behaviour.
 
-**The file replaces the system trust store; it does not add to it.** This is how `AWS_CA_BUNDLE` and DuckDB's own setting behave. The bundle must therefore hold every root the store needs.
+**The file replaces the system trust store for both clients; it does not add to it.** This is how `AWS_CA_BUNDLE` and DuckDB's own setting behave.
+- A bundle holding only a private CA breaks any S3 endpoint with a public certificate that shares it. For example, an AWS cold tier next to a private primary.
+- When a store needs public roots as well, put the private CA and the public roots in one bundle, for example `cat /etc/ssl/certs/ca-certificates.crt private-ca.pem > bundle.pem`.
+
+A relative path resolves against Arc's working directory, not the config file's directory.
 
 **DuckDB keeps one bundle for every S3 query.** Arc therefore enforces three rules at startup:
 - **Two S3 tiers must agree.** When both the primary and the cold tier are S3, both keys must name the same file, or both be empty. Otherwise startup is refused: one tier's queries would run under the other's roots. For a private store next to an AWS one, name one bundle holding both on both keys, for example `cat /etc/ssl/certs/ca-certificates.crt private-ca.pem > bundle.pem`.
 - **The file must be usable.** It must exist, be readable, and contain only PEM `CERTIFICATE` blocks that parse; otherwise startup is refused. DuckDB itself would accept a missing path and fail every query.
 - **GCS shares DuckDB's HTTP client.** A key set alongside a GCS tier logs a warning, because `gs://` queries then trust only the bundle too.
 
-A key set on a tier that is not S3 is ignored, with a warning.
+A key set on a tier that is not an active S3 tier is ignored, with a warning. A cold-tier key is checked whenever `tiered_storage` and its cold tier are enabled with an S3 backend, even on a node whose licence does not run tiering.
 
 The file needs no `allowed_directories` entry in the query sandbox. **Restart after changing it**:
 - The writers load it once.

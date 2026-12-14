@@ -104,6 +104,8 @@ func TestLoadCACertPool(t *testing.T) {
 	_ = pem.Encode(&trusted, &pem.Block{Type: "TRUSTED CERTIFICATE", Bytes: a.Certificate().Raw})
 	_ = pem.Encode(&corrupt, &pem.Block{Type: "CERTIFICATE", Bytes: a.Certificate().Raw})
 	_ = pem.Encode(&corrupt, &pem.Block{Type: "CERTIFICATE", Bytes: []byte("not der")})
+	// Broken base64 inside BEGIN/END: pem.Decode skips the block silently.
+	badBase64 := "-----BEGIN CERTIFICATE-----\n!!!not base64!!!\n-----END CERTIFICATE-----\n" + string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: a.Certificate().Raw}))
 
 	for name, path := range map[string]string{
 		"missing":             filepath.Join(dir, "nope.pem"),
@@ -113,6 +115,7 @@ func TestLoadCACertPool(t *testing.T) {
 		"key only":            write("key.pem", keyOnly.String()),
 		"TRUSTED CERTIFICATE": write("trusted.pem", trusted.String()),
 		"one corrupt block":   write("corrupt.pem", corrupt.String()),
+		"undecodable block":   write("badb64.pem", badBase64),
 	} {
 		if _, err := LoadCACertPool(path); err == nil {
 			t.Errorf("%s: accepted, want an error", name)

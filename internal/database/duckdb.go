@@ -1271,6 +1271,11 @@ func configureCACertFile(db *sql.DB, cfg *Config, logger zerolog.Logger) error {
 	if cfg.S3CACertFile == "" {
 		return nil
 	}
+	// Re-checked here: config.Load validated it, but DuckDB accepts a path
+	// that has since gone, and only every query would then fail.
+	if _, err := storage.LoadCACertPool(cfg.S3CACertFile); err != nil {
+		return fmt.Errorf("storage.s3_ca_cert_file / tiered_storage.cold.s3_ca_cert_file: %w", err)
+	}
 	path := filepath.ToSlash(cfg.S3CACertFile)
 	if _, err := db.Exec("SET GLOBAL ca_cert_file='" + escapeSQLString(path) + "'"); err != nil {
 		return fmt.Errorf("failed to set ca_cert_file (storage.s3_ca_cert_file / tiered_storage.cold.s3_ca_cert_file): %w", err)

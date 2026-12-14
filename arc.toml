@@ -121,7 +121,8 @@ s3_path_style = true        # MinIO/dev. AWS S3: false
 # (#2045). It replaces the system trust store, so it must hold every root the
 # store needs. DuckDB keeps one bundle for all S3 (and gs://) queries: with an
 # S3 cold tier too, both s3_ca_cert_file keys must name the same file. Arc
-# validates it at startup; restart after changing it. AWS_CA_BUNDLE still
+# validates it at startup; restart after changing it. A relative path is
+# relative to Arc's working directory. AWS_CA_BUNDLE still
 # applies to backup targets, the edge-sync relay and AWS credential calls.
 # s3_ca_cert_file = "/etc/arc/s3-ca.pem"
 # Credentials via env: ARC_STORAGE_S3_ACCESS_KEY, ARC_STORAGE_S3_SECRET_KEY

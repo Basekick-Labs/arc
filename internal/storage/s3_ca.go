@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
@@ -55,6 +56,11 @@ func LoadCACertPool(path string) (*x509.CertPool, error) {
 	}
 	if n == 0 {
 		return nil, fmt.Errorf("CA bundle %s holds no PEM certificate", path)
+	}
+	// pem.Decode skips a block it cannot decode (broken base64) without an
+	// error; a block Go skipped is one OpenSSL may read differently.
+	if markers := bytes.Count(data, []byte("-----BEGIN ")); markers != n {
+		return nil, fmt.Errorf("CA bundle %s holds %d PEM blocks but only %d decode", path, markers, n)
 	}
 	return pool, nil
 }
