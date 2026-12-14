@@ -25,6 +25,8 @@ refused() {
   grep -qF -- "$want" <<<"$err" || fail "refused for another reason ($*): $err"
 }
 
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+
 external=(--set storage.shared.external=true --set storage.shared.endpoint=https://s3.example.internal
   --set storage.shared.credentials.accessKey=k --set storage.shared.credentials.secretKey=s)
 
@@ -120,7 +122,20 @@ refused "set storage.s3CaBundle.coldTier=true" "${external[@]}" --set storage.s3
   --set 'writer.extraEnv[1].name=ARC_TIERED_STORAGE_COLD_ENABLED' --set-string 'writer.extraEnv[1].value=T'
 
 # GCS primary with an S3 cold tier: NOTES says the bundle covers gs:// too.
-notes=$(helm install --dry-run arc "$chart" --set cluster.sharedSecret.value=x --set license.key=x \
+# helm install --dry-run needs a cluster (CI has none), and helm template
+# skips NOTES.txt, so render it from a copy, through a probe ConfigMap.
+cp -R "$chart" "$tmp/chart"
+cp "$tmp/chart/templates/NOTES.txt" "$tmp/chart/notes-probe.txt"
+cat > "$tmp/chart/templates/notes-probe.yaml" <<'T'
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: notes-probe }
+data:
+  notes: |
+{{ tpl (.Files.Get "notes-probe.txt") . | indent 4 }}
+T
+notes=$(helm template arc "$tmp/chart" --show-only templates/notes-probe.yaml \
+  --set cluster.sharedSecret.value=x --set license.key=x \
   --set storage.shared.backend=gcs --set storage.shared.external=true --set storage.shared.bucket=b \
   --set storage.s3CaBundle.existingSecret=corp-ca --set storage.s3CaBundle.coldTier=true 2>&1 || true)
 grep -q "every gs:// query" <<<"$notes" || fail "NOTES must warn that a GCS primary's queries use the bundle: $notes"
