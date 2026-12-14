@@ -100,3 +100,92 @@ func TestListManifests_EmptyStorageIsNotAnError(t *testing.T) {
 		t.Errorf("expected no manifests, got %d", len(manifests))
 	}
 }
+
+type listedManifestReadBackend struct {
+	storage.Backend
+	manifests []string
+	readErrs  map[string]error
+}
+
+func (b *listedManifestReadBackend) List(ctx context.Context, prefix string) ([]string, error) {
+	if prefix == ManifestBasePath+"/" {
+		return append([]string(nil), b.manifests...), nil
+	}
+	return b.Backend.List(ctx, prefix)
+}
+
+func (b *listedManifestReadBackend) Read(ctx context.Context, path string) ([]byte, error) {
+	if err, ok := b.readErrs[path]; ok {
+		return nil, err
+	}
+	return b.Backend.Read(ctx, path)
+}
+
+func newListedManifestReadManager(t *testing.T) (*ManifestManager, *listedManifestReadBackend) {
+	t.Helper()
+	local, err := storage.NewLocalBackend(t.TempDir(), zerolog.Nop())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	backend := &listedManifestReadBackend{Backend: local, readErrs: make(map[string]error)}
+	return NewManifestManager(backend, zerolog.Nop()), backend
+}
+
+func TestGetFilesInManifests_SkipsManifestDeletedAfterListing(t *testing.T) {
+	ctx := context.Background()
+	manager, backend := newListedManifestReadManager(t)
+	manifest := &Manifest{
+		OutputPath:  "db/cpu/output.parquet",
+		InputFiles:  []string{"db/cpu/input.parquet"},
+		Database:    "db",
+		Measurement: "cpu",
+		Tier:        "hourly",
+		JobID:       "job",
+	}
+	manifestPath, err := manager.WriteManifest(ctx, manifest)
+	if err != nil {
+		t.Fatalf("WriteManifest: %v", err)
+	}
+
+	missingPath := ManifestBasePath + "/hourly/db/deleted.json"
+	backend.manifests = []string{manifestPath, missingPath}
+	backend.readErrs[missingPath] = storage.ErrObjectNotFound
+
+	files, err := manager.GetFilesInManifests(ctx)
+	if err != nil {
+		t.Fatalf("GetFilesInManifests: %v", err)
+	}
+	for _, path := range append(manifest.InputFiles, manifest.OutputPath) {
+		if _, ok := files[path]; !ok {
+			t.Errorf("file %q from the remaining manifest is not protected", path)
+		}
+	}
+	if len(files) != len(manifest.InputFiles)+1 {
+		t.Errorf("protected file count = %d, want %d", len(files), len(manifest.InputFiles)+1)
+	}
+}
+
+func TestGetFilesInManifests_PropagatesNonNotFoundReadErrors(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		err  error
+	}{
+		{name: "transient read failure", err: errors.New("connection reset by peer")},
+		{name: "missing store", err: storage.ErrStoreNotFound},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			manager, backend := newListedManifestReadManager(t)
+			manifestPath := ManifestBasePath + "/hourly/db/unreadable.json"
+			backend.manifests = []string{manifestPath}
+			backend.readErrs[manifestPath] = test.err
+
+			files, err := manager.GetFilesInManifests(context.Background())
+			if err == nil {
+				t.Fatalf("expected read error to fail closed; got %d files", len(files))
+			}
+			if !errors.Is(err, test.err) {
+				t.Errorf("underlying read error should be preserved, got: %v", err)
+			}
+		})
+	}
+}

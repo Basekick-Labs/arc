@@ -941,6 +941,11 @@ func (m *ManifestManager) GetFilesInManifests(ctx context.Context) (map[string]s
 			}
 			continue
 		}
+		if storage.IsNotFound(err) {
+			// A job removes its manifest after deleting its inputs, or after
+			// abandoning the upload before touching them.
+			continue
+		}
 		if err != nil {
 			// A transient read failure hides inputs of an in-flight job.
 			// Keep the previous cache untouched and fail closed this cycle.
