@@ -31,7 +31,7 @@ services:
       ARC_STORAGE_S3_ENDPOINT: "http://seaweedfs:8333"
       ARC_STORAGE_S3_ACCESS_KEY: "${SEAWEEDFS_ACCESS_KEY:-arcadmin}"
       ARC_STORAGE_S3_SECRET_KEY: "${SEAWEEDFS_SECRET_KEY:-arcadmin123}"
-      ARC_STORAGE_S3_FORCE_PATH_STYLE: "true"
+      ARC_STORAGE_S3_PATH_STYLE: "true"
       ARC_STORAGE_S3_USE_SSL: "false"
       # WAL stays local even with S3 storage — it's only for in-flight writes
       ARC_WAL_ENABLED: "true"

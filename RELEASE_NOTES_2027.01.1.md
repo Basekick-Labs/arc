@@ -2,6 +2,16 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Fix: the S3 compose examples set the path-style variable Arc reads, so the AWS example in the `oss-s3` README turns path-style addressing off ([#2047](https://github.com/Basekick-Labs/arc/issues/2047))
+
+**Who is affected:** anyone who followed the README's "Pointing at external S3" example in `deploy/docker-compose/oss-s3/` to run against AWS S3.
+
+The `oss-s3` and `enterprise-shared` compose files, and the AWS example in the `oss-s3` README, set `ARC_STORAGE_S3_FORCE_PATH_STYLE`. Arc does not read that variable. The key is `storage.s3_path_style`, whose variable is `ARC_STORAGE_S3_PATH_STYLE`.
+- The two bundled-SeaweedFS stacks worked anyway. The image's `arc.toml` sets `s3_path_style = true`, which is what SeaweedFS needs.
+- The README's AWS example set the ignored variable to `"false"`, so path-style addressing stayed on against AWS. Against AWS, path-style reads fail with `403 AccessDenied`.
+
+All three now set `ARC_STORAGE_S3_PATH_STYLE`. The SeaweedFS stacks behave as before. The README now says why the AWS example must set `"false"` explicitly.
+
 ## Fix: a compaction manifest removed while recovery parks it no longer marks the cycle failed ([#2044](https://github.com/Basekick-Labs/arc/issues/2044))
 
 **Who is affected:** clusters on shared object storage during a compactor handoff, and any deployment where an operator removes compaction manifests by hand.

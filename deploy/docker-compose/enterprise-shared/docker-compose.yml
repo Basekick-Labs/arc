@@ -43,7 +43,7 @@ x-arc-env: &arc-env
   ARC_STORAGE_S3_ENDPOINT: "http://seaweedfs:8333"
   ARC_STORAGE_S3_ACCESS_KEY: "arcadmin"
   ARC_STORAGE_S3_SECRET_KEY: "arcadmin123"
-  ARC_STORAGE_S3_FORCE_PATH_STYLE: "true"
+  ARC_STORAGE_S3_PATH_STYLE: "true"
   # WAL: without it, records a writer has acknowledged but not yet flushed
   # die with the process — the README documents that a restarted writer
   # replays them, which is only true with the WAL on (wal.enabled defaults
