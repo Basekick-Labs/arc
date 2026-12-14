@@ -164,7 +164,7 @@ type StorageConfig struct {
 	S3Endpoint  string // Custom endpoint for MinIO (e.g., "http://localhost:9000")
 	S3AccessKey string // AWS access key (or use AWS_ACCESS_KEY_ID env var)
 	S3SecretKey string // AWS secret key (or use AWS_SECRET_ACCESS_KEY env var)
-	S3UseSSL    bool   // Use HTTPS for S3 connections
+	S3UseSSL    bool   // HTTPS for an S3 endpoint written without a scheme (#2039)
 	S3PathStyle bool   // Use path-style addressing (required for MinIO)
 	S3Prefix    string // Path prefix within the bucket (e.g., "instances/abc123/")
 	// Azure Blob Storage configuration
@@ -1081,7 +1081,7 @@ type ColdTierConfig struct {
 	S3Endpoint  string // Custom endpoint for MinIO
 	S3AccessKey string // AWS access key (use env: ARC_TIERED_STORAGE_COLD_S3_ACCESS_KEY)
 	S3SecretKey string // AWS secret key (use env: ARC_TIERED_STORAGE_COLD_S3_SECRET_KEY)
-	S3UseSSL    bool   // Use HTTPS for S3 connections
+	S3UseSSL    bool   // HTTPS for an S3 endpoint written without a scheme (#2039)
 	S3PathStyle bool   // Use path-style addressing (required for MinIO)
 	S3Prefix    string // Path prefix within the bucket (e.g., "instances/abc123/")
 
