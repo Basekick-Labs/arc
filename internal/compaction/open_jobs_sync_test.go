@@ -274,3 +274,35 @@ func TestResolveOpenJobsStopsOnCancel(t *testing.T) {
 		t.Fatal("ResolveOpenJobs did not return after its context was cancelled")
 	}
 }
+
+// The resolver adopts while cycles prune: adopt rewrites an entry's manifest
+// path under mu, so pruneFinished and dropIfManifestGone must read it under
+// mu too (go test -race).
+func TestAdoptRacesPruneFinishedSafely(t *testing.T) {
+	r := newOpenJobsSyncRig(t)
+	o := r.m.OpenJobs
+	o.register(r.output, r.path, []string{r.input})
+	o.finish(r.output, false)
+	man := &Manifest{OutputPath: r.output, InputFiles: []string{r.input}}
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 500; i++ {
+			o.adopt(map[string]*Manifest{r.path: man})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 500; i++ {
+			o.pruneFinished(r.ctx)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 500; i++ {
+			o.dropIfManifestGone(r.ctx, r.output)
+		}
+	}()
+	wg.Wait()
+}

@@ -32,6 +32,10 @@ func (p openJobsPending) count() int64 {
 
 // Retry pacing; variables so tests can shorten them.
 var (
+	// openJobsAttemptTimeout bounds one pass in the background: a read that
+	// never answers must not stall the resolver (the S3 client sets no
+	// overall request timeout).
+	openJobsAttemptTimeout = 30 * time.Second
 	// openJobsStartupRetryBudget bounds the retries SyncOpenJobs makes after
 	// its first pass. It delays startup (the HTTP server starts after it), so
 	// it is short; what is still unreadable then is left to ResolveOpenJobs.
@@ -123,7 +127,9 @@ func (m *Manager) retryOpenJobs(ctx context.Context, pending openJobsPending, ba
 			return pending
 		case <-timer.C:
 		}
-		pending = m.openJobsPass(ctx, pending)
+		attemptCtx, cancel := context.WithTimeout(ctx, openJobsAttemptTimeout)
+		pending = m.openJobsPass(attemptCtx, pending)
+		cancel()
 		if after != nil {
 			after(pending)
 		}

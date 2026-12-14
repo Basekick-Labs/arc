@@ -227,7 +227,7 @@ func (h *RehomeHandler) runSwap(ctx context.Context, job *rehomeJob) (state, rea
 		}
 	}()
 	if h.swap.CompactionOpen != nil && h.swap.CompactionOpen(rec.Prefix()) {
-		return refuse("a compaction job is open on this measurement; retry once it has ended")
+		return refuse("a compaction job is open on this measurement, or a compaction crash-recovery manifest for its database is not yet readable; retry once it has ended")
 	}
 	var size int64
 	var checkErr error

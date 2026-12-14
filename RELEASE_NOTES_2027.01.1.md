@@ -2,7 +2,7 @@
 
 > **Status:** Planned — January 2027 release.
 
-## Fix: a compaction manifest that cannot be read at startup no longer leaves an interrupted compaction's rows counted twice ([#2043](https://github.com/Basekick-Labs/arc/issues/2043))
+## Fix: a compaction manifest that cannot be read at startup is retried until it reads, instead of skipped, so an interrupted compaction's rows stop being counted twice as soon as it does ([#2043](https://github.com/Basekick-Labs/arc/issues/2043))
 
 **Who is affected:** deployments where compaction was interrupted between writing its output and deleting its inputs (a crash, a kill, or a failed delete), and where, at the next start, reading that job's crash-recovery manifest failed for a transient reason. Examples are object-store throttling, a timeout, or credentials not yet available at boot.
 
@@ -11,8 +11,10 @@ At startup, Arc reads every surviving manifest so that queries count each such j
 Now:
 - A read that fails for any reason other than "not found" or "unparseable" is retried for a few seconds before queries are served.
 - Whatever is still unreadable is retried in the background until it reads, and each job is added as soon as its manifest reads.
-- While a manifest is unreadable, reads over its database are not cached and a re-home there waits. With the listing failing, this applies to every database.
-- Arc logs an Error naming the manifests, and the new gauge `arc_compaction_open_jobs_unresolved` reports how many remain. Alert on it if continuous queries matter to you.
+- **While a manifest stays unreadable, its rows can still be counted twice**, and a continuous query in that window can still store the doubled result. Arc cannot tell which files to leave out of a read until it can read the manifest. What changes is that the window ends when the manifest reads, rather than at the next compaction cycle, and that it is visible:
+  - Arc logs an Error naming the manifests.
+  - The new gauge `arc_compaction_open_jobs_unresolved` reports how many manifests remain unread, or 1 while the listing itself fails. Alert on it if continuous queries matter to you.
+- While a manifest is unreadable, reads over its database are not cached, and a re-home there is refused with a "retry once it has ended" error. With the listing failing, both apply to every database.
 
 The startup pass also no longer removes jobs: a job a compaction cycle registered during a slow boot keeps its entry.
 

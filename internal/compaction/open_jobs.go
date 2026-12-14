@@ -89,7 +89,7 @@ func (a *OpenJobs) register(output, manifestPath string, candidates []string) {
 }
 
 // finish records the subprocess's report. With its inputs deleted the job is
-// over; otherwise the entry stays until its manifest is gone (sync).
+// over; otherwise the entry stays until its manifest is gone (pruneFinished).
 func (a *OpenJobs) finish(output string, sourcesDeleted bool) {
 	a.mu.Lock()
 	j, ok := a.jobs[output]
@@ -110,10 +110,11 @@ func (a *OpenJobs) finish(output string, sourcesDeleted bool) {
 // storage: each one is a job whose output and inputs may both be in storage.
 // It only adds. An output already registered keeps its entry (a job this
 // process is running, or one an earlier adoption added), taking the
-// manifest's input list, and nothing is removed: entries leave through drop, finish and pruneFinished, which check
-// the job itself. Removing an entry because a listing lacked its manifest is
-// how a startup pass would drop a job a cycle registered meanwhile, or one
-// whose manifest it could not read (#2043). It reports the outputs it added.
+// manifest's input list, and nothing is removed: entries leave through drop,
+// finish and pruneFinished, which check the job itself. Removing an entry
+// because a listing lacked its manifest is how a startup pass would drop a
+// job a cycle registered meanwhile, or one whose manifest it could not read
+// (#2043). It reports the outputs it added.
 func (a *OpenJobs) adopt(manifests map[string]*Manifest) []string {
 	a.mu.Lock()
 	var added []string
@@ -141,9 +142,17 @@ func (a *OpenJobs) adopt(manifests map[string]*Manifest) []string {
 // those databases open until a later call clears them.
 func (a *OpenJobs) setUnresolved(paths map[string]string, all bool) {
 	a.mu.Lock()
+	changed := all != a.unresolvedAll || len(paths) != len(a.unresolved)
+	for p := range paths {
+		if _, ok := a.unresolved[p]; !ok {
+			changed = true
+		}
+	}
 	a.unresolved, a.unresolvedAll = paths, all
 	a.mu.Unlock()
-	a.gen.Add(1)
+	if changed {
+		a.gen.Add(1)
+	}
 }
 
 // dropIfManifestGone drops the job with this output when its manifest no
@@ -153,11 +162,15 @@ func (a *OpenJobs) setUnresolved(paths map[string]string, all bool) {
 func (a *OpenJobs) dropIfManifestGone(ctx context.Context, output string) {
 	a.mu.Lock()
 	j, ok := a.jobs[output]
+	var path string
+	if ok {
+		path = j.manifestPath
+	}
 	a.mu.Unlock()
-	if !ok || j.manifestPath == "" {
+	if path == "" {
 		return
 	}
-	if exists, err := a.backend.Exists(ctx, j.manifestPath); err == nil && !exists {
+	if exists, err := a.backend.Exists(ctx, path); err == nil && !exists {
 		a.drop(j)
 	}
 }
@@ -167,22 +180,27 @@ func (a *OpenJobs) dropIfManifestGone(ctx context.Context, output string) {
 // check per finished job, so a cycle lists nothing.
 func (a *OpenJobs) pruneFinished(ctx context.Context) {
 	a.mu.Lock()
-	var check []*openJob
+	type pending struct {
+		j    *openJob
+		path string
+	}
+	var check []pending
 	for _, j := range a.jobs {
 		if !j.running {
-			check = append(check, j)
+			// The path is copied under mu: adopt may rewrite it.
+			check = append(check, pending{j, j.manifestPath})
 		}
 	}
 	a.mu.Unlock()
-	for _, j := range check {
-		if j.manifestPath == "" {
+	for _, c := range check {
+		if c.path == "" {
 			continue
 		}
-		exists, err := a.backend.Exists(ctx, j.manifestPath)
+		exists, err := a.backend.Exists(ctx, c.path)
 		if err != nil || exists {
 			continue
 		}
-		a.drop(j)
+		a.drop(c.j)
 	}
 }
 
