@@ -2,11 +2,13 @@
 
 > **Status:** Planned — January 2027 release.
 
-## Bug fixes
+## Fix: a compaction cycle no longer skips partitions, or reports failed, when another job removes its manifest mid-cycle ([#2041](https://github.com/Basekick-Labs/arc/issues/2041))
 
-### Compaction no longer skips partitions when a manifest disappears after listing ([#2041](https://github.com/Basekick-Labs/arc/issues/2041))
+**Who is affected:** any deployment running compaction with more than one job at a time (`compaction.max_concurrent`, default 2), on every storage backend; it was reported on S3, and local disk, Azure and GCS fail the same way. Hourly cycles finished `status=failed` with `N discovery failures` although every batch succeeded, and logged `Failed to get files in manifests, skipping partition to avoid re-compaction` with a `NoSuchKey` (or `file not found`) read error. The skipped partitions waited for a later cycle.
 
-A concurrent job can remove its manifest between listing the manifests and reading them. Arc now skips that missing object and continues with the remaining manifests. Transient read errors and a missing store still fail closed.
+Before choosing files, a cycle lists the compaction manifests of jobs in flight and reads each one, so it never picks a file another job is compacting. A job that finished between the listing and the read had already removed its manifest, and the read of the missing key failed the whole lookup closed. Arc now skips a manifest that is gone by the time it is read: a listing taken a moment later would not have named it either. Manifest recovery also lists before it reads, and now skips a vanished manifest the same way instead of counting it as a failed cycle; that race needs a deleter outside the cycle, such as another node.
+
+Any other read failure still fails closed, as before: a timeout, a refused request, or a bucket or container that does not exist.
 
 Contributed by [@efegokdemir](https://github.com/efegokdemir) in [#2042](https://github.com/Basekick-Labs/arc/pull/2042).
 
