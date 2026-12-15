@@ -2,6 +2,14 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Security: Go 1.26.12 and golang.org/x/net 0.64 ([#2073](https://github.com/Basekick-Labs/arc/issues/2073))
+
+Arc builds with Go 1.26.12 and golang.org/x/net 0.64.0. Together they fix
+GO-2026-6859, GO-2026-7037, GO-2026-7039, GO-2026-7049, GO-2026-7051 and
+GO-2026-7052 (net/http, mime/multipart, IDNA, HTTP/2 trailers). x/net's
+minimum versions move x/crypto to 0.60.0, and x/sys, x/text, x/sync and x/mod
+one minor version each. `govulncheck ./...` is clean.
+
 ## New: `s3_ca_cert_file` for backup targets and the edge-sync relay ([#2051](https://github.com/Basekick-Labs/arc/issues/2051))
 
 **Who needs it:** a backup target or an edge-sync relay bucket on an S3-compatible store whose TLS certificate comes from a private CA.
@@ -5521,8 +5529,8 @@ compress at level 3 or with gzip. Decoders are also pooled per size limit, so
 a msgpack payload is no longer rejected because a decoder last served an
 endpoint with a smaller limit.
 
-golang.org/x/net is at 0.61. Go 1.26.10, klauspost/compress 1.20.4 and
-andybalholm/brotli 1.2.7 shipped in 26.09.4.
+Go 1.26.10, klauspost/compress 1.20.4 and andybalholm/brotli 1.2.7 shipped in
+26.09.4; Go and golang.org/x/net move again in #2073 (above).
 
 ## Security: the query API runs read statements only
 
