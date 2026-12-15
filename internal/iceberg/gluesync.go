@@ -960,13 +960,15 @@ func GlueRegion(backend storage.Backend, region string) string {
 // keys or the default chain, renewed through the same cache) in region. Any
 // endpoint the AWS config carries (AWS_ENDPOINT_URL, a profile's
 // endpoint_url) is dropped: Glue always goes to AWS. Retries use the SDK's
-// adaptive mode, which backs off under throttling.
+// adaptive mode, which backs off under throttling. It takes the backend's
+// aws.Config, not awsConfigOf's: with s3_ca_cert_file set, that one's HTTP
+// client trusts only the store's private CA bundle, and Glue is AWS (#2045).
 func NewGlueClient(backend storage.Backend, region string) (*glue.Client, error) {
-	cfg, _ := awsConfigOf(backend)
-	if cfg == nil {
+	sb, ok := backend.(s3Settings)
+	if !ok {
 		return nil, fmt.Errorf("Glue sync needs the S3 storage backend")
 	}
-	c := cfg.Copy()
+	c := sb.ClientSettings().AWS.Copy()
 	c.Region = region
 	c.BaseEndpoint = nil
 	return glue.NewFromConfig(c, func(o *glue.Options) {

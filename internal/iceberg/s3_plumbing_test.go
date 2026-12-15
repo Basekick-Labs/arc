@@ -2,6 +2,7 @@ package iceberg
 
 import (
 	"context"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -128,5 +129,49 @@ func TestAWSConfigOf_LocalBackend(t *testing.T) {
 	}
 	if cfg, props := awsConfigOf(b); cfg != nil || props != nil {
 		t.Fatalf("local backend: cfg=%v props=%v, want none", cfg, props)
+	}
+}
+
+// fakeHTTPClient is a distinguishable aws.HTTPClient.
+type fakeHTTPClient struct{ name string }
+
+func (*fakeHTTPClient) Do(*http.Request) (*http.Response, error) { return nil, nil }
+
+// s3SettingsBackend is a backend reporting fixed S3 client settings.
+type s3SettingsBackend struct {
+	storage.Backend
+	set storage.S3ClientSettings
+}
+
+func (b s3SettingsBackend) ClientSettings() storage.S3ClientSettings { return b.set }
+
+// storage.s3_ca_cert_file (#2045): the FileIO reads the store and takes the
+// store's client, which trusts the bundle; Glue goes to AWS and keeps the
+// config's client, which a private-CA-only bundle would break.
+func TestStoreHTTPClient_FileIOTakesItGlueDoesNot(t *testing.T) {
+	local, err := storage.NewLocalBackend(t.TempDir(), zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, store := &fakeHTTPClient{"base"}, &fakeHTTPClient{"store"}
+	set := storage.S3ClientSettings{Region: "us-east-1", StoreHTTPClient: store}
+	set.AWS.HTTPClient = base
+	b := s3SettingsBackend{Backend: local, set: set}
+
+	if cfg, _ := awsConfigOf(b); cfg == nil || cfg.HTTPClient != store {
+		t.Fatalf("FileIO config HTTPClient = %v, want the store's client", cfg)
+	}
+	glueClient, err := NewGlueClient(b, "us-east-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := glueClient.Options().HTTPClient; got != base {
+		t.Fatalf("Glue HTTPClient = %v, want the config's client", got)
+	}
+
+	set.StoreHTTPClient = nil
+	b.set = set
+	if cfg, _ := awsConfigOf(b); cfg == nil || cfg.HTTPClient != base {
+		t.Fatalf("no bundle: FileIO config HTTPClient = %v, want the config's client", cfg)
 	}
 }

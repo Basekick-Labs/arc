@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -72,6 +73,18 @@ func newFreshOnRig(t *testing.T, waiter FreshFlushWaiter, edit func(*FreshFlushC
 	dataDir := filepath.Join(root, "data")
 	backend, err := storage.NewLocalBackend(dataDir, logger)
 	require.NoError(t, err)
+	if storageFoldsNames(backend) {
+		// freshBegin refuses x-arc-freshness on such a volume (#1509), so
+		// every request here would be a 400 (#2068). Every APFS volume folds
+		// Unicode normalization, and the default one folds case too; the
+		// refusal itself is TestFreshFlush_RefusedOnAFoldingVolume's. On
+		// Linux this is not expected: fail rather than let CI skip the suite
+		// (a failed probe reports a folding volume).
+		if runtime.GOOS == "linux" {
+			t.Fatalf("the temp volume %s reports folding names on Linux; the fresh-flush suite would skip", dataDir)
+		}
+		t.Skip("the temp volume folds names, where x-arc-freshness refuses every request; these tests run on Linux")
+	}
 	buffer := ingest.NewArrowBuffer(&config.IngestConfig{
 		MaxBufferSize: 100000, MaxBufferAgeMS: 600000, Compression: "snappy",
 		FlushWorkers: 8, FlushQueueSize: 16, ShardCount: 1, DataPageVersion: "2.0",
@@ -435,17 +448,48 @@ func TestFreshFlush_Busy(t *testing.T) {
 		return nil
 	}}
 	r := newFreshOnRig(t, w, func(c *FreshFlushConfig) { c.MaxWaiters = 1 })
-	done := make(chan freshAnswer)
-	go func() { a, _ := r.query(t, "/api/v1/query", "SELECT * FROM sample.cpu", "", true); done <- a }()
-	<-entered
+	// A failure below must fail the test, not hang the package to its
+	// timeout (#2068): the held waiter is released on the way out, the
+	// first query's answer has room to land, and every wait is bounded.
+	var releaseOnce sync.Once
+	done := make(chan freshAnswer, 1)
+	finished := make(chan struct{})
+	// Registered after the rig's, so it runs before them: on a failure the
+	// held query is released, then waited for, before the rig closes the
+	// buffer and DuckDB under it.
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(release) })
+		select {
+		case <-finished:
+		case <-time.After(30 * time.Second):
+			t.Error("the held fresh query did not finish after its wait was released")
+		}
+	})
+	go func() {
+		defer close(finished)
+		a, _ := r.query(t, "/api/v1/query", "SELECT * FROM sample.cpu", "", true)
+		done <- a
+	}()
+	select {
+	case <-entered:
+	case a := <-done:
+		t.Fatalf("the first fresh query answered without reaching the waiter: %d %s", a.status, a.body)
+	case <-time.After(30 * time.Second):
+		t.Fatal("the first fresh query never reached the waiter")
+	}
 	errs := queryMetricInt(t, "query_errors_total")
 	a, hd := r.query(t, "/api/v1/query", "SELECT * FROM sample.cpu", "", true)
 	require.Equal(t, http.StatusServiceUnavailable, a.status, a.body)
 	require.Equal(t, "busy", a.reason)
 	require.Equal(t, "5", hd.Get(fiber.HeaderRetryAfter))
 	require.Equal(t, errs+1, queryMetricInt(t, "query_errors_total"), "busy is counted as an error, as governance's 429")
-	close(release)
-	require.Equal(t, "flushed", (<-done).fresh)
+	releaseOnce.Do(func() { close(release) })
+	select {
+	case a := <-done:
+		require.Equal(t, "flushed", a.fresh, a.body)
+	case <-time.After(30 * time.Second):
+		t.Fatal("the held fresh query never answered after its wait was released")
+	}
 	w.fn = nil
 	a, _ = r.query(t, "/api/v1/query", "SELECT * FROM sample.cpu", "", true)
 	require.Equal(t, "flushed", a.fresh, "the slot was not released")
@@ -577,6 +621,39 @@ func TestFreshFlush_PanicLeaksNothing(t *testing.T) {
 	require.Equal(t, "query_error", a.reason)
 	require.Equal(t, before+2, freshOutcomes()[freshnessReasonQueryError])
 	require.Zero(t, r.qh.reads.InFlight(), "a read-gate entry leaked")
+}
+
+// namesFoldBackend reports a volume that folds names; nothing else of it is
+// reached before the refusal.
+type namesFoldBackend struct{ storage.Backend }
+
+func (namesFoldBackend) NamesFold() bool { return true }
+
+// #1509, #2068: on local storage that folds names, a fresh query is refused
+// with 400 storage_not_supported before anything is flushed. Runs on every
+// OS: the rig's tests skip on such a volume, and Linux never has one.
+func TestFreshFlush_RefusedOnAFoldingVolume(t *testing.T) {
+	metrics.Init(zerolog.Nop())
+	h := newParityTestHandler()
+	h.storage = namesFoldBackend{}
+	w := &stubWaiter{}
+	h.SetFreshFlush(FreshFlushConfig{Enabled: true, StorageBackend: "local", MinInterval: time.Second, MaxWaiters: 4}, w)
+	app := fiber.New()
+	app.Use(tokenMiddleware(1, "reader"))
+	app.Use(recoverMiddleware.New())
+	h.RegisterRoutes(app)
+	refused := metrics.Get().QueryFreshFlushCount(freshnessReasonStorage)
+	req := httptest.NewRequest("POST", "/api/v1/query", strings.NewReader(`{"sql":"SELECT * FROM sample.cpu"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(FreshnessHeader, "flush")
+	resp, err := app.Test(req, 10_000)
+	require.NoError(t, err)
+	body, _ := io.ReadAll(resp.Body)
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode, string(body))
+	require.Equal(t, freshnessReasonStorage, resp.Header.Get(FreshnessReasonHeader), string(body))
+	require.Contains(t, string(body), "does not fold names")
+	require.Zero(t, w.calls.Load(), "a refused query waited for a flush")
+	require.Equal(t, refused+1, metrics.Get().QueryFreshFlushCount(freshnessReasonStorage))
 }
 
 // #764 staged as in TestEmittedScopeOutsideTheCheckedSetIsRefusedOnEveryEndpoint:

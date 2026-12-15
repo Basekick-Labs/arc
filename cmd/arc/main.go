@@ -537,6 +537,9 @@ func main() {
 		// empty keys (PROVIDER CREDENTIAL_CHAIN) so IRSA / IAM role / env
 		// credentials authenticate DuckDB query reads against s3://.
 		S3IsPrimaryBackend: cfg.Storage.Backend == "s3" || cfg.Storage.Backend == "minio",
+		// ca_cert_file for every S3 query, primary and cold (#2045): one
+		// DuckDB setting, which config.Load keeps unambiguous.
+		S3CACertFile: cfg.EffectiveS3CACertFile(),
 		// Azure Blob Storage configuration for azure extension
 		AzureAccountName:      cfg.Storage.AzureAccountName,
 		AzureAccountKey:       cfg.Storage.AzureAccountKey,
@@ -977,6 +980,8 @@ func main() {
 			UseSSL:    cfg.Storage.S3UseSSL,
 			PathStyle: cfg.Storage.S3PathStyle,
 			Prefix:    cfg.Storage.S3Prefix,
+			// "" unless the primary is S3 (config.resolveS3CACertFiles).
+			CACertFile: cfg.Storage.S3CACertFile,
 		}
 		logStorageFatal = func(err error) {
 			log.Fatal().Err(err).
@@ -2991,6 +2996,12 @@ func main() {
 	// when the knob is set). In-memory reads from the credential refresher —
 	// never a live S3/Azure probe from the probe path.
 	server.SetStorageStatus(db.StorageCredentialStatus, cfg.Server.StorageCredentialsFailReady)
+	// #2055: what the hot store answered this node's writes, beside the
+	// credential state above. Report only. storageBackend is non-nil here:
+	// a failed NewBackend exits the process.
+	if wh, ok := storageBackend.(storage.WriteHealthReporter); ok {
+		server.SetStorageWriteHealth("hot", wh.WriteHealth)
+	}
 	// DuckDB pool telemetry. Sampled by the metrics handlers at read time; the
 	// server holds no database handle of its own, so it needs this source
 	// wired the same way the storage status is (#809).
@@ -4382,13 +4393,33 @@ func main() {
 	var compactionJobs, clusterOpen api.OpenCompactions
 	if compactionManager != nil {
 		syncCtx, syncCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		compactionManager.SyncOpenJobs(syncCtx)
+		openJobsComplete := compactionManager.SyncOpenJobs(syncCtx)
 		syncCancel()
 		compactionJobs = compactionManager.OpenJobs
 		if cfg.Query.EnableS3Cache {
 			// A listing cached before a job's output appeared would lack it
 			// while its inputs are already left out of reads.
 			compactionManager.OpenJobs.SetOnOutputSeen(db.ClearHTTPCache)
+		}
+		if !openJobsComplete {
+			// Manifests SyncOpenJobs could not read are retried until read
+			// (#2043). The hook cancels the retries and waits for the one in
+			// flight: hooks run before every component, so storage is still
+			// open while it finishes.
+			resolveCtx, resolveCancel := context.WithCancel(context.Background())
+			resolveDone := make(chan struct{})
+			go func() {
+				defer close(resolveDone)
+				compactionManager.ResolveOpenJobs(resolveCtx)
+			}()
+			shutdownCoordinator.RegisterHook("compaction-open-jobs-resolver", func(ctx context.Context) error {
+				resolveCancel()
+				select {
+				case <-resolveDone:
+				case <-ctx.Done():
+				}
+				return nil
+			}, shutdown.PriorityCompaction)
 		}
 	}
 	if clusterCoordinator != nil {
@@ -5819,6 +5850,8 @@ func main() {
 								UseSSL:    cold.S3UseSSL,
 								PathStyle: cold.S3PathStyle,
 								Prefix:    cold.S3Prefix,
+								// Validated at load (#2045).
+								CACertFile: cold.S3CACertFile,
 							},
 						}
 						if b, err := storage.NewBackend(coldSpec, logger.Get("tiering-cold-s3")); err != nil {
@@ -5960,6 +5993,13 @@ func main() {
 					// /health "tiering": cold rows whose object is gone (#1551).
 					// ColdMissingObjects is nil until a cold sync has checked.
 					server.SetColdMissingObjects(tieringManager.ColdMissingObjects)
+					// /health and the gauge: what the cold store answered
+					// this node's writes (#2055). coldBackend is nil when the
+					// cold tier is off or failed to build; a nil interface
+					// does not assert, so nothing is wired then.
+					if wh, ok := coldBackend.(storage.WriteHealthReporter); ok {
+						server.SetStorageWriteHealth("cold", wh.WriteHealth)
+					}
 					// The cluster's cold mark is trusted only for the cold
 					// store it was seeded from (#1552).
 					if clusterCoordinator != nil {

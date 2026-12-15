@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/basekick-labs/arc/internal/memtrim"
+	"github.com/basekick-labs/arc/internal/storage"
 	_ "github.com/duckdb/duckdb-go/v2" // duckdb driver registration
 	"github.com/rs/zerolog"
 )
@@ -82,6 +83,18 @@ type StorageTierStatus struct {
 	Source            string     `json:"source,omitempty"`
 	LastRefresh       *time.Time `json:"last_refresh,omitempty"`
 	ConsecutiveErrors int        `json:"consecutive_errors,omitempty"`
+
+	// How this node's writes to the tier's store went since the process
+	// started (#2055), filled by the API server from the tier's storage
+	// backend; StorageCredentialStatus leaves them empty. All absent until a
+	// write outcome has been recorded; from then on LastWrite and
+	// ConsecutiveWriteFailures (0 included) are always present.
+	// ConsecutiveWriteFailures counts failed writes, refusals and timeouts
+	// alike; ConsecutiveErrors above counts credential refreshes.
+	LastWrite                string     `json:"last_write,omitempty"`
+	ConsecutiveWriteFailures *int64     `json:"consecutive_write_failures,omitempty"`
+	LastWriteOKAt            *time.Time `json:"last_write_ok_at,omitempty"`
+	LastWriteFailedAt        *time.Time `json:"last_write_failed_at,omitempty"`
 }
 
 // Credential-mode labels for tiers without a refresher.
@@ -262,15 +275,166 @@ func quoteDuckDBIdent(name string) string {
 // The case of the remainder is preserved (bucket names and path components
 // can be case-sensitive depending on the S3 implementation).
 func stripURLScheme(endpoint string) string {
-	endpoint = strings.TrimSpace(endpoint)
-	lower := strings.ToLower(endpoint)
-	switch {
-	case strings.HasPrefix(lower, "https://"):
-		endpoint = endpoint[len("https://"):]
-	case strings.HasPrefix(lower, "http://"):
-		endpoint = endpoint[len("http://"):]
+	host, _ := storage.ParseS3Endpoint(endpoint)
+	return host
+}
+
+// duckdbS3EndpointEnv is the one environment variable DuckDB reads for a
+// secret without an ENDPOINT. With it set, "no endpoint" does not mean AWS for
+// queries, so s3QueryUsesTLS leaves the scheme to s3_use_ssl.
+//
+// AWS_ENDPOINT_URL[_S3] and a profile's endpoint_url are not on this list:
+// DuckDB ignores them, and Arc resolves them itself (resolveQueryS3Endpoint),
+// so by the time a secret is built the endpoint the AWS SDK uses is in it
+// (#2046).
+const duckdbS3EndpointEnv = "DUCKDB_S3_ENDPOINT"
+
+// sdkS3Endpoint is storage.SDKS3Endpoint; a variable so tests stay hermetic.
+var sdkS3Endpoint = storage.SDKS3Endpoint
+
+// sdkEndpointTimeout bounds the SDK's endpoint resolution, which reads only
+// the environment and the shared config files (storage.SDKS3Endpoint pins the
+// defaults mode so "auto" cannot query IMDS); the bound is a backstop.
+const sdkEndpointTimeout = 5 * time.Second
+
+// resolveQueryS3Endpoint is the endpoint DuckDB's S3 secret uses for a tier
+// (#2046). A configured endpoint naming a host is used as is. With none, it
+// is the endpoint the AWS SDK resolves for the same tier's writes, from
+// AWS_ENDPOINT_URL_S3, AWS_ENDPOINT_URL or the shared config; DuckDB reads
+// none of those, so without this queries went to AWS while writes went to
+// that endpoint. fromSDK reports the second case.
+//
+// The resolved endpoint feeds the secret only. The configuration keeps the
+// value as written: the cold tier's cluster identity (tiering
+// coldBackendIdentity) and the store overlap checks are built from it, and a
+// node that rewrote it would no longer match the identity its cluster seeded.
+//
+// A resolution error leaves the endpoint empty, as before, with a Warn: the
+// S3 backend's own LoadDefaultConfig fails on the same profile.
+func resolveQueryS3Endpoint(logger zerolog.Logger, secret, keyPrefix, configured string) (endpoint string, fromSDK bool) {
+	if host, _ := storage.ParseS3Endpoint(configured); host != "" {
+		return configured, false
 	}
-	return strings.TrimRight(endpoint, "/")
+	ctx, cancel := context.WithTimeout(context.Background(), sdkEndpointTimeout)
+	defer cancel()
+	ep, err := sdkS3Endpoint(ctx)
+	if err != nil {
+		logger.Warn().Err(err).Str("secret", secret).
+			Msgf("%ss3_endpoint is empty and the AWS SDK configuration did not load, so S3 queries cannot follow an endpoint it names; set %ss3_endpoint", keyPrefix, keyPrefix)
+		return configured, false
+	}
+	if host, _ := storage.ParseS3Endpoint(ep); host == "" {
+		return configured, false
+	}
+	return strings.TrimSpace(ep), true
+}
+
+// sdkEndpointSource names where the AWS SDK found its endpoint, in the order
+// it reads them.
+func sdkEndpointSource() string {
+	for _, k := range []string{"AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"} {
+		if strings.TrimSpace(os.Getenv(k)) != "" {
+			return k
+		}
+	}
+	return "the shared AWS config"
+}
+
+// s3QueryUsesTLS is the USE_SSL of a DuckDB S3 secret: the scheme the S3
+// backend's own client uses for the same endpoint (#2039). Writes go through
+// the AWS SDK, which honours a written scheme and uses HTTPS for AWS's own
+// endpoint; a secret that took USE_SSL from s3_use_ssl alone read an https://
+// endpoint over plain HTTP (R2 answers 400) and an http:// one over TLS.
+//
+//   - a written http:// or https:// decides;
+//   - a bare host takes s3_use_ssl, as the backend does (storage.S3ClientEndpoint);
+//   - no endpoint is AWS, HTTPS, unless DUCKDB_S3_ENDPOINT names one for
+//     DuckDB: then nothing says which scheme that host speaks, and
+//     s3_use_ssl keeps deciding, as it did before.
+//
+// endpoint is the resolved one (resolveQueryS3Endpoint): an endpoint the AWS
+// SDK takes from the environment arrives here written, with its scheme.
+func s3QueryUsesTLS(endpoint string, useSSL bool) bool {
+	host, scheme := storage.ParseS3Endpoint(endpoint)
+	switch {
+	case host != "" && scheme != "":
+		return scheme == "https"
+	case host != "":
+		return useSSL
+	}
+	if strings.TrimSpace(os.Getenv(duckdbS3EndpointEnv)) != "" {
+		return useSSL
+	}
+	return true
+}
+
+// logS3QueryScheme reports, once per secret configuration, where and how S3
+// queries connect when that is not what the configured keys alone say (#2039,
+// #2046). It is called where the secret is configured (configureS3Access,
+// ConfigureS3), never from buildS3SecretSQL, which the credential refresher
+// re-runs on every renewal.
+//
+// endpoint is the resolved endpoint; fromSDK says it came from the AWS SDK's
+// configuration rather than the key. keyPrefix is the config prefix of the
+// endpoint/use_ssl keys, such as "storage." or "tiered_storage.cold.".
+// logS3URLStyle reports, once per secret configuration, a query secret that
+// uses path-style addressing although s3_path_style is false: the S3 client
+// falls back to it for this bucket and endpoint, and the secret follows
+// (#2058). Called beside logS3QueryScheme, never from buildS3SecretSQL.
+func logS3URLStyle(logger zerolog.Logger, secret, keyPrefix, bucket, region, endpoint string, useSSL, pathStyle bool) {
+	if pathStyle || !storage.S3UsesPathStyle(bucket, region, endpoint, useSSL, false) {
+		return
+	}
+	logger.Info().Str("secret", secret).Str("bucket", bucket).Str("endpoint", endpoint).
+		Msgf("S3 queries use path-style addressing although %ss3_path_style is false: the S3 client falls back to it for this bucket and endpoint (an IP-address host, or a bucket name that cannot be a DNS label), and queries now follow it", keyPrefix)
+}
+
+func logS3QueryScheme(logger zerolog.Logger, secret, keyPrefix, endpoint string, fromSDK, useSSL bool) {
+	host, scheme := storage.ParseS3Endpoint(endpoint)
+	if fromSDK {
+		src := sdkEndpointSource()
+		ev := logger.Info()
+		if scheme == "" {
+			// The SDK keeps an endpoint without a scheme as written and then
+			// cannot build a request URL from it: every write fails.
+			ev = logger.Warn()
+		}
+		ev = ev.Str("secret", secret).Str("endpoint", endpoint).Str("source", src).Bool("use_ssl", s3QueryUsesTLS(endpoint, useSSL))
+		if d := strings.TrimSpace(os.Getenv(duckdbS3EndpointEnv)); d != "" {
+			ev = ev.Str("ignored_"+strings.ToLower(duckdbS3EndpointEnv), d)
+		}
+		if scheme == "" {
+			ev.Msgf("%ss3_endpoint is empty and %s names %s without http:// or https://: the AWS SDK cannot use it, so S3 writes fail. Write the scheme, or set %ss3_endpoint", keyPrefix, src, endpoint, keyPrefix)
+			return
+		}
+		ev.Msgf("%ss3_endpoint is empty: S3 queries use %s from %s, the endpoint S3 writes use, over %s", keyPrefix, endpoint, src, strings.ToUpper(scheme))
+		return
+	}
+	if host == "" {
+		if d := strings.TrimSpace(os.Getenv(duckdbS3EndpointEnv)); d != "" {
+			logger.Warn().Str("secret", secret).
+				Str("env", duckdbS3EndpointEnv).Str("env_endpoint", d).Bool("use_ssl", useSSL).
+				Msgf("%ss3_endpoint is empty and the AWS SDK names no endpoint, so S3 writes go to AWS, but %s is set and DuckDB queries follow it, with %ss3_use_ssl deciding the scheme. Set %ss3_endpoint so both use one endpoint", keyPrefix, duckdbS3EndpointEnv, keyPrefix, keyPrefix)
+			return
+		}
+		if !useSSL {
+			logger.Info().Str("secret", secret).
+				Msgf("S3 queries use HTTPS: %ss3_endpoint is empty, so the store is AWS, which the S3 client reaches over HTTPS too; %ss3_use_ssl=false applies only to an endpoint written without a scheme", keyPrefix, keyPrefix)
+		}
+		return
+	}
+	if scheme == "" || (scheme == "https") == useSSL {
+		return
+	}
+	if scheme == "http" {
+		logger.Warn().Str("secret", secret).
+			Str("endpoint", endpoint).
+			Msgf("S3 queries use plain HTTP: %ss3_endpoint is written with http://, which the S3 client already uses for writes; %ss3_use_ssl=true applies only to an endpoint written without a scheme. Write https:// to use TLS", keyPrefix, keyPrefix)
+		return
+	}
+	logger.Info().Str("secret", secret).
+		Str("endpoint", endpoint).
+		Msgf("S3 queries use HTTPS: %ss3_endpoint is written with https://, which the S3 client already uses for writes; %ss3_use_ssl=false applies only to an endpoint written without a scheme", keyPrefix, keyPrefix)
 }
 
 // S3 secret names. Primary storage and the cold tier get SEPARATE, SCOPE-bound
@@ -296,8 +460,12 @@ const (
 
 // s3SecretParams describes one DuckDB S3 secret to create.
 type s3SecretParams struct {
-	name      string // secret name (must be unique per credential set)
-	scope     string // s3://bucket/prefix/ this secret applies to; "" = unscoped
+	name  string // secret name (must be unique per credential set)
+	scope string // s3://bucket/prefix/ this secret applies to; "" = unscoped
+	// bucket is the tier's bucket. The secret is created before any query, so
+	// URL_STYLE is decided per tier from it, not per query (#2058); the
+	// refresher re-decides it on each renewal, with the same answer.
+	bucket    string
 	accessKey string
 	secretKey string
 	region    string
@@ -359,6 +527,7 @@ func primaryS3SecretParams(cfg *Config) s3SecretParams {
 	return s3SecretParams{
 		name:      arcS3PrimarySecretName,
 		scope:     s3SecretScope(cfg.S3Bucket, cfg.S3Prefix),
+		bucket:    cfg.S3Bucket,
 		accessKey: cfg.S3AccessKey,
 		secretKey: cfg.S3SecretKey,
 		region:    cfg.S3Region,
@@ -400,7 +569,11 @@ func primaryS3SecretParams(cfg *Config) s3SecretParams {
 // pathStyle and useSSL are program-controlled and emitted as bare enum/bool
 // literals. region/endpoint/scope are only included when non-empty. The endpoint
 // is scheme-stripped internally via stripURLScheme, so callers may pass a raw
-// "https://host:port" value.
+// "https://host:port" value; its scheme is not lost: USE_SSL is
+// s3QueryUsesTLS(endpoint, useSSL), the scheme the S3 backend's client uses
+// for the same endpoint, so a written scheme decides and useSSL only governs a
+// bare host or, with DUCKDB_S3_ENDPOINT set, no endpoint (#2039). Callers pass
+// the resolved endpoint (resolveQueryS3Endpoint, #2046).
 func buildS3SecretSQL(p s3SecretParams) (string, error) {
 	hasKey, hasSecret := p.accessKey != "", p.secretKey != ""
 	if hasKey != hasSecret {
@@ -455,14 +628,18 @@ func buildS3SecretSQL(p s3SecretParams) (string, error) {
 		b.WriteString(escapeSQLString(stripped))
 		b.WriteString("'")
 	}
+	// The addressing the S3 backend's client uses for this bucket and
+	// endpoint (#2058): s3_path_style, or the SDK's own path-style fallback
+	// for an IP endpoint or a bucket that cannot be a host label, which
+	// DuckDB does not apply by itself.
 	urlStyle := "vhost"
-	if p.pathStyle {
+	if storage.S3UsesPathStyle(p.bucket, p.region, p.endpoint, p.useSSL, p.pathStyle) {
 		urlStyle = "path"
 	}
 	b.WriteString(",\n\tURL_STYLE '")
 	b.WriteString(urlStyle)
 	b.WriteString("',\n\tUSE_SSL ")
-	if p.useSSL {
+	if s3QueryUsesTLS(p.endpoint, p.useSSL) {
 		b.WriteString("true")
 	} else {
 		b.WriteString("false")
@@ -508,6 +685,16 @@ type Config struct {
 	// (empty keys) still get a primary secret with PROVIDER CREDENTIAL_CHAIN.
 	// See the gate in configureDatabase.
 	S3IsPrimaryBackend bool
+	// s3EndpointFromSDK: New replaced an empty S3Endpoint with the endpoint
+	// the AWS SDK resolves for the primary's writes (#2046); see
+	// resolveQueryS3Endpoint. Set only on New's private copy.
+	s3EndpointFromSDK bool
+	// S3CACertFile is DuckDB's ca_cert_file (#2045): the PEM bundle every
+	// httpfs read trusts instead of the system store. One process-wide
+	// setting for the primary and the cold S3 tier (and gs://); config.Load
+	// validates the file and refuses two tiers naming different ones. Empty
+	// leaves DuckDB's default trust store.
+	S3CACertFile string
 	// Azure Blob Storage configuration for azure extension
 	AzureAccountName string
 	AzureAccountKey  string
@@ -608,6 +795,17 @@ type Config struct {
 
 // New creates a new DuckDB instance
 func New(cfg *Config, logger zerolog.Logger) (*DuckDB, error) {
+	// An S3 primary's queries follow the endpoint its writes use (#2046),
+	// whether the key names it or the AWS SDK finds it in the environment.
+	// On a private copy, so every later use (the secret, the refresher's
+	// template, d.config) sees one endpoint and the caller's Config is left
+	// as written. Only an S3 primary: the legacy local-backend-with-keys
+	// secret has no S3 writes to agree with.
+	if cfg.S3IsPrimaryBackend {
+		c := *cfg
+		c.S3Endpoint, c.s3EndpointFromSDK = resolveQueryS3Endpoint(logger, arcS3PrimarySecretName, "storage.", cfg.S3Endpoint)
+		cfg = &c
+	}
 	dsn := buildDSN(cfg)
 
 	// Open the *sql.DB. Extension registration in DuckDB is per-database
@@ -1157,6 +1355,10 @@ func configureDatabase(db *sql.DB, cfg *Config, logger zerolog.Logger) error {
 		return err
 	}
 
+	if err := configureCACertFile(db, cfg, logger); err != nil {
+		return err
+	}
+
 	// Final step: lock down DuckDB's file-access surface so user-supplied SQL
 	// cannot reach arbitrary local files or remote URLs. Must run AFTER every
 	// INSTALL/LOAD above (enable_external_access=false blocks future LOADs).
@@ -1164,6 +1366,48 @@ func configureDatabase(db *sql.DB, cfg *Config, logger zerolog.Logger) error {
 		return fmt.Errorf("failed to lock down DuckDB external access: %w", err)
 	}
 
+	return nil
+}
+
+// configureCACertFile sets httpfs's ca_cert_file to Config.S3CACertFile
+// (#2045), so S3 queries trust the roots the S3 backend's writes trust.
+//
+// Runs once, here, rather than with each secret: the setting is global, the
+// runtime cold-tier ConfigureS3 must not overwrite it, and it covers secrets
+// created before and after it. Placed just before the lockdown, after every
+// INSTALL/LOAD, so no extension download runs under the private bundle.
+// Measured on DuckDB 1.5.6 (darwin and Linux): curl reads the file itself,
+// not through DuckDB's file system, so it needs no allowed_directories entry;
+// a missing path is accepted here and fails at query time, which is why
+// config.Load checks the file; the path is stored resolved, so a change to
+// the file takes a restart (as it does for the S3 backend's in-memory pool).
+// A failure is fatal: queries would otherwise
+// run under the system trust store the operator chose to replace.
+func configureCACertFile(db *sql.DB, cfg *Config, logger zerolog.Logger) error {
+	if cfg.S3CACertFile == "" {
+		return nil
+	}
+	// Re-checked here: config.Load validated it, but DuckDB accepts a path
+	// that has since gone, and only every query would then fail.
+	if _, err := storage.LoadCACertPool(cfg.S3CACertFile); err != nil {
+		return fmt.Errorf("storage.s3_ca_cert_file / tiered_storage.cold.s3_ca_cert_file: %w", err)
+	}
+	path := filepath.ToSlash(cfg.S3CACertFile)
+	if _, err := db.Exec("SET GLOBAL ca_cert_file='" + escapeSQLString(path) + "'"); err != nil {
+		return fmt.Errorf("failed to set ca_cert_file (storage.s3_ca_cert_file / tiered_storage.cold.s3_ca_cert_file): %w", err)
+	}
+	var got string
+	if err := db.QueryRow("SELECT current_setting('ca_cert_file')::VARCHAR").Scan(&got); err != nil {
+		return fmt.Errorf("read back ca_cert_file: %w", err)
+	}
+	// Not compared with path: DuckDB stores the path with every symlink
+	// resolved (/var -> /private/var, a Kubernetes ..data link to its
+	// timestamped directory). That is also why a file replaced through a
+	// symlink swap needs a restart: DuckDB keeps reading the old target.
+	if got == "" {
+		return fmt.Errorf("ca_cert_file did not take effect: set %q, read back empty", path)
+	}
+	logger.Info().Str("ca_cert_file", path).Str("resolved", got).Msg("DuckDB S3 queries trust only the configured CA bundle")
 	return nil
 }
 
@@ -1259,6 +1503,10 @@ func configureS3Access(db *sql.DB, cfg *Config, logger zerolog.Logger) error {
 	// coexists with a separately-scoped cold-tier secret (see DuckDB.ConfigureS3)
 	// instead of one clobbering the other. When no bucket is configured the scope
 	// is empty (unscoped), preserving single-tier behavior.
+	// Before the mode branch: in sdk_managed mode the refresher creates the
+	// secret, and the scheme line must still reach the operator (#2039).
+	logS3QueryScheme(logger, arcS3PrimarySecretName, "storage.", cfg.S3Endpoint, cfg.s3EndpointFromSDK, cfg.S3UseSSL)
+	logS3URLStyle(logger, arcS3PrimarySecretName, "storage.", cfg.S3Bucket, cfg.S3Region, cfg.S3Endpoint, cfg.S3UseSSL, cfg.S3PathStyle)
 	mode := s3CredentialMode(cfg.S3AccessKey, cfg.S3SecretKey)
 	if mode == s3ModeSDKManaged {
 		// No static keys: the secret is created and maintained by the credential
@@ -1419,16 +1667,22 @@ func (d *DuckDB) ConfigureS3(s3cfg *S3Config) error {
 	if s3cfg == nil {
 		return fmt.Errorf("ConfigureS3: s3cfg must not be nil")
 	}
+	// The cold tier's queries follow the endpoint its writes use (#2046);
+	// main.go calls this only once the cold S3 backend is built.
+	endpoint, fromSDK := resolveQueryS3Endpoint(d.logger, arcS3ColdSecretName, "tiered_storage.cold.", s3cfg.Endpoint)
 	params := s3SecretParams{
 		name:      arcS3ColdSecretName,
 		scope:     s3SecretScope(s3cfg.Bucket, s3cfg.Prefix),
+		bucket:    s3cfg.Bucket,
 		accessKey: s3cfg.AccessKey,
 		secretKey: s3cfg.SecretKey,
 		region:    s3cfg.Region,
-		endpoint:  s3cfg.Endpoint,
+		endpoint:  endpoint,
 		pathStyle: s3cfg.PathStyle,
 		useSSL:    s3cfg.UseSSL,
 	}
+	logS3QueryScheme(d.logger, arcS3ColdSecretName, "tiered_storage.cold.", endpoint, fromSDK, s3cfg.UseSSL)
+	logS3URLStyle(d.logger, arcS3ColdSecretName, "tiered_storage.cold.", s3cfg.Bucket, s3cfg.Region, endpoint, s3cfg.UseSSL, s3cfg.PathStyle)
 	coldCreds := credModeStaticKeys
 	if s3CredentialMode(s3cfg.AccessKey, s3cfg.SecretKey) == s3ModeSDKManaged {
 		coldCreds = s3ModeSDKManaged
@@ -1465,9 +1719,10 @@ func (d *DuckDB) ConfigureS3(s3cfg *S3Config) error {
 	// which identity the query path uses for the cold tier.
 	d.logger.Info().
 		Str("region", s3cfg.Region).
-		Str("endpoint", s3cfg.Endpoint).
+		Str("endpoint", endpoint).
 		Bool("path_style", s3cfg.PathStyle).
-		Bool("use_ssl", s3cfg.UseSSL).
+		Bool("query_path_style", storage.S3UsesPathStyle(s3cfg.Bucket, s3cfg.Region, endpoint, s3cfg.UseSSL, s3cfg.PathStyle)).
+		Bool("use_ssl", s3QueryUsesTLS(endpoint, s3cfg.UseSSL)).
 		Str("secret", arcS3ColdSecretName).
 		Str("credential_mode", s3CredentialMode(s3cfg.AccessKey, s3cfg.SecretKey)).
 		Msg("DuckDB S3 configuration updated")

@@ -213,7 +213,8 @@
               "type": "boolean"
             },
             "useSSL": {
-              "type": "boolean"
+              "type": "boolean",
+              "description": "HTTPS for an endpoint written without a scheme (host:port). An endpoint written with http:// or https:// uses that scheme, and an empty endpoint (AWS) uses HTTPS, for writes and queries alike, unless AWS_ENDPOINT_URL[_S3] or DUCKDB_S3_ENDPOINT is set in the environment."
             },
             "credentials": {
               "type": "object",
@@ -254,6 +255,29 @@
           "properties": {
             "storageClass": {
               "type": "string"
+            }
+          }
+        },
+        "s3CaBundle": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "description": "Private CA bundle for S3 (#2050): an existing Secret or ConfigMap (one), mounted as storage.s3_ca_cert_file and, with coldTier, tiered_storage.cold.s3_ca_cert_file. Arc 27.01.1+.",
+          "properties": {
+            "existingSecret": {
+              "type": "string"
+            },
+            "existingConfigMap": {
+              "type": "string"
+            },
+            "key": {
+              "type": "string",
+              "pattern": "^[-_a-zA-Z0-9][-._a-zA-Z0-9]*$"
+            },
+            "coldTier": {
+              "type": "boolean"
             }
           }
         }

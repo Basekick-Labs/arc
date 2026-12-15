@@ -27,7 +27,7 @@ storage:
     external: false
     bucket: arc-data
     usePathStyle: true
-    useSSL: false
+    useSSL: false            # only for an endpoint without http:// or https://
 
 seaweedfs:
   enabled: true

@@ -9,9 +9,9 @@
 # - Disables telemetry on every container per
 #   memory/feedback_smoke_telemetry_disabled.md (default-on telemetry
 #   pollutes production analytics with dev signals).
-# - Pulls ARC_LICENSE_KEY + ARC_CLUSTER_SHARED_SECRET from host env.
-#   The smoke script in this directory sets these before running
-#   docker compose up.
+# - ARC_LICENSE_KEY and ARC_CLUSTER_SHARED_SECRET come from the host
+#   environment through the base docker-compose.yml; the smoke script
+#   requires both before running docker compose up.
 #
 # Usage:
 #   cd deploy/docker-compose/enterprise-shared
@@ -33,7 +33,6 @@ x-arc-build: &arc-build
 # alongside Pattern 2 multi-writer PR1a/PR1b).
 x-smoke-env: &smoke-env
   ARC_TELEMETRY_ENABLED: "false"
-  ARC_CLUSTER_SHARED_SECRET: ${ARC_CLUSTER_SHARED_SECRET}
 
 services:
   arc-writer1:

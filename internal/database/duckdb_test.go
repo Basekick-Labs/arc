@@ -275,6 +275,7 @@ func TestBuildS3SecretSQL(t *testing.T) {
 
 	t.Run("malformed endpoint strips to empty -> omitted", func(t *testing.T) {
 		// "http://" strips to "" and must not emit an empty ENDPOINT '' clause.
+		clearS3EndpointEnv(t)
 		got, err := buildS3SecretSQL(s3SecretParams{name: "x", accessKey: "k", secretKey: "s", region: "us-east-1", endpoint: "http://"})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -282,6 +283,8 @@ func TestBuildS3SecretSQL(t *testing.T) {
 		if strings.Contains(got, "ENDPOINT") {
 			t.Errorf("endpoint that strips to empty should be omitted, got:\n%s", got)
 		}
+		// No endpoint is AWS, which the S3 client reaches over HTTPS (#2039).
+		mustContain(t, got, "USE_SSL true")
 	})
 
 	t.Run("single quotes escaped (incl. scope)", func(t *testing.T) {
@@ -453,6 +456,11 @@ func hermeticAWSEnv(t *testing.T) {
 		"AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_PROFILE",
 		"AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
 		"AWS_CONTAINER_AUTHORIZATION_TOKEN", "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+		// An endpoint in the environment is resolved into the secret
+		// (#2046) or changes what "no endpoint" means for its USE_SSL
+		// (s3QueryUsesTLS, #2039).
+		"AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3", "DUCKDB_S3_ENDPOINT",
+		"AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "AWS_DEFAULT_PROFILE",
 	} {
 		t.Setenv(k, "")
 	}

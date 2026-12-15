@@ -54,6 +54,9 @@ const gcsChunkSize = 16 << 20
 // writes (#744). A GCS upload is invisible until it is finalised, so there is
 // never a partial to inspect, and an object store takes the copier branch.
 type GCSBackend struct {
+	// writes records what the store answered writes, for /health (#2055).
+	writes writeOutcomes
+
 	svc      *gcs.Service
 	bucket   string
 	prefix   string // object-name prefix within the bucket (validated, with trailing /)
@@ -457,9 +460,13 @@ func (b *GCSBackend) writeReader(ctx context.Context, path string, reader io.Rea
 	start := time.Now()
 	ct := gcsContentType(path)
 	body := &sizedReader{r: reader, want: size}
+	// The body is always wrapped here (sizedReader already hides io.Seeker),
+	// so a failure of it, a wrong length included, is the caller's (#2055).
+	attempt := b.writes.begin(ctx, isSeekable(reader))
 	_, err = b.svc.Objects.Insert(b.bucket, &gcs.Object{Name: key, ContentType: ct, Metadata: meta}).
-		Media(body, googleapi.ChunkSize(gcsUploadChunk(size)), googleapi.ContentType(ct), googleapi.EnableAutoChecksum()).
+		Media(attempt.track(body), googleapi.ChunkSize(gcsUploadChunk(size)), googleapi.ContentType(ct), googleapi.EnableAutoChecksum()).
 		Fields("name").Context(ctx).WithRetry(gcsUploadBackoff(), gcsUploadRetry()).Do()
+	attempt.done(err)
 	if err != nil {
 		recordStorageError(ctx, err)
 		b.logger.Error().Err(err).Str("path", path).Int64("size", size).Msg("Failed to write to Google Cloud Storage")

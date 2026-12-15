@@ -3,11 +3,12 @@ package storage
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -62,6 +63,9 @@ const (
 
 // S3Backend implements the Backend interface for S3 and MinIO storage
 type S3Backend struct {
+	// writes records what the store answered writes, for /health (#2055).
+	writes writeOutcomes
+
 	client    *s3.Client
 	uploader  *manager.Uploader
 	bucket    string
@@ -78,7 +82,12 @@ type S3Backend struct {
 	// client uses it (with scheme), "" for the SDK's own resolution.
 	awsCfg         aws.Config
 	clientEndpoint string
-	logger         zerolog.Logger
+	// caCertFile is S3Config.CACertFile, passed on to the compaction
+	// subprocess (ConfigJSON); storeHTTPClient is the client built from it,
+	// nil without one, shared with the Iceberg FileIO (ClientSettings).
+	caCertFile      string
+	storeHTTPClient aws.HTTPClient
+	logger          zerolog.Logger
 	// bucketCheckedAt is when a HeadBucket last answered conclusively
 	// (UnixNano; 0 = not yet), and bucketMissing what it answered. See
 	// confirmObjectAbsent.
@@ -102,9 +111,16 @@ type S3Config struct {
 	Endpoint  string // Custom endpoint for MinIO (e.g., "http://localhost:9000")
 	AccessKey string
 	SecretKey string
-	UseSSL    bool
+	UseSSL    bool   // scheme for an Endpoint written without one; see S3ClientEndpoint
 	PathStyle bool   // Use path-style addressing (required for MinIO)
 	Prefix    string // Path prefix within the bucket (e.g., "instances/abc123/")
+	// CACertFile is a PEM bundle, the only roots the store's own clients (this
+	// backend's S3 client and the Iceberg FileIO that shares its settings)
+	// trust; empty keeps the default trust store and AWS_CA_BUNDLE. Set from
+	// storage.s3_ca_cert_file / tiered_storage.cold.s3_ca_cert_file (#2045)
+	// and a backup or edge-sync relay target's s3_ca_cert_file (#2051).
+	// Credential (STS/SSO) and Glue calls keep the default trust either way.
+	CACertFile string
 }
 
 // NewS3Backend creates a new S3/MinIO backend
@@ -146,17 +162,21 @@ func NewS3Backend(cfg *S3Config, logger zerolog.Logger) (*S3Backend, error) {
 		log.Info().Msg("Using default credential chain for S3 (environment, IAM role, etc.)")
 	}
 
-	// Bounded HTTP transport: caps the idle-connection pool so per-connection
-	// HTTP/2 frame buffers and keep-alive metadata don't accumulate across
-	// long retention/delete sweeps. Honours AWS_CA_BUNDLE / proxy env vars
-	// because awshttp.NewBuildableClient builds on http.DefaultTransport.
-	httpClient := awshttp.NewBuildableClient().
-		WithTransportOptions(func(t *http.Transport) {
-			t.MaxIdleConns = s3MaxIdleConns
-			t.MaxIdleConnsPerHost = s3MaxIdleConnsPerHost
-			t.IdleConnTimeout = s3IdleConnTimeout
-		})
-	opts = append(opts, config.WithHTTPClient(httpClient))
+	opts = append(opts, config.WithHTTPClient(newS3HTTPClient(nil)))
+
+	// storage.s3_ca_cert_file (#2045): the store's own client trusts only the
+	// bundle, exactly the file DuckDB's queries trust. The credential chain
+	// (STS, SSO) and Glue keep the config's client and AWS_CA_BUNDLE: they go
+	// to AWS. See newS3HTTPClient for why this is a separate client.
+	var storeHTTPClient *awshttp.BuildableClient
+	if cfg.CACertFile != "" {
+		pool, err := LoadCACertPool(cfg.CACertFile)
+		if err != nil {
+			return nil, fmt.Errorf("s3_ca_cert_file: %w", err)
+		}
+		storeHTTPClient = newS3HTTPClient(pool)
+		log.Info().Str("ca_cert_file", cfg.CACertFile).Msg("S3 client trusts only the configured CA bundle")
+	}
 
 	// Load AWS config
 	awsCfg, err := config.LoadDefaultConfig(context.Background(), opts...)
@@ -169,23 +189,23 @@ func NewS3Backend(cfg *S3Config, logger zerolog.Logger) (*S3Backend, error) {
 
 	// Custom endpoint for MinIO
 	var clientEndpoint string
-	if cfg.Endpoint != "" {
-		endpoint := cfg.Endpoint
-		// Ensure endpoint has protocol
-		if !strings.HasPrefix(endpoint, "http://") && !strings.HasPrefix(endpoint, "https://") {
-			if cfg.UseSSL {
-				endpoint = "https://" + endpoint
-			} else {
-				endpoint = "http://" + endpoint
-			}
-		}
-
+	// A written scheme wins; a bare host takes it from UseSSL. DuckDB's query
+	// secret follows the same rule (S3ClientEndpoint, #2039). A value naming no
+	// host (whitespace, or only a scheme) is no endpoint, as it is for the
+	// query secret.
+	if endpoint := S3ClientEndpoint(cfg.Endpoint, cfg.UseSSL); endpoint != "" {
 		clientEndpoint = endpoint
 		s3Opts = append(s3Opts, func(o *s3.Options) {
 			o.BaseEndpoint = aws.String(endpoint)
 			configureGCSS3Options(endpoint, o)
 		})
 		log.Info().Str("endpoint", endpoint).Msg("Using custom S3 endpoint")
+	}
+
+	if storeHTTPClient != nil {
+		s3Opts = append(s3Opts, func(o *s3.Options) {
+			o.HTTPClient = storeHTTPClient
+		})
 	}
 
 	// Path-style addressing (required for MinIO)
@@ -231,7 +251,11 @@ func NewS3Backend(cfg *S3Config, logger zerolog.Logger) (*S3Backend, error) {
 		secretKey:      secretKey,
 		awsCfg:         awsCfg,
 		clientEndpoint: clientEndpoint,
+		caCertFile:     cfg.CACertFile,
 		logger:         log,
+	}
+	if storeHTTPClient != nil {
+		backend.storeHTTPClient = storeHTTPClient
 	}
 
 	// Test connection by checking if bucket exists
@@ -242,7 +266,27 @@ func NewS3Backend(cfg *S3Config, logger zerolog.Logger) (*S3Backend, error) {
 		Bucket: aws.String(cfg.Bucket),
 	})
 	if err != nil {
-		log.Warn().Err(err).Str("bucket", cfg.Bucket).Msg("Could not verify bucket exists (may need to create it)")
+		// A certificate the configured bundle does not trust fails every
+		// write, not only this check: say which key to look at (#2045).
+		var certErr *tls.CertificateVerificationError
+		var unknownCA x509.UnknownAuthorityError
+		switch {
+		case cfg.CACertFile != "" && errors.As(err, &unknownCA):
+			log.Error().Err(err).Str("bucket", cfg.Bucket).Str("ca_cert_file", cfg.CACertFile).
+				Msg("S3 endpoint's certificate is not signed by a CA in the configured s3_ca_cert_file bundle; every operation on this store will fail")
+		case cfg.CACertFile != "" && errors.As(err, &certErr):
+			// Hostname mismatch, expiry: not the bundle's fault.
+			log.Error().Err(err).Str("bucket", cfg.Bucket).
+				Msg("S3 endpoint's certificate failed verification; every operation on this store will fail")
+		case errors.As(err, &unknownCA):
+			// No bundle configured and a private CA: the bucket check is not
+			// the problem, trust is. Point at the setting that fixes it
+			// (#2051); a Warn, as for any other startup probe failure.
+			log.Warn().Err(err).Str("bucket", cfg.Bucket).
+				Msg("S3 endpoint's certificate is signed by a CA this host does not trust: set this store's s3_ca_cert_file to the CA bundle (or AWS_CA_BUNDLE); every operation on it will fail until then")
+		default:
+			log.Warn().Err(err).Str("bucket", cfg.Bucket).Msg("Could not verify bucket exists (may need to create it)")
+		}
 	} else {
 		log.Info().Str("bucket", cfg.Bucket).Msg("Successfully connected to S3 bucket")
 	}
@@ -265,6 +309,7 @@ func (b *S3Backend) WriteIfAbsent(ctx context.Context, path string, data []byte)
 	if err != nil {
 		return false, err
 	}
+	attempt := b.writes.begin(ctx, true)
 	_, err = b.client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket:        aws.String(b.bucket),
 		Key:           aws.String(key),
@@ -275,12 +320,24 @@ func (b *S3Backend) WriteIfAbsent(ctx context.Context, path string, data []byte)
 	})
 	if err != nil {
 		var apiErr smithy.APIError
-		if errors.As(err, &apiErr) && apiErr.ErrorCode() == "PreconditionFailed" {
-			return false, nil
+		if errors.As(err, &apiErr) {
+			switch apiErr.ErrorCode() {
+			case "PreconditionFailed":
+				attempt.done(nil) // the store answered: the key exists
+				return false, nil
+			case "ConditionalRequestConflict":
+				// Another conditional write to the key is in flight: nothing
+				// was written and the caller retries. Neither outcome.
+			default:
+				attempt.done(err)
+			}
+		} else {
+			attempt.done(err)
 		}
 		recordStorageError(ctx, err)
 		return false, fmt.Errorf("failed to write to S3: %w", err)
 	}
+	attempt.done(nil)
 	metrics.Get().IncStorageWrites()
 	metrics.Get().IncStorageWriteBytes(int64(len(data)))
 	return true, nil
@@ -317,16 +374,21 @@ func (b *S3Backend) writeReader(ctx context.Context, path string, reader io.Read
 		contentType = "application/vnd.apache.parquet"
 	}
 
+	// Seekability is read before any wrapping: the wrappers hide io.Seeker.
 	seekable := isSeekable(reader)
+	attempt := b.writes.begin(ctx, seekable)
 	switch {
 	case size <= 0 || size >= multipartThreshold:
 		// Large or unknown length: the Uploader streams it in parts.
-		if !seekable && size > 0 {
-			reader = &exactLengthReader{ctx: ctx, r: reader, want: size}
+		if !seekable {
+			if size > 0 {
+				reader = &exactLengthReader{ctx: ctx, r: reader, want: size}
+			}
+			reader = attempt.track(reader)
 		}
-		return b.writeMultipart(ctx, path, reader, size, contentType, start, meta)
+		return b.writeMultipart(ctx, path, reader, size, contentType, start, meta, attempt)
 	case !seekable && size > multipartPartSize:
-		return b.writeMultipart(ctx, path, &exactLengthReader{ctx: ctx, r: reader, want: size}, size, contentType, start, meta)
+		return b.writeMultipart(ctx, path, attempt.track(&exactLengthReader{ctx: ctx, r: reader, want: size}), size, contentType, start, meta, attempt)
 	case !seekable:
 		// The request never leaves the process if the body is wrong, so this
 		// is the caller's error, not a storage error: not counted, and not
@@ -337,6 +399,9 @@ func (b *S3Backend) writeReader(ctx context.Context, path string, reader io.Read
 			return fmt.Errorf("failed to read body for S3 upload: %w", err)
 		}
 		reader = bytes.NewReader(buf)
+		// The body is in hand from here, and the store has not been asked
+		// yet: the attempt starts now (#2055).
+		attempt = b.writes.begin(ctx, true)
 	}
 
 	// For small files with known size, use simple PutObject
@@ -348,6 +413,7 @@ func (b *S3Backend) writeReader(ctx context.Context, path string, reader io.Read
 		ContentType:   aws.String(contentType),
 		Metadata:      meta,
 	})
+	attempt.done(err)
 	if err != nil {
 		recordStorageError(ctx, err)
 		b.logger.Error().
@@ -378,7 +444,10 @@ func (b *S3Backend) writeReader(ctx context.Context, path string, reader io.Read
 // A failed multipart upload is aborted, but only while ctx is live — a
 // cancelled context leaves parts behind, so a bucket that receives these
 // should carry an AbortIncompleteMultipartUpload lifecycle rule.
-func (b *S3Backend) writeMultipart(ctx context.Context, path string, reader io.Reader, size int64, contentType string, start time.Time, meta map[string]string) error {
+//
+// attempt records the outcome; a body the caller supplied unrewindable is
+// already wrapped by attempt.track.
+func (b *S3Backend) writeMultipart(ctx context.Context, path string, reader io.Reader, size int64, contentType string, start time.Time, meta map[string]string, attempt *writeAttempt) error {
 	key, err := b.prefixedKey(path)
 	if err != nil {
 		return err
@@ -390,6 +459,7 @@ func (b *S3Backend) writeMultipart(ctx context.Context, path string, reader io.R
 		ContentType: aws.String(contentType),
 		Metadata:    meta,
 	})
+	attempt.done(err)
 	if err != nil {
 		// A length mismatch is the caller's error, counted and logged the
 		// same way as on the spooled path: by the caller. Everything else is
@@ -1043,6 +1113,11 @@ func (b *S3Backend) ConfigJSON() string {
 		"path_style": b.pathStyle,
 		"use_ssl":    b.useSSL,
 	}
+	// A path, not a secret: the compaction subprocess builds its S3 client
+	// with the same bundle (#2045). Omitted when unset.
+	if b.caCertFile != "" {
+		config["ca_cert_file"] = b.caCertFile
+	}
 	data, _ := json.Marshal(config)
 	return string(data)
 }
@@ -1308,6 +1383,11 @@ type S3ClientSettings struct {
 	Endpoint string
 	// PathStyle is path-style addressing.
 	PathStyle bool
+	// StoreHTTPClient is the client for requests to this store when
+	// s3_ca_cert_file is set (#2045), nil otherwise. AWS keeps the default
+	// client: it also serves calls that go to AWS itself (credentials, Glue).
+	// A client of the store's own bucket uses StoreHTTPClient when non-nil.
+	StoreHTTPClient aws.HTTPClient
 	// GCSInterop: the endpoint is Google Cloud Storage's S3-compatible XML
 	// API, which this backend reaches through a client option (a signer)
 	// another client built from AWS alone would not have.
@@ -1318,10 +1398,11 @@ type S3ClientSettings struct {
 // backend's bucket and credentials.
 func (b *S3Backend) ClientSettings() S3ClientSettings {
 	return S3ClientSettings{
-		AWS:        b.awsCfg,
-		Region:     b.region,
-		Endpoint:   b.clientEndpoint,
-		PathStyle:  b.pathStyle,
-		GCSInterop: IsGCSEndpoint(b.clientEndpoint),
+		AWS:             b.awsCfg,
+		Region:          b.region,
+		Endpoint:        b.clientEndpoint,
+		PathStyle:       b.pathStyle,
+		StoreHTTPClient: b.storeHTTPClient,
+		GCSInterop:      IsGCSEndpoint(b.clientEndpoint),
 	}
 }

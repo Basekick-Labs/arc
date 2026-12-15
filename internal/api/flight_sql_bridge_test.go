@@ -40,9 +40,11 @@ func newBridgeTestServer(t *testing.T, authManager *auth.AuthManager, middleware
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	port := ln.Addr().(*net.TCPAddr).Port
-	require.NoError(t, ln.Close())
+	// Handed to the server, never closed and bound again (#2067).
+	t.Cleanup(func() { _ = ln.Close() })
 	s, err := NewFlightSQLServer(qh, FlightSQLServerConfig{Host: "127.0.0.1", Port: port, Middleware: middleware}, zerolog.Nop())
 	require.NoError(t, err)
+	s.prebound = ln
 	return s
 }
 

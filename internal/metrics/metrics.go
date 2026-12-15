@@ -141,8 +141,11 @@ type Metrics struct {
 	// compactionInputsMisfiled: inputs a job refused because they hold rows
 	// outside the partition they sit in (#1825); the gauge is how many files
 	// compaction leaves alone for that now.
-	compactionInputsMisfiled     atomic.Int64
-	compactionFilesMisfiled      atomic.Int64
+	compactionInputsMisfiled atomic.Int64
+	compactionFilesMisfiled  atomic.Int64
+	// compactionOpenJobsUnresolved: crash-recovery manifests that could not
+	// be read since startup, so their job is not yet in OpenJobs (#2043).
+	compactionOpenJobsUnresolved atomic.Int64
 	compactionFilesCompacted     atomic.Int64
 	compactionBytesRead          atomic.Int64
 	compactionBytesWritten       atomic.Int64
@@ -150,6 +153,10 @@ type Metrics struct {
 	// compactionScheduledSkips: scheduled ticks that never ran because a cycle
 	// held the claim until the scheduler's next tick, by tier (#220).
 	compactionScheduledSkips [len(CompactionScheduledSkipTiers)]atomic.Int64
+
+	// storageWriteConsecutiveFailures is sampled on read from each tier's
+	// storage backend (#2055); see StorageWriteTiers.
+	storageWriteConsecutiveFailures [len(StorageWriteTiers)]atomic.Int64
 
 	// Scheduled spoke metrics are absent from exports until the network
 	// scheduler starts. A bundle-only or disabled spoke must not look healthy.
@@ -765,6 +772,32 @@ func (m *Metrics) IncCompactionPartitionsSkippedTooWide() {
 	m.compactionPartitionsSkippedTooWide.Add(1)
 }
 
+// StorageWriteTiers are the tier labels of
+// arc_storage_write_consecutive_failures, in export order (#2055).
+var StorageWriteTiers = [...]string{"hot", "cold"}
+
+// SetStorageWriteConsecutiveFailures records the sampled number of writes to
+// tier's store that failed since its last success. An unknown tier is ignored.
+func (m *Metrics) SetStorageWriteConsecutiveFailures(tier string, n int64) {
+	for i, t := range StorageWriteTiers {
+		if t == tier {
+			m.storageWriteConsecutiveFailures[i].Store(n)
+			return
+		}
+	}
+}
+
+// StorageWriteConsecutiveFailures returns the last sampled value for tier (0
+// for an unknown one).
+func (m *Metrics) StorageWriteConsecutiveFailures(tier string) int64 {
+	for i, t := range StorageWriteTiers {
+		if t == tier {
+			return m.storageWriteConsecutiveFailures[i].Load()
+		}
+	}
+	return 0
+}
+
 // CompactionScheduledSkipTiers are the tier labels of
 // arc_compaction_scheduled_skips_total, in export order (#220). Anything else
 // counts as "other", the last.
@@ -804,6 +837,7 @@ func (m *Metrics) compactionScheduledSkipsTotal() int64 {
 func (m *Metrics) SetCompactionPartitionsTooWide(n int64)  { m.compactionPartitionsTooWide.Store(n) }
 func (m *Metrics) AddCompactionInputsMisfiled(n int64)     { m.compactionInputsMisfiled.Add(n) }
 func (m *Metrics) SetCompactionFilesMisfiled(n int64)      { m.compactionFilesMisfiled.Store(n) }
+func (m *Metrics) SetCompactionOpenJobsUnresolved(n int64) { m.compactionOpenJobsUnresolved.Store(n) }
 func (m *Metrics) IncCompactionFilesCompacted(count int64) { m.compactionFilesCompacted.Add(count) }
 func (m *Metrics) IncCompactionBytesRead(bytes int64)      { m.compactionBytesRead.Add(bytes) }
 func (m *Metrics) IncCompactionBytesWritten(bytes int64)   { m.compactionBytesWritten.Add(bytes) }
@@ -1532,11 +1566,13 @@ func (m *Metrics) Snapshot() map[string]interface{} {
 		"buffer_records_inflight":          m.bufferRecordsInflight.Load(),
 
 		// Storage
-		"storage_writes_total":      m.storageWritesTotal.Load(),
-		"storage_write_bytes_total": m.storageWriteBytesTotal.Load(),
-		"storage_reads_total":       m.storageReadsTotal.Load(),
-		"storage_read_bytes_total":  m.storageReadBytesTotal.Load(),
-		"storage_errors_total":      m.storageErrorsTotal.Load(),
+		"storage_writes_total":                    m.storageWritesTotal.Load(),
+		"storage_write_bytes_total":               m.storageWriteBytesTotal.Load(),
+		"storage_reads_total":                     m.storageReadsTotal.Load(),
+		"storage_read_bytes_total":                m.storageReadBytesTotal.Load(),
+		"storage_errors_total":                    m.storageErrorsTotal.Load(),
+		"storage_write_consecutive_failures_hot":  m.StorageWriteConsecutiveFailures("hot"),
+		"storage_write_consecutive_failures_cold": m.StorageWriteConsecutiveFailures("cold"),
 
 		// Compaction
 		"compaction_jobs_total":                  m.compactionJobsTotal.Load(),
@@ -1548,6 +1584,7 @@ func (m *Metrics) Snapshot() map[string]interface{} {
 		"compaction_partitions_too_wide":         m.compactionPartitionsTooWide.Load(),
 		"compaction_inputs_misfiled":             m.compactionInputsMisfiled.Load(),
 		"compaction_files_misfiled":              m.compactionFilesMisfiled.Load(),
+		"compaction_open_jobs_unresolved":        m.compactionOpenJobsUnresolved.Load(),
 		"compaction_files_compacted":             m.compactionFilesCompacted.Load(),
 		"compaction_bytes_read":                  m.compactionBytesRead.Load(),
 		"compaction_bytes_written":               m.compactionBytesWritten.Load(),
@@ -2041,6 +2078,12 @@ func (m *Metrics) PrometheusFormat() string {
 		b = appendMetricWithLabel(b, "arc_compaction_scheduled_skips_total", "tier", t, float64(m.compactionScheduledSkips[i].Load()))
 	}
 
+	b = append(b, "# HELP arc_storage_write_consecutive_failures Writes to the tier's store that failed since its last successful write, sampled when metrics are read. Failures of the caller's own body or deadline are not counted\n"...)
+	b = append(b, "# TYPE arc_storage_write_consecutive_failures gauge\n"...)
+	for i, t := range StorageWriteTiers {
+		b = appendMetricWithLabel(b, "arc_storage_write_consecutive_failures", "tier", t, float64(m.storageWriteConsecutiveFailures[i].Load()))
+	}
+
 	b = append(b, "# HELP arc_compaction_partitions_skipped_too_wide_total Compaction candidates left alone because the partition failed at the smallest batch and is remembered as too wide to compact\n"...)
 	b = append(b, "# TYPE arc_compaction_partitions_skipped_too_wide_total counter\n"...)
 	b = appendMetric(b, "arc_compaction_partitions_skipped_too_wide_total", float64(m.compactionPartitionsSkippedTooWide.Load()))
@@ -2056,6 +2099,10 @@ func (m *Metrics) PrometheusFormat() string {
 	b = append(b, "# HELP arc_compaction_files_misfiled Files compaction leaves alone on this node because they hold rows outside the hour or day of the directory they sit in (GET /api/v1/compaction/misfiled lists them)\n"...)
 	b = append(b, "# TYPE arc_compaction_files_misfiled gauge\n"...)
 	b = appendMetric(b, "arc_compaction_files_misfiled", float64(m.compactionFilesMisfiled.Load()))
+
+	b = append(b, "# HELP arc_compaction_open_jobs_unresolved Compaction crash-recovery manifests this node could not read since startup (1 while the manifest listing itself fails); until they are read, queries over their databases may count an interrupted compaction's rows twice\n"...)
+	b = append(b, "# TYPE arc_compaction_open_jobs_unresolved gauge\n"...)
+	b = appendMetric(b, "arc_compaction_open_jobs_unresolved", float64(m.compactionOpenJobsUnresolved.Load()))
 
 	b = append(b, "# HELP arc_compaction_files_compacted_total Input files compacted by successful compaction attempts (a staged job: before the cluster commits it)\n"...)
 	b = append(b, "# TYPE arc_compaction_files_compacted_total counter\n"...)

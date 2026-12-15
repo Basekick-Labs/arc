@@ -99,16 +99,34 @@ local_path = "./data/arc"
 
 # S3/MinIO (when backend = "s3")
 #
-# NOTE: the values below are the MinIO/local-dev defaults. For real AWS S3 you
-# MUST set s3_use_ssl = true and s3_path_style = false, or every read fails with
-# "403 Forbidden / AccessDenied" (plaintext HTTP + path-style addressing against
-# s3.amazonaws.com). Arc's built-in defaults are already the AWS-correct ones —
-# it is this sample file that opts into MinIO.
+# NOTE: the values below are the MinIO/local-dev defaults. For real AWS S3 set
+# s3_path_style = false: AWS recommends virtual-hosted style and treats
+# path-style as legacy, though it still serves path-style requests. Arc's
+# built-in default is already false; it is this sample file that opts into
+# path-style for MinIO and SeaweedFS, which need it.
+#
+# s3_use_ssl applies only to an s3_endpoint written WITHOUT a scheme
+# ("minio:9000"). An endpoint written with one ("https://<acct>.r2.
+# cloudflarestorage.com", "http://minio:9000") is used with that scheme, and
+# an empty endpoint (AWS) uses HTTPS — for writes and queries alike. The one
+# exception: with an empty s3_endpoint and only DUCKDB_S3_ENDPOINT in the
+# environment, s3_use_ssl still sets the query scheme. An endpoint the AWS SDK
+# takes from AWS_ENDPOINT_URL[_S3] or a profile is used by queries too (#2046).
 s3_bucket = "arc-test"
 s3_region = "us-east-2"
 s3_endpoint = ""            # Empty for AWS, set for MinIO
-s3_use_ssl = false          # MinIO/dev. AWS S3: true
+s3_use_ssl = false          # MinIO/dev: a bare-host endpoint is plain HTTP
 s3_path_style = true        # MinIO/dev. AWS S3: false
+# A store whose TLS certificate comes from a private CA: a PEM bundle that is
+# the ONLY set of roots Arc's S3 writes and DuckDB's S3 queries trust for it
+# (#2045). It replaces the system trust store, so it must hold every root the
+# store needs. DuckDB keeps one bundle for all S3 (and gs://) queries: with an
+# S3 cold tier too, both s3_ca_cert_file keys must name the same file. Arc
+# validates it at startup; restart after changing it. A relative path is
+# relative to Arc's working directory. Backup targets and the edge-sync relay
+# take their own s3_ca_cert_file (#2051). AWS_CA_BUNDLE still applies to any
+# S3 store without one, and to AWS credential calls and Glue.
+# s3_ca_cert_file = "/etc/arc/s3-ca.pem"
 # Credentials via env: ARC_STORAGE_S3_ACCESS_KEY, ARC_STORAGE_S3_SECRET_KEY
 # On EKS with IRSA, leave both unset: Arc detects AWS_ROLE_ARN +
 # AWS_WEB_IDENTITY_TOKEN_FILE and authenticates via the pod's IAM role.
@@ -591,6 +609,7 @@ enabled = false
 # type = "s3"
 # s3_bucket = "arc-relay"
 # s3_prefix = "fleet-a/"
+# s3_ca_cert_file = ""        # a private CA: a PEM bundle this side trusts (#2051); restart after changing it
 #
 # [edge_sync.import.relay]
 # enabled = false
@@ -600,6 +619,7 @@ enabled = false
 # type = "s3"
 # s3_bucket = "arc-relay"
 # s3_prefix = "fleet-a/"
+# s3_ca_cert_file = ""        # may differ from the spoke's: each host trusts its own
 #
 # allowed_dirs (in both [edge_sync.import] and [edge_sync.spoke.bundle]) is a
 # TOML array, or a comma-separated string; a path may contain spaces, and a
@@ -712,8 +732,10 @@ s3_region = "us-east-1"
 # s3_endpoint = "localhost:9000"
 # s3_access_key = "minioadmin"   # configured keys take precedence over the
 # s3_secret_key = "minioadmin"   # AWS chain, so these disable IRSA detection
-# s3_use_ssl = false
+# s3_use_ssl = false             # only for an endpoint written without http:// or https://
 # s3_path_style = true
+# s3_ca_cert_file = "/etc/arc/s3-ca.pem"   # private CA; see storage.s3_ca_cert_file.
+#                                          # Must equal it when the primary is S3 too.
 # Cold objects are written with no storage class set (S3 Standard) and read in
 # place; there is deliberately no storage-class key. Keep bucket lifecycle
 # rules off the cold prefix — Glacier or Deep Archive objects cannot be queried.
@@ -853,8 +875,9 @@ local_path = "./data/backups"           # Directory for local backups; see the r
 # s3_prefix = "arc/backups"
 # s3_region = "us-east-1"
 # s3_endpoint = ""                       # set for MinIO/SeaweedFS
-# s3_use_ssl = true
-# s3_path_style = false                  # required for MinIO
+# s3_use_ssl = true                      # only for an endpoint written without http:// or https://
+# s3_path_style = false                  # true for MinIO/SeaweedFS
+# s3_ca_cert_file = ""                   # a private CA: a PEM bundle this target trusts (#2051); restart after changing it
 # s3_access_key = ""                     # prefer ARC_BACKUP_TARGETS_AUDIT_S3_ACCESS_KEY
 # s3_secret_key = ""                     # prefer ARC_BACKUP_TARGETS_AUDIT_S3_SECRET_KEY
 #

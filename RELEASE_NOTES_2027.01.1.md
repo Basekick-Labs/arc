@@ -13,6 +13,242 @@ OTLP partial success. See the [Collector integration guide](docs/integrations/op
 
 Contributed by [@efegokdemir](https://github.com/efegokdemir) in [#2040](https://github.com/Basekick-Labs/arc/pull/2040).
 
+## Security: Go 1.26.12 and golang.org/x/net 0.64 ([#2073](https://github.com/Basekick-Labs/arc/issues/2073))
+
+Arc builds with Go 1.26.12 and golang.org/x/net 0.64.0. Together they fix
+GO-2026-6859, GO-2026-7037, GO-2026-7039, GO-2026-7049, GO-2026-7051 and
+GO-2026-7052 (net/http, mime/multipart, IDNA, HTTP/2 trailers). x/net's
+minimum versions move x/crypto to 0.60.0, and x/sys, x/text, x/sync and x/mod
+one minor version each. `govulncheck ./...` is clean.
+
+The Docker images build on the same Go: the builder image is pinned to
+`golang:1.26.12-bookworm` instead of the floating `golang:1.26-bookworm` tag, and CI
+fails when the Go versions in `go.mod`, the release workflow and the
+Dockerfile differ ([#2076](https://github.com/Basekick-Labs/arc/issues/2076)).
+
+## New: `s3_ca_cert_file` for backup targets and the edge-sync relay ([#2051](https://github.com/Basekick-Labs/arc/issues/2051))
+
+**Who needs it:** a backup target or an edge-sync relay bucket on an S3-compatible store whose TLS certificate comes from a private CA.
+
+These used to trust such a store only through the process-wide `AWS_CA_BUNDLE` or the system trust store.
+
+The key is available on:
+- each S3 backup target: `[backup.targets.<name>] s3_ca_cert_file` (`ARC_BACKUP_TARGETS_<NAME>_S3_CA_CERT_FILE`);
+- both relay sides: `[edge_sync.spoke.relay]` and `[edge_sync.import.relay]` (`ARC_EDGE_SYNC_SPOKE_RELAY_S3_CA_CERT_FILE`, `ARC_EDGE_SYNC_IMPORT_RELAY_S3_CA_CERT_FILE`).
+
+It names a PEM bundle that the target's S3 client trusts in place of the system trust store and `AWS_CA_BUNDLE`, as `storage.s3_ca_cert_file` does for primary storage ([#2045](https://github.com/Basekick-Labs/arc/issues/2045)).
+
+How it is checked, and how it differs from the storage keys:
+- **Same checks at startup.** The file must exist and contain only PEM `CERTIFICATE` blocks that parse, or the boot is refused, naming the key. A key on a target that is not `s3` or `minio` is ignored with a warning.
+- **No same-file rule.** These targets are written by the AWS SDK alone, with no query-engine secret, so each target can name its own bundle. The primary and cold tiers' same-file rule does not apply.
+- **Validated only when the feature is on**, like the other target fields: `backup.enabled` for backup targets, and `relay.enabled` for each relay side.
+- **A relative path** resolves against Arc's working directory.
+- **Restart after changing the bundle.** Arc loads it when it starts, so a CA rotation on the store breaks backups or the relay until then.
+- **Without a key**, an endpoint signed by an unknown CA now logs a warning at startup that names `s3_ca_cert_file`, instead of "may need to create it". This applies to every S3 store.
+- **Restoring `arc.toml` from a backup does not restore the bundle.** Put it in place on a new host first, or the next start is refused.
+- **On Kubernetes**, a target can point at the bundle the enterprise chart mounts with `storage.s3CaBundle` (`/etc/arc/s3-ca/<key>`, [#2050](https://github.com/Basekick-Labs/arc/issues/2050)).
+
+## Fix: the enterprise-shared compose stack passes `ARC_CLUSTER_SHARED_SECRET` to its nodes ([#2056](https://github.com/Basekick-Labs/arc/issues/2056))
+
+**Who is affected:** anyone starting `deploy/docker-compose/enterprise-shared` as its README says: export `ARC_LICENSE_KEY` and `ARC_CLUSTER_SHARED_SECRET`, then `docker compose up -d`.
+
+The base `docker-compose.yml` never passed the secret to the containers; only the smoke-test override did. Cluster mode refuses to start without it, so every Arc node exited with `cluster.enabled requires ARC_CLUSTER_SHARED_SECRET to be set` and restarted in a loop.
+
+The base file now passes it to every Arc service. `docker compose up` stops with an error naming the variable when it is not exported, rather than starting nodes that cannot run. `enterprise-local` already passed it and now checks it the same way.
+
+## Fix: `/health` reports what the storage tiers answered this node's writes, so a store that refuses them no longer reads healthy ([#2055](https://github.com/Basekick-Labs/arc/issues/2055))
+
+**Who is affected:** anyone who watches `/health` to see whether storage works.
+
+Each tier's `state` in `/health` is a credential state: with static keys it reads `ok` for as long as the process runs. So when the store stopped answering, for example an S3 endpoint that went away, a revoked write permission or a full disk, `/health` stayed green while every flush failed and the rows waited in the WAL.
+
+Each tier entry under `storage` now also reports its writes:
+- `last_write`: `ok` or `failed`, the most recent recorded outcome of a write to that tier's store.
+- `consecutive_write_failures`: failed writes since the last successful one, `0` included.
+- `last_write_ok_at` and `last_write_failed_at`.
+
+They are absent until a write to the tier has been recorded, so a node that has not written since it started shows none. A new gauge, `arc_storage_write_consecutive_failures{tier="hot"|"cold"}`, carries the count; the JSON metrics carry it as `storage_write_consecutive_failures_hot` and `_cold`. Alert on it, for example `> 0` for a few minutes.
+
+**Report only.** `/health` still answers 200 with `status: ok`, because it is the liveness probe, and both Helm charts point liveness and startup probes at it. Restarting a pod does not fix a store that refuses writes. `/ready`, `/ready/write` and `/ready/read` do not read these fields.
+
+What counts as a failed write:
+- A write the store refused, or one that failed reaching it: a refused connection, a DNS failure, a connection or response timeout.
+- When the caller's own deadline ran out, the write counts only if its data was already in hand and the store call itself ran for at least a second.
+- **Not counted:** the caller's own failures. These are a cancelled write (shutdown), a deadline spent before the store was asked, a body that failed or had the wrong length while streaming in (a peer fetch or an edge upload cut short), and a conditional write that lost a race with another one.
+- **Not covered:** writes made by the compaction subprocess, which uses its own connection to the store, and server-side copies, moves and adoptions of existing files. The fields carry no error text; the error is in the log.
+
+## Fix: S3 queries use path-style addressing wherever writes do, for an IP endpoint or a bucket name with a dot ([#2058](https://github.com/Basekick-Labs/arc/issues/2058))
+
+**Who is affected:** S3 or S3-compatible storage with `s3_path_style = false` (the built-in default) whose endpoint host is an IP address, such as `http://10.0.0.5:9000`, or whose bucket name cannot be a DNS label: it contains a dot, has upper case, or is shorter than three characters. This holds whether the endpoint is configured or comes from `AWS_ENDPOINT_URL`.
+
+The AWS SDK, which Arc uses for writes, quietly falls back to path-style addressing in those cases: `http://10.0.0.5:9000/arc/...`. The DuckDB secret queries use did not fall back, and sent every query to `http://arc.10.0.0.5:9000/...`. Ingest worked, but queries did not:
+- With an IP endpoint, every query failed with `Could not resolve hostname`.
+- With a dotted bucket, queries failed to resolve the host (a custom endpoint), failed the certificate check (AWS), or, over plain HTTP on a local SeaweedFS, quietly returned no rows.
+
+The query secret now asks the AWS SDK's own endpoint resolver how it addresses each tier's bucket, and uses the same style. Arc logs an Info line at startup when a tier's queries use path-style although `s3_path_style` is false. The primary and cold tiers are decided separately, from their own bucket and endpoint. `s3_path_style = true`, the workaround, keeps working and is no longer needed for this.
+
+## New: the enterprise Helm chart mounts a private CA bundle for S3 ([#2050](https://github.com/Basekick-Labs/arc/issues/2050))
+
+`storage.s3CaBundle` in the `arc-enterprise` chart names an existing Secret or ConfigMap holding a PEM CA bundle, and the key inside it (default `ca.crt`). Examples are a trust-manager Bundle target, or OpenShift's injected bundle with `key: ca-bundle.crt`.
+
+The chart mounts it read-only on the writer, reader and compactor at `/etc/arc/s3-ca/<key>`, and sets `storage.s3_ca_cert_file` for an external S3 store ([#2045](https://github.com/Basekick-Labs/arc/issues/2045)).
+
+- **An S3 cold tier** enabled through the roles' `extraEnv`: set `coldTier: true`. The chart then sets `tiered_storage.cold.s3_ca_cert_file` to the same file, and the primary key too when primary storage is S3, since Arc requires both to name the same file.
+- **Mounted as a single file** (`subPath`), which updates only when a container restarts. DuckDB keeps the path it resolved, so a directory mount's symlink swap on a Secret update would break every S3 query. After changing the bundle, roll every pod; Arc loads it once in any case.
+- **Render-time refusals:**
+  - both a Secret and a ConfigMap;
+  - `coldTier` without a bundle;
+  - a bundle nothing would read: the bundled SeaweedFS, which serves plain HTTP, or an `http://` endpoint;
+  - the same variables in a role's `extraEnv`;
+  - an S3 cold tier in `extraEnv` without `coldTier`, which Arc itself would refuse at startup.
+- **Arc version.** It needs Arc 27.01.1 or later; an older image ignores the variables, and the install notes say so.
+- **Trust store.** The bundle replaces the system trust store, as the Arc setting does. For a store with a public certificate, put the public roots in it too. With a GCS primary and an S3 cold tier this includes Google's roots: Arc's query engine keeps one bundle and uses it for `gs://` reads as well.
+
+## Docs: `arc.toml` no longer claims path-style S3 addressing fails on AWS ([#2057](https://github.com/Basekick-Labs/arc/issues/2057))
+
+The shipped `arc.toml` said that real AWS S3 needs `s3_path_style = false`, "or every read fails with 403 Forbidden / AccessDenied". Tested against a new AWS bucket (us-east-2), path-style writes and queries both work, with no endpoint and with an explicit regional endpoint. They also work with `s3_use_ssl = false` on a build from before #2039's fix.
+
+The comment now says what holds: AWS recommends virtual-hosted style and treats path-style as legacy, so set `s3_path_style = false` for AWS. That is Arc's built-in default; the sample file sets `true` for MinIO and SeaweedFS.
+
+## Fix: with `AWS_ENDPOINT_URL` and no `s3_endpoint`, queries read the store that writes go to ([#2046](https://github.com/Basekick-Labs/arc/issues/2046))
+
+**Who is affected:** an S3-compatible primary or cold tier whose endpoint comes from the AWS environment rather than from Arc's key. That means `storage.s3_endpoint` (or `tiered_storage.cold.s3_endpoint`) is empty, and one of these names the store:
+- `AWS_ENDPOINT_URL_S3`;
+- `AWS_ENDPOINT_URL`;
+- an AWS profile's `endpoint_url` (or its `services` section).
+
+Writes went through the AWS SDK, which reads those, so they reached that store. Queries went through DuckDB, which reads none of them, so they went to AWS's `s3.amazonaws.com`: they found nothing or failed on credentials. It only worked with `DUCKDB_S3_ENDPOINT` also set by hand.
+
+Arc now asks the AWS SDK which endpoint it resolves for the tier, and puts that endpoint and its scheme into DuckDB's S3 secret, for the primary and the cold tier alike. The same rules decide it for both clients:
+- `AWS_ENDPOINT_URL_S3` comes first, then `AWS_ENDPOINT_URL`, then the profile.
+- `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true` turns all of them off.
+- A configured `s3_endpoint` still wins over all of them.
+
+At startup Arc logs, at Info, the endpoint queries use and which variable named it.
+
+Behaviour changes:
+- **`DUCKDB_S3_ENDPOINT` set alongside `AWS_ENDPOINT_URL[_S3]`** (the old workaround) is no longer used: queries follow the AWS variable, as writes do. Remove it.
+- **`DUCKDB_S3_ENDPOINT` set alone**, with no endpoint the AWS SDK knows, still splits writes (AWS) from queries (that endpoint), and Arc still logs a Warn naming it. Set `s3_endpoint` instead.
+- **The query scheme follows the endpoint's written `http://` or `https://`**, as for a configured endpoint. `s3_use_ssl` no longer decides it when the endpoint comes from `AWS_ENDPOINT_URL[_S3]` or a profile. An AWS variable written without a scheme is unusable by the AWS SDK, so writes fail; Arc logs a Warn.
+
+Unchanged:
+- The configuration keeps the value as written. The cold tier's identity across a cluster, and the store-overlap checks, are built from it; every node must still be configured alike.
+- A GCS store reached through its S3-compatible API still needs its host in `s3_endpoint`: Arc's GCS handling keys off that setting.
+
+## Fix: the S3 compose examples set the path-style variable Arc reads ([#2047](https://github.com/Basekick-Labs/arc/issues/2047))
+
+The `oss-s3` and `enterprise-shared` compose files, and the AWS example in the `oss-s3` README, set `ARC_STORAGE_S3_FORCE_PATH_STYLE`. Arc does not read that variable. The key is `storage.s3_path_style`, whose variable is `ARC_STORAGE_S3_PATH_STYLE`, and all three now set it.
+- **The SeaweedFS stacks.** With the image's bundled `arc.toml`, they worked anyway and behave as before: that file sets `s3_path_style = true`, which SeaweedFS needs. With a mounted config that leaves `s3_path_style` unset, the default is `false`, and Arc could not reach the bucket (`lookup arc-data.seaweedfs: no such host`). Those stacks work now.
+- **The README's AWS example.** It set the ignored variable to `"false"`, so path-style addressing stayed on, the bundled `arc.toml`'s value. It is now off, as the example intended. AWS expects virtual-hosted addressing.
+
+If you copied either compose file or the README example, rename `ARC_STORAGE_S3_FORCE_PATH_STYLE` to `ARC_STORAGE_S3_PATH_STYLE` in your copy.
+
+## Fix: a compaction manifest removed while recovery parks it no longer marks the cycle failed ([#2044](https://github.com/Basekick-Labs/arc/issues/2044))
+
+**Who is affected:** clusters on shared object storage during a compactor handoff, and any deployment where an operator removes compaction manifests by hand.
+
+Compaction recovery parks a crash-recovery manifest it cannot use under a `.quarantined` name: one whose body does not decode, or one that names an output key no backend can address. Parking reads the manifest again to copy it. If something else removed the manifest between recovery's first read and that copy (another node's recovery or job, or an operator), the copy failed with "not found". Recovery then logged `Failed to park unparseable manifest` (or, for an unusable output key, `Failed to recover manifest; retaining recovery state`) at Error and reported the cycle `status=failed` with a discovery failure, for a manifest that was already out of the work set.
+
+Now a manifest that is gone at that point is treated as done: no error, no park counted in `arc_compaction_manifests_parked_unparseable_total` or `arc_storage_invalid_path_quarantined_total`, and not counted as recovered. Any other failure of that read still fails the park and keeps the manifest for the next cycle, as before.
+
+## New: `storage.s3_ca_cert_file`, one private CA for S3 writes and queries ([#2045](https://github.com/Basekick-Labs/arc/issues/2045))
+
+**Who needs it:** an S3-compatible primary or cold tier whose TLS certificate comes from a private CA. Examples: an on-prem MinIO or SeaweedFS, or a TLS-intercepting proxy.
+
+Arc's two S3 clients used to trust certificates differently, so a private CA could satisfy writes and fail queries:
+- Writes (the AWS SDK) honour `AWS_CA_BUNDLE`.
+- Queries (DuckDB httpfs) do not read `AWS_CA_BUNDLE`; they use the operating system's trust store.
+
+Two new keys name a PEM bundle that both clients use:
+- `storage.s3_ca_cert_file` (`ARC_STORAGE_S3_CA_CERT_FILE`): primary storage.
+- `tiered_storage.cold.s3_ca_cert_file` (`ARC_TIERED_STORAGE_COLD_S3_CA_CERT_FILE`): the S3 cold tier.
+
+What a key covers:
+- Arc's writes, reads and lists against that store, the compaction subprocess, and the Iceberg export's data and metadata files.
+- DuckDB's queries, through its `ca_cert_file` setting.
+
+Both default to empty, which keeps today's behaviour.
+
+**The file replaces the system trust store for both clients; it does not add to it.** This is how `AWS_CA_BUNDLE` and DuckDB's own setting behave.
+- A bundle holding only a private CA breaks any S3 endpoint with a public certificate that shares it. For example, an AWS cold tier next to a private primary.
+- When a store needs public roots as well, put the private CA and the public roots in one bundle, for example `cat /etc/ssl/certs/ca-certificates.crt private-ca.pem > bundle.pem`. That is the Debian, Ubuntu and Arc-image path; on RHEL the system bundle is `/etc/pki/tls/certs/ca-bundle.crt`.
+
+A relative path resolves against Arc's working directory, not the config file's directory.
+
+**DuckDB keeps one bundle for every S3 query.** Arc therefore enforces three rules at startup:
+- **Two S3 tiers must agree.** When both the primary and the cold tier are S3, both keys must name the same file, or both be empty. Otherwise startup is refused: one tier's queries would run under the other's roots. For a private store next to an AWS one, name one bundle holding both on both keys, for example `cat /etc/ssl/certs/ca-certificates.crt private-ca.pem > bundle.pem`.
+- **The file must be usable.** It must exist, be readable, and contain only PEM `CERTIFICATE` blocks that parse; otherwise startup is refused. DuckDB itself would accept a missing path and fail every query.
+- **GCS shares DuckDB's HTTP client.** A key set alongside a GCS tier logs a warning, because `gs://` queries then trust only the bundle too.
+
+A key set on a tier that is not an active S3 tier is ignored, with a warning. A cold-tier key is checked whenever `tiered_storage` and its cold tier are enabled with an S3 backend, even on a node whose licence does not run tiering.
+
+The file needs no `allowed_directories` entry in the query sandbox. **Restart after changing it**:
+- The writers load it once.
+- DuckDB keeps reading the file it resolved at startup. With a Kubernetes secret volume mounted as a directory, an update makes S3 queries fail until the pod restarts. The enterprise Helm chart mounts it as a single file, which avoids this ([#2050](https://github.com/Basekick-Labs/arc/issues/2050), above).
+
+Backup targets and the edge-sync relay take their own `s3_ca_cert_file` ([#2051](https://github.com/Basekick-Labs/arc/issues/2051), above). AWS credential calls (STS, SSO) and Glue go to AWS rather than to the store, so they stay on `AWS_CA_BUNDLE` and the system trust store.
+
+The enterprise Helm chart mounts it with `storage.s3CaBundle` ([#2050](https://github.com/Basekick-Labs/arc/issues/2050), above).
+
+## Fix: a compaction manifest that cannot be read at startup is retried until it reads, instead of skipped, so an interrupted compaction's rows stop being counted twice as soon as it does ([#2043](https://github.com/Basekick-Labs/arc/issues/2043))
+
+**Who is affected:** deployments where compaction was interrupted between writing its output and deleting its inputs (a crash, a kill, or a failed delete), and where, at the next start, reading that job's crash-recovery manifest failed for a transient reason. Examples are object-store throttling, a timeout, or credentials not yet available at boot.
+
+At startup, Arc reads every surviving manifest so that queries count each such job's rows once: the output, or the inputs, never both. A manifest whose read failed was silently skipped, and so was every manifest when the listing itself failed. Queries over that partition then returned every row twice until the next compaction cycle's recovery finished the job. That can be up to an hour with the default schedule, a day with only the daily tier, and never on a node that runs no compaction cycles. A continuous query that ran in that window stored the doubled result.
+
+Now:
+- A read that fails for any reason other than "not found" or "unparseable" is retried for a few seconds before queries are served.
+- Whatever is still unreadable is retried in the background until it reads, and each job is added as soon as its manifest reads.
+- **While a manifest stays unreadable, its rows can still be counted twice**, and a continuous query in that window can still store the doubled result. Arc cannot tell which files to leave out of a read until it can read the manifest. What changes is that the window ends when the manifest reads, rather than at the next compaction cycle, and that it is visible:
+  - Arc logs an Error naming the manifests.
+  - The new gauge `arc_compaction_open_jobs_unresolved` reports how many manifests remain unread, or 1 while the listing itself fails. Alert on it if continuous queries matter to you.
+- While a manifest is unreadable, reads over its database are not cached, and a re-home there is refused with a "retry once it has ended" error. With the listing failing, both apply to every database.
+
+The startup pass also no longer removes jobs: a job a compaction cycle registered during a slow boot keeps its entry.
+
+## Fix: queries over S3 use the endpoint's scheme, so an `https://` endpoint no longer reads over plain HTTP ([#2039](https://github.com/Basekick-Labs/arc/issues/2039))
+
+**Who is affected:** S3-compatible primary or cold storage whose `s3_endpoint` is written with a scheme that `s3_use_ssl` contradicts.
+- The most common case is an `https://` endpoint on the Docker image or the Helm chart. Both ship `s3_use_ssl = false`.
+- On Cloudflare R2, and other stores that refuse plain HTTP, ingest worked but every query failed with `HTTP 400 Bad Request ... InvalidArgument: Authorization`.
+- The reverse also failed: an `http://` MinIO or SeaweedFS endpoint run without `arc.toml`, where `s3_use_ssl` defaults to `true`.
+
+Writes and the Iceberg export go through the AWS SDK, which uses the scheme the endpoint is written with, and HTTPS for AWS itself. Queries go through DuckDB's S3 secret, which stripped the scheme and took `USE_SSL` from `s3_use_ssl` alone. The secret now uses the scheme the writes use:
+
+- an endpoint written with `https://` or `http://` uses that scheme;
+- an endpoint written without one (`minio:9000`) still takes `s3_use_ssl`, for writes and queries alike;
+- no endpoint (AWS) uses HTTPS. The exception is when `DUCKDB_S3_ENDPOINT` is set: there `s3_use_ssl` keeps deciding, as before. An endpoint from `AWS_ENDPOINT_URL[_S3]` is now used by queries too, with its scheme ([#2046](https://github.com/Basekick-Labs/arc/issues/2046), above).
+
+A scheme written in upper or mixed case (`HTTPS://`) is now honoured by the write path too; it used to become `https://HTTPS://...`. An endpoint that names no host (`http://` alone) now means no endpoint for writes too, as it always did for queries.
+
+At startup, for a configured endpoint, Arc logs the query scheme whenever it differs from what `s3_use_ssl` alone would give: Info when it moves to HTTPS, Warn when it moves to plain HTTP. `duckdb_secrets()` shows the effective `use_ssl`.
+
+The workaround, `ARC_STORAGE_S3_USE_SSL=true` alongside an `https://` endpoint, keeps working and is no longer needed.
+
+## Upgrade note: an S3 endpoint's written scheme now decides the query scheme ([#2039](https://github.com/Basekick-Labs/arc/issues/2039))
+
+Three configurations that worked before change how queries connect:
+
+- **`https://` endpoint with `s3_use_ssl = false`, on a host that also answers plain HTTP** (AWS, many reverse proxies). This is the default in the Docker image and the Helm chart, which both ship `false`. Queries move from HTTP on port 80 to HTTPS on 443.
+- **No endpoint with `s3_use_ssl = false`** (the Docker image on AWS) and no endpoint in the environment. Queries move from plain HTTP to HTTPS.
+- **`http://` endpoint with `s3_use_ssl = true`, on a host that also answers HTTPS.** Queries move from HTTPS to plain HTTP, the scheme the endpoint names and the writes already used. Arc logs a Warn at startup. Write `https://` to keep TLS.
+
+**Private CAs.** In the first two cases, a certificate from a public CA changes nothing. With a private CA, for example a TLS-intercepting proxy that the AWS SDK trusts through `AWS_CA_BUNDLE`, **queries now fail certificate verification**. DuckDB does not read `AWS_CA_BUNDLE`; it checks the operating system's trust store.
+
+Set `storage.s3_ca_cert_file`, or `tiered_storage.cold.s3_ca_cert_file` for the cold tier, to the CA bundle ([#2045](https://github.com/Basekick-Labs/arc/issues/2045), above). Writes and queries then both trust it. Other remedies:
+- install the CA into the host or image trust store. On Debian and Ubuntu, that means copying it into `/usr/local/share/ca-certificates/` and running `update-ca-certificates`. This is general guidance; it has not been verified with Arc.
+- or, for an endpoint, write it without a scheme and set `s3_use_ssl = false`. That moves writes to plain HTTP as well.
+
+## Fix: a compaction cycle no longer skips partitions, or reports failed, when another job removes its manifest mid-cycle ([#2041](https://github.com/Basekick-Labs/arc/issues/2041))
+
+**Who is affected:** any deployment running compaction with more than one job at a time (`compaction.max_concurrent`, default 2), on every storage backend; it was reported on S3, and local disk, Azure and GCS fail the same way. Hourly cycles finished `status=failed` with `N discovery failures` although every batch succeeded, and logged `Failed to get files in manifests, skipping partition to avoid re-compaction` with a `NoSuchKey` (or `file not found`) read error. The skipped partitions waited for a later cycle.
+
+Before choosing files, a cycle lists the compaction manifests of jobs in flight and reads each one, so it never picks a file another job is compacting. A job that finished between the listing and the read had already removed its manifest, and the read of the missing key failed the whole lookup closed. Arc now skips a manifest that is gone by the time it is read: a listing taken a moment later would not have named it either. Manifest recovery also lists before it reads, and now skips a vanished manifest the same way instead of counting it as a failed cycle; that race needs a deleter outside the cycle, such as another node.
+
+Any other read failure still fails closed, as before: a timeout, a refused request, or a bucket or container that does not exist.
+
+Contributed by [@efegokdemir](https://github.com/efegokdemir) in [#2042](https://github.com/Basekick-Labs/arc/pull/2042).
+
 ## Fix: memory freed by DuckDB queries returns to the OS, instead of building up after each query ([#2032](https://github.com/Basekick-Labs/arc/issues/2032))
 
 **Who is affected:** Linux deployments, mostly small ones. Memory that DuckDB freed after a query stayed in the Arc process, and it grew with each heavy query. A long-lived 1 GiB instance gradually lost the headroom its budgets were sized for.
@@ -688,7 +924,6 @@ Compaction cycle ids are counted from 1 in each Arc process. A client that keeps
 
 Ids stay numeric and still restart at 1. Seeding them from the clock would have made `arcli compaction run --wait` report a cycle as finished after a restart, because it compares the id against `/stats`' `current_cycle_id`.
 
-
 ## Fix: files flushed at shutdown reach the Iceberg table, and Glue, before Arc exits ([#1886](https://github.com/Basekick-Labs/arc/issues/1886))
 
 On SIGTERM, ingest's final flush writes what is still buffered. The Iceberg export had already stopped by then, so the files from that flush were not added to their tables. Files waiting for their next ingest export (up to `iceberg.ingest_export_interval`, 60 s by default) were left out too, along with export requests the loop had taken but not served. The tables stayed behind the bucket until Arc started again; on a node that does not come back (decommissioned, scaled away) they stayed behind. Glue, stopped earlier still, never learned of a version published that late.
@@ -714,7 +949,6 @@ This uses what is left of `server.shutdown_timeout` after the buffer's close, le
 - **A pass that ignores cancellation.** The loop's stop is bounded. If a pass does not stop in time (for example, a cluster manifest barrier), the drain and the catalog close are skipped, and that pass may still be running while the components after it close.
 
 Verified with a binary on S3 (SeaweedFS): two writes ten seconds apart, then SIGTERM straight after the second. Before, the second file was in the bucket and not in the table when Arc exited; now it is in the table. The same holds with the WAL on (`ack_mode = durable`), with `iceberg.ingest_export_interval = 300`, with `iceberg.ingest_append_enabled = false`, and with `server.shutdown_timeout = 5`.
-
 
 ## Fix: Arc no longer prints the admin token you configured at startup ([#1883](https://github.com/Basekick-Labs/arc/issues/1883))
 
@@ -758,7 +992,6 @@ With a short value and auth on, Arc used to keep running with no admin token, so
 - **`auth.force_bootstrap` without `auth.bootstrap_token` logs a warning at load.** The flag acts only together with a token.
 
 The check for whether the value is installed reads the token table directly. It does not stamp `last_used_at` on the admin token at every start, as authenticating with it would. On a cluster the check is not exact on a follower, so Arc logs what to do at Info without claiming the value is absent.
-
 
 ## Fix: re-home jobs run with `iceberg.warehouse` outside the storage root ([#1906](https://github.com/Basekick-Labs/arc/issues/1906))
 
@@ -813,9 +1046,6 @@ taking the lease for the first time; on a shared bucket that is the lease holder
 run when it takes the lease instead of at its next timed pass. The final export at shutdown
 ([#1886](https://github.com/Basekick-Labs/arc/issues/1886)) does the same when the lease came back just
 before it.
-
-
-
 
 ## Change: an Iceberg pass that a compaction raced is retried within seconds, and counted ([#1755](https://github.com/Basekick-Labs/arc/issues/1755))
 
@@ -1550,7 +1780,6 @@ table agreeing after every one: `ingest_append_enabled = false`, `warehouse` set
 subdirectory of the storage root, `layout = "colocated"`, `retain_snapshots = 1`,
 `ingest_export_interval = 0`, `reconcile_concurrency = 1`.
 
-
 ## New: moving a misfiled file's rows with tiered storage on, for a file on the hot tier ([#1825](https://github.com/Basekick-Labs/arc/issues/1825))
 
 `POST /api/v1/rehome` now runs with `tiered_storage.enabled = true` on a standalone node
@@ -1613,7 +1842,6 @@ tier only is moved as described in the next section.
 
 Run with `tiered_storage.default_hot_max_age_days = 1`, `migration_batch_size = 1` and
 `migration_max_concurrent = 1` (non-default) together with the Iceberg export.
-
 
 ## Fix: Iceberg reconcile passes fail on a table that has a cold file the export must read ([#1825](https://github.com/Basekick-Labs/arc/issues/1825))
 
@@ -1752,7 +1980,6 @@ Now:
 - The log line for kept files now says that they are read twice and what finishes them. Before, it said reconciliation would.
 
 **Rebuilding a node from the cold tier on fresh volumes:** each node rebuilds its cold rows from the cold listing at startup. That listing must fit in `tiered_storage.scan_timeout`; check `last_scan` in `GET /api/v1/tiering/status`. Fresh volumes also wipe what the data directory holds besides hot data: by default the Raft state (`raft/`), `arc.db` (API tokens, tier rows, retention policies, continuous queries) and the WAL. A writer whose Raft state is empty bootstraps a new cluster, so rebuild every node together, never one node's Raft state alone.
-
 
 ## Fix: with Flight SQL on, a normal stop no longer exits 1 and in-flight Flight queries get their grace period ([#1835](https://github.com/Basekick-Labs/arc/pull/1835))
 
@@ -5318,8 +5545,8 @@ compress at level 3 or with gzip. Decoders are also pooled per size limit, so
 a msgpack payload is no longer rejected because a decoder last served an
 endpoint with a smaller limit.
 
-golang.org/x/net is at 0.61. Go 1.26.10, klauspost/compress 1.20.4 and
-andybalholm/brotli 1.2.7 shipped in 26.09.4.
+Go 1.26.10, klauspost/compress 1.20.4 and andybalholm/brotli 1.2.7 shipped in
+26.09.4; Go and golang.org/x/net move again in #2073 (above).
 
 ## Security: the query API runs read statements only
 
@@ -10943,7 +11170,6 @@ Two smaller fixes on shared storage:
   entry with no object that made DELETEs on that measurement answer `503`
   until the hourly repair.
 
-
 ### A failover no longer floods the logs with two errors per refused write ([#1268](https://github.com/Basekick-Labs/arc/issues/1268))
 
 A writer that refuses writes (it lost contact with the cluster leader, another
@@ -12044,7 +12270,6 @@ Cluster join requests are unchanged. The core count there is an enforcement
 input checked against the license's limit, is covered by the join MAC, and is
 read after the limit is applied by design.
 
-
 ### Cancel queries when the client disconnects ([#979](https://github.com/Basekick-Labs/arc/issues/979))
 
 Queries now stop when Arc detects that the client connection has closed before
@@ -12271,7 +12496,6 @@ Fixed alongside: `scanTiers` never copied `HotRowsWritten` out of the walk, so
 every consumer read zero. The cache invalidations keyed on it never fired,
 including the one a standalone node needs on its first boot, when the scan
 writes every hot row it has.
-
 
 ### The manual compaction trigger now requires the compactor lease
 

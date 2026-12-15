@@ -164,9 +164,13 @@ type StorageConfig struct {
 	S3Endpoint  string // Custom endpoint for MinIO (e.g., "http://localhost:9000")
 	S3AccessKey string // AWS access key (or use AWS_ACCESS_KEY_ID env var)
 	S3SecretKey string // AWS secret key (or use AWS_SECRET_ACCESS_KEY env var)
-	S3UseSSL    bool   // Use HTTPS for S3 connections
+	S3UseSSL    bool   // HTTPS for an S3 endpoint written without a scheme (#2039)
 	S3PathStyle bool   // Use path-style addressing (required for MinIO)
 	S3Prefix    string // Path prefix within the bucket (e.g., "instances/abc123/")
+	// S3CACertFile is storage.s3_ca_cert_file (#2045): a PEM bundle, the only
+	// roots the store's S3 clients and DuckDB's S3 queries trust. Absolute
+	// after Load; "" when unset or when the primary is not S3.
+	S3CACertFile string
 	// Azure Blob Storage configuration
 	AzureConnectionString   string // Connection string (simplest auth method)
 	AzureAccountName        string // Storage account name
@@ -1081,9 +1085,13 @@ type ColdTierConfig struct {
 	S3Endpoint  string // Custom endpoint for MinIO
 	S3AccessKey string // AWS access key (use env: ARC_TIERED_STORAGE_COLD_S3_ACCESS_KEY)
 	S3SecretKey string // AWS secret key (use env: ARC_TIERED_STORAGE_COLD_S3_SECRET_KEY)
-	S3UseSSL    bool   // Use HTTPS for S3 connections
+	S3UseSSL    bool   // HTTPS for an S3 endpoint written without a scheme (#2039)
 	S3PathStyle bool   // Use path-style addressing (required for MinIO)
 	S3Prefix    string // Path prefix within the bucket (e.g., "instances/abc123/")
+	// S3CACertFile is tiered_storage.cold.s3_ca_cert_file (#2045), as
+	// StorageConfig.S3CACertFile for the cold tier. "" unless the cold tier
+	// is an active S3 tier.
+	S3CACertFile string
 
 	// Azure settings
 	AzureContainer          string // Azure container for cold-tier data
@@ -1550,6 +1558,8 @@ func Load() (*Config, error) {
 			S3UseSSL:    v.GetBool("storage.s3_use_ssl"),
 			S3PathStyle: v.GetBool("storage.s3_path_style"),
 			S3Prefix:    v.GetString("storage.s3_prefix"),
+			// Validated and made absolute by resolveS3CACertFiles.
+			S3CACertFile: v.GetString("storage.s3_ca_cert_file"),
 			// Azure Blob Storage
 			AzureConnectionString:   v.GetString("storage.azure_connection_string"),
 			AzureAccountName:        v.GetString("storage.azure_account_name"),
@@ -1888,6 +1898,7 @@ func Load() (*Config, error) {
 				S3UseSSL:                v.GetBool("tiered_storage.cold.s3_use_ssl"),
 				S3PathStyle:             v.GetBool("tiered_storage.cold.s3_path_style"),
 				S3Prefix:                v.GetString("tiered_storage.cold.s3_prefix"),
+				S3CACertFile:            v.GetString("tiered_storage.cold.s3_ca_cert_file"),
 				AzureContainer:          v.GetString("tiered_storage.cold.azure_container"),
 				AzurePrefix:             v.GetString("tiered_storage.cold.azure_prefix"),
 				AzureConnectionString:   v.GetString("tiered_storage.cold.azure_connection_string"),
@@ -2233,6 +2244,14 @@ func Load() (*Config, error) {
 			return nil, err
 		}
 	}
+
+	// After both tiers' backends are validated: which tiers are S3 decides
+	// which keys apply (#2045).
+	caWarnings, err := cfg.resolveS3CACertFiles()
+	if err != nil {
+		return nil, err
+	}
+	cfg.Warnings = append(cfg.Warnings, caWarnings...)
 
 	// Backup destinations (#1085 stage B2b-1), both gated on backup.enabled to
 	// match the runtime: cmd/arc/main.go builds no backup destination when the
@@ -2817,6 +2836,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("storage.s3_use_ssl", true)
 	v.SetDefault("storage.s3_path_style", false) // Use virtual-hosted style by default (set true for MinIO)
 	v.SetDefault("storage.s3_prefix", "")        // Bucket root by default (#1109)
+	v.SetDefault("storage.s3_ca_cert_file", "")  // Default trust store (#2045)
 	v.SetDefault("storage.azure_connection_string", "")
 	v.SetDefault("storage.azure_account_name", "")
 	v.SetDefault("storage.azure_account_key", "")
@@ -3224,6 +3244,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("tiered_storage.cold.s3_use_ssl", true)       // HTTPS by default
 	v.SetDefault("tiered_storage.cold.s3_path_style", false)   // Virtual-hosted style for AWS
 	v.SetDefault("tiered_storage.cold.s3_prefix", "")          // Bucket root by default (#1109)
+	v.SetDefault("tiered_storage.cold.s3_ca_cert_file", "")    // Default trust store (#2045)
 	v.SetDefault("tiered_storage.cold.azure_container", "")    // Must be configured for Azure
 	v.SetDefault("tiered_storage.cold.azure_prefix", "")       // Container root by default (#1102)
 	v.SetDefault("tiered_storage.cold.azure_connection_string", "")

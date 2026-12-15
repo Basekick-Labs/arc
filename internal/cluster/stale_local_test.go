@@ -473,10 +473,12 @@ func TestHoldLocalPathsExcludesTheUnlink(t *testing.T) {
 		t.Fatal("an unheld path refused")
 	}
 	got := make(chan struct{})
+	released := make(chan struct{})
 	go func() {
 		release := r.c.HoldLocalPaths([]string{"p"})
 		close(got)
 		release()
+		close(released)
 	}()
 	select {
 	case <-got:
@@ -485,6 +487,10 @@ func TestHoldLocalPathsExcludesTheUnlink(t *testing.T) {
 	}
 	r.c.stale.endUnlink("p")
 	<-got
+	// Wait for the goroutine's own release too: until it runs, "p" is still
+	// held by it, and the check below that a released path can be unlinked
+	// would fail for that hold, not this one (a CI flake on #2061).
+	<-released
 	release := r.c.HoldLocalPaths([]string{"p", "p"})
 	if r.c.stale.beginUnlink("p") {
 		t.Fatal("a held path was unlinked")

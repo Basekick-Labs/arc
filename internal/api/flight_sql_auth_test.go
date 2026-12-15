@@ -109,10 +109,12 @@ func startFlightSQLAuthTestServer(t *testing.T) (*flightsql.Client, string) {
 	portListener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	port := portListener.Addr().(*net.TCPAddr).Port
-	require.NoError(t, portListener.Close())
+	// Handed to the server, never closed and bound again (#2067).
+	t.Cleanup(func() { _ = portListener.Close() })
 
 	server, err := NewFlightSQLServer(queryHandler, FlightSQLServerConfig{Host: "127.0.0.1", Port: port}, logger)
 	require.NoError(t, err)
+	server.prebound = portListener
 	require.NoError(t, server.Start())
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

@@ -28,6 +28,10 @@ x-arc-env: &arc-env
   ARC_CLUSTER_SEEDS: "arc-writer1:9100,arc-writer2:9100,arc-writer3:9100"
   ARC_CLUSTER_COORDINATOR_ADDR: ":9100"
   ARC_CLUSTER_RAFT_BIND_ADDR: ":9200"
+  # Every node must share it: cluster mode refuses to start without one,
+  # because join and heartbeat messages are authenticated with it. Compose
+  # stops at `up` with this message when it is not exported (#2056).
+  ARC_CLUSTER_SHARED_SECRET: "${ARC_CLUSTER_SHARED_SECRET:?export ARC_CLUSTER_SHARED_SECRET (openssl rand -hex 32)}"
   # Pattern 2 multi-writer: all RoleWriter nodes accept writes
   # concurrently and PUT to the shared bucket. Writer failover
   # is suppressed (LB does failover via retry). Singleton background
@@ -43,7 +47,7 @@ x-arc-env: &arc-env
   ARC_STORAGE_S3_ENDPOINT: "http://seaweedfs:8333"
   ARC_STORAGE_S3_ACCESS_KEY: "arcadmin"
   ARC_STORAGE_S3_SECRET_KEY: "arcadmin123"
-  ARC_STORAGE_S3_FORCE_PATH_STYLE: "true"
+  ARC_STORAGE_S3_PATH_STYLE: "true"
   # WAL: without it, records a writer has acknowledged but not yet flushed
   # die with the process — the README documents that a restarted writer
   # replays them, which is only true with the WAL on (wal.enabled defaults

@@ -1443,7 +1443,11 @@ func TestPuller_NewEnqueueResumesPartialOnFirstAttempt(t *testing.T) {
 	defer p.Stop()
 
 	p.Enqueue(entry)
-	waitStats(t, p, func(s map[string]int64) bool { return s["failed"] >= 1 })
+	// "failed" is counted inside the pull, before the worker clears the path
+	// from in-flight: an Enqueue in between is skipped as a duplicate (#2075).
+	if s := waitStats(t, p, func(s map[string]int64) bool { return s["failed"] >= 1 && s["inflight_count"] == 0 }); s["failed"] < 1 || s["inflight_count"] != 0 {
+		t.Fatalf("first enqueue did not finish: failed=%d inflight_count=%d", s["failed"], s["inflight_count"])
+	}
 	p.Enqueue(entry)
 	waitStats(t, p, func(s map[string]int64) bool { return s["pulled"] >= 1 })
 

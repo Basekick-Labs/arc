@@ -641,3 +641,88 @@ no field, so earlier releases' manifests are unchanged) or Parallel.
 {{- define "arc-enterprise.writerPodManagementPolicy" -}}
 {{- .Values.writer.podManagementPolicy | default "OrderedReady" -}}
 {{- end -}}
+
+{{/*
+S3 CA bundle (#2050): a PEM bundle from an existing Secret or ConfigMap,
+mounted for Arc's storage.s3_ca_cert_file / tiered_storage.cold.s3_ca_cert_file
+(Arc 27.01.1+, #2045). Every access guards a nil storage.s3CaBundle: a
+--reuse-values upgrade from an older chart does not carry the new default.
+*/}}
+{{- define "arc-enterprise.s3CaBundleSet" -}}
+{{- $b := (.Values.storage | default dict).s3CaBundle | default dict -}}
+{{- or (ne ($b.existingSecret | default "") "") (ne ($b.existingConfigMap | default "") "") -}}
+{{- end }}
+
+{{- define "arc-enterprise.s3CaBundleKey" -}}
+{{- ((.Values.storage | default dict).s3CaBundle | default dict).key | default "ca.crt" -}}
+{{- end }}
+
+{{- define "arc-enterprise.s3CaBundlePath" -}}
+{{- printf "/etc/arc/s3-ca/%s" (include "arc-enterprise.s3CaBundleKey" .) -}}
+{{- end }}
+
+{{- define "arc-enterprise.s3CaBundleColdTier" -}}
+{{- and (eq (include "arc-enterprise.s3CaBundleSet" .) "true") (((.Values.storage | default dict).s3CaBundle | default dict).coldTier | default false) -}}
+{{- end }}
+
+{{/*
+Whether ARC_STORAGE_S3_CA_CERT_FILE is set: an S3 primary (shared mode, s3
+backend) that is external, or any S3 primary when the cold tier takes the
+bundle too. Arc requires the primary and cold keys to name the same file when
+both tiers are S3 (internal/config/s3_ca.go), and the chart always runs the
+bundled SeaweedFS as storage.backend=s3, so with coldTier the primary key is
+set even there (harmless on its plain-HTTP endpoint).
+*/}}
+{{- define "arc-enterprise.s3CaBundlePrimary" -}}
+{{- $primaryS3 := and (eq .Values.storage.mode "shared") (eq (include "arc-enterprise.sharedBackend" .) "s3") -}}
+{{- $external := (.Values.storage.shared | default dict).external | default false -}}
+{{- and (eq (include "arc-enterprise.s3CaBundleSet" .) "true") $primaryS3 (or $external (eq (include "arc-enterprise.s3CaBundleColdTier" .) "true")) -}}
+{{- end }}
+
+{{- define "arc-enterprise.s3CaBundleEnv" -}}
+{{- if eq (include "arc-enterprise.s3CaBundlePrimary" .) "true" }}
+- name: ARC_STORAGE_S3_CA_CERT_FILE
+  value: {{ include "arc-enterprise.s3CaBundlePath" . | quote }}
+{{- end }}
+{{- if eq (include "arc-enterprise.s3CaBundleColdTier" .) "true" }}
+- name: ARC_TIERED_STORAGE_COLD_S3_CA_CERT_FILE
+  value: {{ include "arc-enterprise.s3CaBundlePath" . | quote }}
+{{- end }}
+{{- end }}
+
+{{/*
+Mounted as a single file (subPath), not a directory. DuckDB stores
+ca_cert_file with symlinks resolved, and a Secret/ConfigMap directory mount
+updates by repointing its ..data symlink and deleting the old target: every
+S3 query would then fail until the pod restarts. A subPath file never
+updates; a CA change takes a pod restart, which Arc needs anyway (its S3
+client loads the bundle once).
+*/}}
+{{- define "arc-enterprise.s3CaBundleVolumeMount" -}}
+{{- if eq (include "arc-enterprise.s3CaBundleSet" .) "true" }}
+- name: s3-ca-bundle
+  mountPath: {{ include "arc-enterprise.s3CaBundlePath" . | quote }}
+  subPath: {{ include "arc-enterprise.s3CaBundleKey" . | quote }}
+  readOnly: true
+{{- end }}
+{{- end }}
+
+{{- define "arc-enterprise.s3CaBundleVolume" -}}
+{{- if eq (include "arc-enterprise.s3CaBundleSet" .) "true" }}
+{{- $b := .Values.storage.s3CaBundle -}}
+{{- $key := include "arc-enterprise.s3CaBundleKey" . }}
+- name: s3-ca-bundle
+  {{- if $b.existingSecret }}
+  secret:
+    secretName: {{ $b.existingSecret | quote }}
+  {{- else }}
+  configMap:
+    name: {{ $b.existingConfigMap | quote }}
+  {{- end }}
+    defaultMode: 0444
+    items:
+      # Named so a wrong key fails the mount, not Arc's startup.
+      - key: {{ $key | quote }}
+        path: {{ $key | quote }}
+{{- end }}
+{{- end }}
