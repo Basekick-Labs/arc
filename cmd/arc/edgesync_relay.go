@@ -150,8 +150,8 @@ func startRelayWriteCheck(b storage.Backend, t config.BackupTargetConfig, key, k
 			if errors.As(out.Err, &wc) && wc.Class == storage.ErrClassTransient {
 				ev = lg.Warn()
 			}
-			ev.Err(out.Err).Str("relay", key).
-				Msg("Edge sync relay bucket write check failed: relay passes will fail until this is fixed")
+			ev.Err(out.Err).Str("relay", key).Str("probe_prefix", keyPrefix+storage.WriteCheckRoot+"/").
+				Msg("Edge sync relay bucket write check failed: relay passes will fail until this is fixed, unless this side's IAM policy only leaves out the probe prefix (then grant it there, or set this side's startup_write_check=false)")
 			return
 		}
 		if out.DeleteErr != nil {

@@ -75,10 +75,13 @@ func (m *Manager) TargetWriteChecks() []TargetWriteCheck {
 // CheckTargetWrites runs the write check on the named destination, or on
 // every destination when all is set, concurrently, and returns the results
 // in TargetWriteChecks order. A destination whose check is already running
-// is reported as running and not checked twice. When ctx ends before a check
-// does (shutdown, a client gone), that check records nothing.
+// (the startup check, right after boot) is reported as running and not
+// checked twice. When ctx ends before a check does (shutdown), that check
+// records nothing. An HTTP client going away does not end ctx (fasthttp
+// closes it only at shutdown): the check finishes and records its result.
 func (m *Manager) CheckTargetWrites(ctx context.Context, name string, all bool, body string) ([]TargetWriteCheck, error) {
 	targets := m.configuredTargets()
+	defaultName := targets[0].name
 	if !all {
 		var picked []backupTarget
 		for _, t := range targets {
@@ -91,7 +94,11 @@ func (m *Manager) CheckTargetWrites(ctx context.Context, name string, all bool, 
 		}
 		targets = picked
 	}
-	return m.checkTargets(ctx, targets, body), nil
+	results := m.checkTargets(ctx, targets, body)
+	for i := range results {
+		results[i].Default = results[i].Target == defaultName
+	}
+	return results, nil
 }
 
 // StartupWriteChecks checks every destination not in skip in the
@@ -152,8 +159,8 @@ func (m *Manager) checkTarget(ctx context.Context, t backupTarget, body string) 
 	defer cancel()
 	out := storage.RunWriteCheck(cctx, t.backend, storage.WriteCheckOptions{Body: body})
 	if ctx.Err() != nil {
-		// Shutdown or a client that went away, not the destination: record
-		// and log nothing, or a clean stop would read as a failed check.
+		// Shutdown, not the destination: record and log nothing, or a clean
+		// stop would read as a failed check.
 		return TargetWriteCheck{Target: t.name, Status: WriteCheckNotRun}
 	}
 	now := time.Now().UTC()
@@ -185,8 +192,12 @@ func (m *Manager) checkTarget(ctx context.Context, t backupTarget, body string) 
 		r.Status = WriteCheckOK
 		r.DeleteRefused = out.DeleteErr != nil
 		if out.DeleteErr != nil {
+			optOut := "this target's startup_write_check=false"
+			if t.name == "" {
+				optOut = "storage.startup_write_check=false" // backup.local_path has no per-target key
+			}
 			m.logger.Warn().Err(out.DeleteErr).Str("target", t.name).
-				Msg("Write check of " + t.describe() + ": the probe was written and read back but could not be deleted (a WORM or retention-locked bucket); it stays under " + storage.WriteCheckRoot + "/. Set this target's startup_write_check=false to stop probing it at startup")
+				Msg("Write check of " + t.describe() + ": the probe was written and read back but could not be deleted (a WORM or retention-locked bucket); it stays under " + storage.WriteCheckRoot + "/. Set " + optOut + " to stop probing it at startup")
 		}
 		m.logger.Info().Str("target", t.name).Dur("took", out.Took).
 			Msg("Write check of " + t.describe() + " passed: it takes a write, serves it back and deletes it")

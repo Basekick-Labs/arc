@@ -16,11 +16,14 @@ Such a target used to be found by the first backup or relay pass.
 - **A failure does not refuse to start or block backups.** It is logged at Error (Warn when it is only transient), and the backups or relay passes fail with the same error until it is fixed.
 - **`GET /api/v1/backup/targets`** lists each backup destination with its last check: `ok`, `failed` (with the class and the KMS hint, never the store's own error text), `skipped`, `running` or `not_run`.
 - **`POST /api/v1/backup/targets/check`** re-checks every destination now, or one with `?target=<name>`. It runs without a restart, and alongside a backup. Both routes are admin-only.
+  - A destination whose startup check is still running is reported as `running` rather than checked twice, so a call right after boot can answer `ok: false` for it.
+  - The call can take up to two minutes on a slow store, longer than many reverse proxies wait.
 - **Where the probe goes:**
   - inside the target's own prefix;
   - a spoke's under `<spoke_id>/`, the only part of the relay bucket it writes;
   - the hub's at the bucket root, which its poll skips.
-- **Opting out.** `startup_write_check = false` on a backup target or relay side (`ARC_BACKUP_TARGETS_<NAME>_STARTUP_WRITE_CHECK`, `ARC_EDGE_SYNC_SPOKE_RELAY_STARTUP_WRITE_CHECK`, `ARC_EDGE_SYNC_IMPORT_RELAY_STARTUP_WRITE_CHECK`) skips that destination at startup. This is for a WORM or Object-Lock bucket, where each probe would stay locked. `storage.startup_write_check = false` skips them all.
+- **A policy scoped by key** must allow `s3:PutObject` and `s3:GetObject` on those `_arc_write_check/*` prefixes, and `s3:DeleteObject` and `s3:ListBucket` for cleanup. Otherwise the check reports a failure for a destination whose backups or relay passes would work. Grant it, or turn the check off for that destination.
+- **Opting out.** `startup_write_check = false` on a backup target or relay side (`ARC_BACKUP_TARGETS_<NAME>_STARTUP_WRITE_CHECK`, `ARC_EDGE_SYNC_SPOKE_RELAY_STARTUP_WRITE_CHECK`, `ARC_EDGE_SYNC_IMPORT_RELAY_STARTUP_WRITE_CHECK`) skips that destination at startup. This is for a WORM or Object-Lock bucket, where each probe would stay locked. `storage.startup_write_check = false` skips them all, and is the only switch for `backup.local_path`, which has no per-target key.
 - **Probe names now carry their write time,** and a cleanup leaves probes younger than ten minutes alone. Nodes that share a store no longer delete each other's probe mid-check; this applies to the primary store's check too.
 
 ## Fix: a store Arc cannot write to, such as an SSE-KMS bucket without key permissions, is found at startup ([#2079](https://github.com/Basekick-Labs/arc/issues/2079))

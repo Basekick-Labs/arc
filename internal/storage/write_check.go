@@ -313,7 +313,10 @@ func SweepWriteChecksIn(ctx context.Context, b Backend, keyPrefix string, limit 
 }
 
 // probeWriteTime is the write time a probe's name carries
-// (<unixnano>-<hex>.probe), and whether it carries one.
+// (<unixnano>-<hex>.probe), and whether it carries one. It is the writing
+// node's clock: a probe left by a node whose clock ran ahead looks young
+// until that time passes, and is swept then. At most one tiny object per
+// such start.
 func probeWriteTime(key string) (time.Time, bool) {
 	name := key[strings.LastIndex(key, "/")+1:]
 	ts, _, ok := strings.Cut(name, "-")

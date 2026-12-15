@@ -856,7 +856,8 @@ func (h *BackupHandler) ListTargets(c *fiber.Ctx) error {
 // deletes it, concurrently, and answers 200 with the results whether they
 // passed or not; 404 for a name that is not configured. Not the backup
 // slot: a check runs alongside a backup or restore, one per destination at a
-// time.
+// time. A client that disconnects does not stop it (fasthttp's context ends
+// only at shutdown): the check finishes and its result is recorded.
 // POST /api/v1/backup/targets/check
 func (h *BackupHandler) CheckTargets(c *fiber.Ctx) error {
 	ctx, cancel := context.WithTimeout(c.Context(), 150*time.Second)

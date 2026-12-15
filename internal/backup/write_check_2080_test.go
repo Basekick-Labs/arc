@@ -69,6 +69,9 @@ func TestCheckTargetWritesAll(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := byTarget(rs)
+	if !got["main"].Default || got["audit"].Default {
+		t.Errorf("POST results mark the default wrong: %+v", rs)
+	}
 	if got["main"].Status != WriteCheckOK {
 		t.Errorf("main = %+v, want ok", got["main"])
 	}
