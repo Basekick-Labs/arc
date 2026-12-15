@@ -17,6 +17,7 @@ import (
 	"github.com/basekick-labs/arc/internal/config"
 	"github.com/basekick-labs/arc/internal/reconciliation"
 	"github.com/basekick-labs/arc/internal/storage"
+	"github.com/basekick-labs/arc/internal/testnet"
 	"github.com/rs/zerolog"
 )
 
@@ -239,14 +240,8 @@ func TestPendingRegistrationsElsewhereHoldsOnANodeThatCannotTell(t *testing.T) {
 	}{
 		{"old build", func(t *testing.T, rig *Coordinator) { oldNode(t, rig, "writer-2") }, "writer-2"},
 		{"down", func(t *testing.T, rig *Coordinator) {
-			ln, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			addr := ln.Addr().String()
-			_ = ln.Close()
 			n := NewNode("writer-2", "writer-2", RoleWriter, "test-cluster")
-			n.SetAddresses(addr, "")
+			n.SetAddresses(testnet.RefusedAddr, "") // down; not a released :0 port (#2071)
 			_ = rig.registry.Register(n)
 		}, "writer-2"},
 		{"no journal", func(t *testing.T, rig *Coordinator) {

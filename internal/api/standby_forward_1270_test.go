@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -19,6 +18,7 @@ import (
 	"github.com/basekick-labs/arc/internal/config"
 	"github.com/basekick-labs/arc/internal/ingest"
 	"github.com/basekick-labs/arc/internal/storage"
+	"github.com/basekick-labs/arc/internal/testnet"
 	"github.com/gofiber/fiber/v2"
 	"github.com/rs/zerolog"
 )
@@ -127,9 +127,7 @@ func TestStandbyForwardFailures(t *testing.T) {
 		t.Fatalf("no target: %d", resp.StatusCode)
 	}
 	// Unreachable primary: 503 marked as a refusal (nothing written).
-	l, _ := net.Listen("tcp", "127.0.0.1:0")
-	dead := l.Addr().String()
-	_ = l.Close()
+	dead := testnet.RefusedAddr // not a released :0 port (#2071)
 	app = standbyApp(t, primaryAt(dead), 0)
 	req = httptest.NewRequest("POST", "/api/v1/write/line-protocol", strings.NewReader(lp))
 	req.Header.Set("x-arc-database", "db")

@@ -44,11 +44,13 @@ import (
 	"io"
 	"net"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/basekick-labs/arc/internal/cluster/raft"
 	"github.com/basekick-labs/arc/internal/config"
+	"github.com/basekick-labs/arc/internal/testnet"
 	"github.com/rs/zerolog"
 )
 
@@ -139,41 +141,66 @@ func TestForwardApplyToLeader_UsesCallerDeadline(t *testing.T) {
 	}
 }
 
-// allocFreePort grabs a single free TCP port on 127.0.0.1. Convenience
-// wrapper around allocFreePorts for single-port callers.
+// allocFreePort reserves one loopback port for a Raft node: allocFreePorts
+// for single-port callers.
 func allocFreePort(t *testing.T) string {
 	t.Helper()
 	return allocFreePorts(t, 1)[0]
 }
 
-// allocFreePorts grabs n distinct free TCP ports on 127.0.0.1. Holds
-// every listener open until all n have been allocated, then closes
-// them in a single sweep — this guarantees the kernel hands out a
-// distinct port for each call (a sequential alloc-and-close pattern
-// can occasionally reuse the just-released port on heavily-loaded
-// hosts and produce the same address twice). The races inherent to
-// bind+close-then-rebind remain; this only eliminates the
-// same-test-allocates-the-same-port-twice flake.
+// allocFreePorts reserves n distinct loopback ports for Raft nodes (#2071).
+// Each stays held (bound, not listening: no other test can take it) until a
+// raft test helper started on the address adopts it through raftListenFunc,
+// so the port is never released between allocation and Start. Releasing a
+// reserved port and binding it again later let a parallel test take it.
+//
+// Only an address a raft helper starts on belongs here. A peer that is down
+// is testnet.RefusedAddr: on macOS a held, unadopted reservation drops a
+// connection instead of refusing it. A node restarted on the same address
+// after Stop binds it again (the reservation was consumed by its first
+// Start); that window is inherent to a restart.
 func allocFreePorts(t *testing.T, n int) []string {
 	t.Helper()
-	listeners := make([]net.Listener, n)
 	addrs := make([]string, n)
-	for i := 0; i < n; i++ {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			// Close any listeners we already opened before failing.
-			for j := 0; j < i; j++ {
-				_ = listeners[j].Close()
+	for i := range addrs {
+		r := testnet.Reserve(t)
+		addr := r.Addr()
+		addrs[i] = addr
+		raftReservations.Lock()
+		raftReservations.m[addr] = r
+		raftReservations.Unlock()
+		t.Cleanup(func() {
+			// Only this test's entry: after the port was adopted and freed,
+			// another test may have reserved it again.
+			raftReservations.Lock()
+			if raftReservations.m[addr] == r {
+				delete(raftReservations.m, addr)
 			}
-			t.Fatalf("alloc free port %d/%d: %v", i+1, n, err)
-		}
-		listeners[i] = l
-		addrs[i] = l.Addr().String()
-	}
-	for _, l := range listeners {
-		_ = l.Close()
+			raftReservations.Unlock()
+		})
 	}
 	return addrs
+}
+
+// raftReservations are the ports allocFreePorts holds, by address, until a
+// raft helper adopts one.
+var raftReservations = struct {
+	sync.Mutex
+	m map[string]*testnet.Reservation
+}{m: map[string]*testnet.Reservation{}}
+
+// raftListenFunc is the NodeConfig.ListenFunc of the raft test helpers: the
+// first Start on a reserved address adopts the reservation; any other binds
+// the address (a restart, or an address not from allocFreePorts).
+func raftListenFunc(network, address string) (net.Listener, error) {
+	raftReservations.Lock()
+	r := raftReservations.m[address]
+	delete(raftReservations.m, address)
+	raftReservations.Unlock()
+	if r != nil {
+		return r.Listener()
+	}
+	return net.Listen(network, address)
 }
 
 // startRaftNode constructs and starts a raft.Node bound to the given
@@ -188,6 +215,7 @@ func startRaftNode(t *testing.T, nodeID, bindAddr string, bootstrap bool) *raft.
 		SharedSecret:  "test-cluster-secret-32-bytes-long!",
 		DataDir:       filepath.Join(t.TempDir(), nodeID),
 		BindAddr:      bindAddr,
+		ListenFunc:    raftListenFunc,
 		AdvertiseAddr: bindAddr,
 		Bootstrap:     bootstrap,
 		// Production-default timings, set explicitly so a change to the

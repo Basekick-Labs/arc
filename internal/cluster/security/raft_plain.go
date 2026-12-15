@@ -28,15 +28,35 @@ var (
 	errNotAdvertisable = errors.New("local bind address is not advertisable")
 )
 
+// ListenFunc binds a stream layer's listener: net.Listen when nil (tls.Listen
+// for the TLS layer). Tests pass
+// one that hands over a listener already bound to the address, so the port is
+// held from reservation to serving (#2071).
+type ListenFunc func(network, address string) (net.Listener, error)
+
 // NewPlainTCPStreamLayer binds bindAddr and returns a plaintext stream layer.
 func NewPlainTCPStreamLayer(bindAddr string, advertise net.Addr) (*PlainTCPStreamLayer, error) {
-	list, err := net.Listen("tcp", bindAddr)
+	return NewPlainTCPStreamLayerWith(nil, bindAddr, advertise)
+}
+
+// NewPlainTCPStreamLayerWith is NewPlainTCPStreamLayer binding through listen
+// (net.Listen when nil). The listener must be TCP.
+func NewPlainTCPStreamLayerWith(listen ListenFunc, bindAddr string, advertise net.Addr) (*PlainTCPStreamLayer, error) {
+	if listen == nil {
+		listen = net.Listen
+	}
+	list, err := listen("tcp", bindAddr)
 	if err != nil {
 		return nil, err
 	}
+	tcpList, ok := list.(*net.TCPListener)
+	if !ok {
+		list.Close()
+		return nil, errNotTCP
+	}
 	s := &PlainTCPStreamLayer{
 		advertise: advertise,
-		listener:  list.(*net.TCPListener),
+		listener:  tcpList,
 	}
 	// Mirror raft's newTCPTransport advertise-address validation.
 	addr, ok := s.Addr().(*net.TCPAddr)

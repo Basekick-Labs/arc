@@ -41,6 +41,7 @@ func startRaftNodeInDir(t *testing.T, nodeID, bindAddr, dir string, bootstrap bo
 		SharedSecret:       "test-cluster-secret-32-bytes-long!",
 		DataDir:            dir,
 		BindAddr:           bindAddr,
+		ListenFunc:         raftListenFunc,
 		AdvertiseAddr:      bindAddr,
 		Bootstrap:          bootstrap,
 		ElectionTimeout:    1 * time.Second,

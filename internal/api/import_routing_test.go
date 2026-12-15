@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"io"
 	"mime/multipart"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -21,6 +20,7 @@ import (
 	"github.com/basekick-labs/arc/internal/config"
 	"github.com/basekick-labs/arc/internal/ingest"
 	"github.com/basekick-labs/arc/internal/storage"
+	"github.com/basekick-labs/arc/internal/testnet"
 	"github.com/gofiber/fiber/v2"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
@@ -174,10 +174,7 @@ func TestImportRoutesRejectAlreadyForwardedWrites(t *testing.T) {
 // refusal so the client retries. Not 502.
 func TestImportForwardUnreachableWriterIsRetryable(t *testing.T) {
 	_, _ = captureRefusals(t)
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	dead := "http://" + l.Addr().String()
-	require.NoError(t, l.Close())
+	dead := "http://" + testnet.RefusedAddr // not a released :0 port (#2071)
 
 	handler := NewImportHandler(zerolog.Nop())
 	handler.SetRouter(newImportForwardingRouter(t, dead, cluster.RoleReader, 0))
