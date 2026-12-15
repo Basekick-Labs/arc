@@ -10,6 +10,11 @@ GO-2026-7052 (net/http, mime/multipart, IDNA, HTTP/2 trailers). x/net's
 minimum versions move x/crypto to 0.60.0, and x/sys, x/text, x/sync and x/mod
 one minor version each. `govulncheck ./...` is clean.
 
+The Docker images build on the same Go: the builder image is pinned to
+`golang:1.26.12-bookworm` instead of the floating `golang:1.26-bookworm` tag, and CI
+fails when the Go versions in `go.mod`, the release workflow and the
+Dockerfile differ ([#2076](https://github.com/Basekick-Labs/arc/issues/2076)).
+
 ## New: `s3_ca_cert_file` for backup targets and the edge-sync relay ([#2051](https://github.com/Basekick-Labs/arc/issues/2051))
 
 **Who needs it:** a backup target or an edge-sync relay bucket on an S3-compatible store whose TLS certificate comes from a private CA.
