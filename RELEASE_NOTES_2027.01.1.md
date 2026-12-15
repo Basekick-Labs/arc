@@ -5529,8 +5529,8 @@ compress at level 3 or with gzip. Decoders are also pooled per size limit, so
 a msgpack payload is no longer rejected because a decoder last served an
 endpoint with a smaller limit.
 
-golang.org/x/net is at 0.64 and Go at 1.26.12 (#2073). klauspost/compress 1.20.4 and
-andybalholm/brotli 1.2.7 shipped in 26.09.4.
+Go 1.26.10, klauspost/compress 1.20.4 and andybalholm/brotli 1.2.7 shipped in
+26.09.4; Go and golang.org/x/net move again in #2073 (above).
 
 ## Security: the query API runs read statements only
 
