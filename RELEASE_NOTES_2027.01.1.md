@@ -11,7 +11,7 @@ minimum versions move x/crypto to 0.60.0, and x/sys, x/text, x/sync and x/mod
 one minor version each. `govulncheck ./...` is clean.
 
 The Docker images build on the same Go: the builder image is pinned to
-`golang:1.26.12-bookworm` instead of the floating `golang:1.26` tag, and CI
+`golang:1.26.12-bookworm` instead of the floating `golang:1.26-bookworm` tag, and CI
 fails when the Go versions in `go.mod`, the release workflow and the
 Dockerfile differ ([#2076](https://github.com/Basekick-Labs/arc/issues/2076)).
 

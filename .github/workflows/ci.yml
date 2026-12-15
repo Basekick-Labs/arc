@@ -37,7 +37,9 @@ jobs:
       # (#2076). All three must name the same Go.
       - name: Go version pins match
         run: |
+          # go mod tidy drops the toolchain line when it equals the go line.
           mod=$(awk '$1 == "toolchain" { sub(/^go/, "", $2); print $2 }' go.mod)
+          [ -n "$mod" ] || mod=$(awk '$1 == "go" { print $2 }' go.mod)
           rel=$(grep -oE "go-version: '[0-9.]+'" .github/workflows/release-build.yml | grep -oE '[0-9][0-9.]*' | sort -u)
           img=$(grep -oE '^FROM golang:[0-9.]+' Dockerfile | sed 's/^FROM golang://' | sort -u)
           echo "go.mod toolchain: $mod; release-build.yml: $rel; Dockerfile: $img"
