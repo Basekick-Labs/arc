@@ -107,7 +107,7 @@ func TestDecimalsHeaderCORS1784(t *testing.T) {
 		req.Header.Set("Origin", "https://app.example")
 		req.Header.Set("Access-Control-Request-Method", "POST")
 		req.Header.Set("Access-Control-Request-Headers", header)
-		resp, err := app.Test(req, -1)
+		resp, err := app.Test(req, freshTestMs)
 		require.NoError(t, err)
 		allowed := strings.Split(strings.ToLower(resp.Header.Get("Access-Control-Allow-Headers")), ",")
 		require.Contains(t, allowed, header)
@@ -193,7 +193,7 @@ func (r *freshRig) sendDecimals(t *testing.T, method, path, body string, values 
 	if values != nil {
 		req.Header[http.CanonicalHeaderKey(decimalsHeader)] = values
 	}
-	resp, err := r.app.Test(req, -1)
+	resp, err := r.app.Test(req, freshTestMs)
 	require.NoError(t, err)
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
