@@ -66,6 +66,7 @@ const freshRigTokenID = 1
 
 func newFreshOnRig(t *testing.T, waiter FreshFlushWaiter, edit func(*FreshFlushConfig)) *freshOnRig {
 	t.Helper()
+	ctx := context.Background()
 	logger := zerolog.Nop()
 	metrics.Init(logger)
 	root := t.TempDir()
@@ -93,7 +94,7 @@ func newFreshOnRig(t *testing.T, waiter FreshFlushWaiter, edit func(*FreshFlushC
 	t.Cleanup(func() { buffer.Close() })
 	r := &freshOnRig{buf: buffer}
 	r.write(t, "sample", "cpu", time.Now(), "stored")
-	require.NoError(t, buffer.FlushAllAndWait(freshTestCtx(t)))
+	require.NoError(t, buffer.FlushAllAndWait(ctx))
 	r.write(t, "sample", "fresh", time.Now(), "buffered")
 
 	duck, err := database.New(&database.Config{MemoryLimit: "256MB", ThreadCount: 2, MaxConnections: 4, LocalStorageRoot: dataDir}, logger)
@@ -168,28 +169,23 @@ func (r *freshOnRig) count(t *testing.T, path, sql, db string, fresh bool) (int6
 	return resp.Data[0][0], a
 }
 
-// A row acknowledged before a fresh query is in its answer: a measurement
-// never flushed before, after a plain query warmed the caches, in hours
-// other than the current one, by header database and by db.table, in
-// MessagePack, with file-time pruning on (the default) and off.
-// freshTestTimeout bounds every wait in the fresh-flush tests (#2072): a
-// request, a flush, a shutdown. Without it, a failed assertion that leaves a
-// request or flush blocked turns into a hang of the whole package until
-// go test's own timeout, which hides which test failed and costs the run.
-// Generous: these waits take a second or two, even under -race.
-const freshTestTimeout = 30 * time.Second
+// freshTestTimeout bounds every request and the shutdown in the fresh-flush
+// tests (#2072): a failed assertion that leaves a request blocked otherwise
+// hangs the whole package until go test's own timeout, which hides which test
+// failed and costs the run. It is above freshFlushBudget (30 s), so a slow
+// flush is reported by the server's own 504 timeout answer rather than by the
+// generic "test: timeout error". A request takes a few seconds even under
+// -race. (A timed-out request's handler keeps running in fiber's goroutine;
+// the first failure reported is the real one.)
+const freshTestTimeout = 60 * time.Second
 
 // freshTestMs is freshTestTimeout for fiber's App.Test, which takes ms.
 const freshTestMs = int(freshTestTimeout / time.Millisecond)
 
-// freshTestCtx is a context that ends after freshTestTimeout, or with t.
-func freshTestCtx(t *testing.T) context.Context {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), freshTestTimeout)
-	t.Cleanup(cancel)
-	return ctx
-}
-
+// A row acknowledged before a fresh query is in its answer: a measurement
+// never flushed before, after a plain query warmed the caches, in hours
+// other than the current one, by header database and by db.table, in
+// MessagePack, with file-time pruning on (the default) and off.
 func TestFreshFlush_ReturnsRowsAcknowledgedBefore(t *testing.T) {
 	for _, pruning := range []bool{true, false} {
 		t.Run(fmt.Sprintf("file_time_pruning=%v", pruning), func(t *testing.T) {
@@ -230,7 +226,7 @@ func TestFreshFlush_ReturnsRowsAcknowledgedBefore(t *testing.T) {
 			// that hour's files when the SQL is built, so the SQL must be
 			// built after the flush.
 			r.write(t, "sample", "live", time.Now(), "a")
-			require.NoError(t, r.buf.FlushAllAndWait(freshTestCtx(t)))
+			require.NoError(t, r.buf.FlushAllAndWait(context.Background()))
 			recent := "SELECT count(*) FROM live WHERE time >= '" + time.Now().Add(-10*time.Minute).UTC().Format("2006-01-02 15:04:05") + "'"
 			n, _ = r.count(t, q, recent, "sample", false)
 			require.Equal(t, int64(1), n)
@@ -243,7 +239,7 @@ func TestFreshFlush_ReturnsRowsAcknowledgedBefore(t *testing.T) {
 			hour := now.Add(-5 * time.Hour).Truncate(time.Hour)
 			narrow := "SELECT count(*) FROM gap WHERE time >= '" + hour.UTC().Format("2006-01-02 15:04:05") + "' AND time < '" + hour.Add(time.Hour).UTC().Format("2006-01-02 15:04:05") + "'"
 			r.write(t, "sample", "gap", now, "a")
-			require.NoError(t, r.buf.FlushAllAndWait(freshTestCtx(t)))
+			require.NoError(t, r.buf.FlushAllAndWait(context.Background()))
 			n, _ = r.count(t, q, narrow, "sample", false)
 			require.Equal(t, int64(0), n)
 			r.write(t, "sample", "gap", hour.Add(30*time.Minute), "b")
@@ -571,7 +567,15 @@ func TestFreshFlush_OneDisconnectCountedOnce(t *testing.T) {
 				t.Cleanup(func() { freshAfterWaitHook = nil })
 			}
 			go func() { _ = r.app.Listener(ln) }() // after the swaps: the go statement orders them
-			t.Cleanup(func() { _ = r.app.ShutdownWithTimeout(freshTestTimeout) })
+			t.Cleanup(func() {
+				if err := r.app.ShutdownWithTimeout(freshTestTimeout); err != nil {
+					t.Errorf("server shutdown did not finish within %s: %v", freshTestTimeout, err)
+				}
+			})
+			// Registered after the shutdown, so it runs first: a failure before
+			// the test closed the connection would otherwise leave the query
+			// running and the shutdown waiting for it.
+			t.Cleanup(func() { _ = conn.Close() })
 
 			before := queryMetricInt(t, "query_client_disconnects_sql_json_total")
 			// Long enough to be cancelled by the disconnect, not to finish.

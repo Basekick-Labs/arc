@@ -58,7 +58,7 @@ func newFreshRig(t *testing.T) *freshRig {
 		}, 1))
 	}
 	row("cpu")
-	require.NoError(t, buffer.FlushAllAndWait(freshTestCtx(t)))
+	require.NoError(t, buffer.FlushAllAndWait(ctx))
 	row("fresh") // stays buffered: no request below may flush it
 
 	duck, err := database.New(&database.Config{MemoryLimit: "256MB", ThreadCount: 2, MaxConnections: 4, LocalStorageRoot: dataDir}, logger)
