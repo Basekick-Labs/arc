@@ -2,6 +2,29 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Fix: a store Arc cannot write to, such as an SSE-KMS bucket without key permissions, is found at startup ([#2079](https://github.com/Basekick-Labs/arc/issues/2079))
+
+**Who is affected:** deployments whose credentials can reach the store but cannot write to it or read back from it. The case that prompted this is an S3 bucket encrypted by default with SSE-KMS, where Arc's IAM principal has `s3:*` but not `kms:GenerateDataKey` and `kms:Decrypt` on the bucket's key. It also covers a bucket policy that denies writes, GCS with CMEK, and a read-only local volume.
+
+Arc used to start healthy in these cases and acknowledge writes with 204. Every flush then failed with 403, and the rows were lost unless the WAL was on. Queries failed with an HTTP 403 that named neither KMS nor what to grant.
+
+Now:
+- **At startup,** every node that writes checks the primary store: Arc writes a small object under `_arc_write_check/`, reads it back and deletes it, and refuses to start when the write or the read fails. The log names the step that failed and, for an SSE-KMS denial, the missing `kms:` action and what to grant.
+  - Transient errors (timeouts, 5xx, throttling) are retried a few times first.
+  - A missing bucket is refused at once.
+  - A full local volume, and a delete the store refuses (WORM, Object Lock, retention), only log a warning.
+  - Cluster readers on a shared object store skip the check, because they never write there.
+- **The cold tier gets the same check.** On a failure Arc starts anyway, migration to cold is off, files stay hot, and Arc logs an Error naming what to grant. A manual migration to cold answers 503.
+- **S3 errors** that are an SSE-KMS denial now say which `kms:` action is missing, on writes, multipart uploads, copies and reads.
+- **A query** that the object store refuses with HTTP 403 ends with a hint: check Arc's credentials, the bucket policy and, if the bucket uses SSE-KMS, `kms:Decrypt` on its key.
+- `storage.startup_write_check` (default `true`) turns the check off.
+
+## Upgrade note: Arc refuses to start when its primary store will not take a write ([#2079](https://github.com/Basekick-Labs/arc/issues/2079))
+
+- **Credentials that cannot write.** A node that writes, and whose credentials cannot write to or read back from the primary store, now fails at startup instead of starting and losing writes. That includes a standalone node deliberately given read-only credentials. Set `storage.startup_write_check = false` for such a node.
+- **A bucket that does not exist** is now refused at startup by stores that do not create a bucket on first write. Stores that do create one (SeaweedFS, MinIO) still create it, now during the check.
+- **External Iceberg readers** of an SSE-KMS bucket also need `kms:Decrypt` on its key.
+
 ## Security: Go 1.26.12 and golang.org/x/net 0.64 ([#2073](https://github.com/Basekick-Labs/arc/issues/2073))
 
 Arc builds with Go 1.26.12 and golang.org/x/net 0.64.0. Together they fix

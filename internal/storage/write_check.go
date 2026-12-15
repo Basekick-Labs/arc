@@ -1,0 +1,262 @@
+package storage
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net"
+	"net/http"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
+)
+
+// WriteCheckRoot is the reserved top-level directory of the startup write
+// check (#2079): a store Arc cannot write to, or cannot read back what it
+// wrote (an SSE-KMS bucket whose key Arc's principal may not use), is found
+// at boot instead of at the first flush. Reserved like every "_" root
+// (IsReservedRootDir), so no walker reads it as a database.
+const WriteCheckRoot = "_arc_write_check"
+
+// writeCheckSuffix keeps the probe out of the walkers that filter by suffix
+// rather than by root (backup keeps ".parquet" and "/metadata/" keys, edge
+// sync ".parquet").
+const writeCheckSuffix = ".probe"
+
+// ErrClass is how a storage error should be treated by a check that must not
+// read error text (#1238): by status code and error type only.
+type ErrClass int
+
+const (
+	ErrClassOther        ErrClass = iota // refuse: nothing says a retry would help
+	ErrClassPermission                   // 401/403, EACCES, EROFS
+	ErrClassMissingStore                 // the bucket or container does not exist
+	ErrClassTransient                    // 408, 429, 5xx, a network timeout or reset
+	ErrClassNoSpace                      // a full local volume
+)
+
+func (c ErrClass) String() string {
+	switch c {
+	case ErrClassPermission:
+		return "permission denied"
+	case ErrClassMissingStore:
+		return "bucket or container does not exist"
+	case ErrClassTransient:
+		return "transient"
+	case ErrClassNoSpace:
+		return "no space left"
+	}
+	return "error"
+}
+
+// gcsStatusCode is the HTTP status of a GCS JSON API error, or 0. Set by the
+// GCS backend's file, which is not built under fips.
+var gcsStatusCode = func(error) int { return 0 }
+
+// ClassifyErr sorts a storage error by type, never by its text.
+func ClassifyErr(err error) ErrClass {
+	if err == nil {
+		return ErrClassOther
+	}
+	if IsStoreNotFound(err) || isNoSuchBucketError(err) || isAzureContainerNotFoundError(err) {
+		return ErrClassMissingStore
+	}
+	if errors.Is(err, syscall.ENOSPC) {
+		return ErrClassNoSpace
+	}
+	if errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.EROFS) {
+		return ErrClassPermission
+	}
+	switch code := storageHTTPStatus(err); {
+	case code == http.StatusUnauthorized, code == http.StatusForbidden:
+		return ErrClassPermission
+	case code == http.StatusRequestTimeout, code == http.StatusTooManyRequests, code >= 500:
+		return ErrClassTransient
+	case code != 0:
+		return ErrClassOther
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE) || errors.Is(err, net.ErrClosed) {
+		return ErrClassTransient
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return ErrClassTransient
+	}
+	return ErrClassOther
+}
+
+// storageHTTPStatus is the HTTP status an object store answered with, or 0.
+func storageHTTPStatus(err error) int {
+	var re *smithyhttp.ResponseError
+	if errors.As(err, &re) {
+		return re.HTTPStatusCode()
+	}
+	var ae *azcore.ResponseError
+	if errors.As(err, &ae) {
+		return ae.StatusCode
+	}
+	return gcsStatusCode(err)
+}
+
+// KMSPermissionHint names what an S3 AccessDenied caused by the bucket's
+// SSE-KMS key is missing, or "" when the error is not one (#2079). It reads
+// the API error's own message, which AWS fills with the denied action
+// ("not authorized to perform: kms:GenerateDataKey ..."), not err.Error(),
+// which carries the request URL. Wording only: the caller returns the error
+// as before.
+func KMSPermissionHint(err error) string {
+	var apiErr smithy.APIError
+	if !errors.As(err, &apiErr) {
+		return ""
+	}
+	code, msg := apiErr.ErrorCode(), apiErr.ErrorMessage()
+	if strings.HasPrefix(code, "KMS.") {
+		return "the bucket's SSE-KMS key cannot be used (" + code + "): check that the key exists, is enabled, and that Arc's IAM principal may use it"
+	}
+	if code != "AccessDenied" {
+		return ""
+	}
+	for _, action := range []string{"kms:GenerateDataKey", "kms:Decrypt", "kms:Encrypt"} {
+		if strings.Contains(msg, action) {
+			return "the bucket encrypts with SSE-KMS and Arc's IAM principal lacks " + action +
+				" on its key: grant kms:GenerateDataKey and kms:Decrypt on the bucket's KMS key"
+		}
+	}
+	return ""
+}
+
+// WriteCheckError is a failed startup write check: which step failed, how
+// the error classifies, and the error itself.
+type WriteCheckError struct {
+	Op    string // "write", "read", "compare"
+	Class ErrClass
+	Err   error
+}
+
+func (e *WriteCheckError) Error() string {
+	msg := fmt.Sprintf("storage write check: %s failed (%s): %v", e.Op, e.Class, e.Err)
+	if hint := KMSPermissionHint(e.Err); hint != "" {
+		msg += "; " + hint
+	}
+	return msg
+}
+
+func (e *WriteCheckError) Unwrap() error { return e.Err }
+
+// WriteCheckOptions tunes CheckWriteAccess; zero values take the defaults.
+type WriteCheckOptions struct {
+	Tries          int           // attempts while failures are transient (default 5)
+	AttemptTimeout time.Duration // per step (default 10s)
+	Backoff        func(try int) time.Duration
+	Body           string // recorded in the probe, e.g. the node id
+}
+
+// CheckWriteAccess writes a small object under WriteCheckRoot, reads it back
+// and deletes it, so a store Arc cannot write to or read from is found before
+// anything is acknowledged (#2079). Transient failures are retried; a
+// permission error, a missing bucket or anything unclassified returns at
+// once. A failed delete is not an error: a WORM bucket refuses deletes on
+// purpose, and the leftover is tiny and reserved; deleteErr reports it. A
+// full local volume returns ErrClassNoSpace for the caller to tolerate.
+func CheckWriteAccess(ctx context.Context, b Backend, opts WriteCheckOptions) (deleteErr error, err error) {
+	if opts.Tries <= 0 {
+		opts.Tries = 5
+	}
+	if opts.AttemptTimeout <= 0 {
+		opts.AttemptTimeout = 10 * time.Second
+	}
+	if opts.Backoff == nil {
+		opts.Backoff = func(try int) time.Duration { return time.Duration(try) * time.Second }
+	}
+	var last *WriteCheckError
+	for try := 0; try < opts.Tries; try++ {
+		if try > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, last
+			case <-time.After(opts.Backoff(try)):
+			}
+		}
+		del, wcErr := writeCheckOnce(ctx, b, opts)
+		if wcErr == nil {
+			return del, nil
+		}
+		last = wcErr
+		if wcErr.Class != ErrClassTransient {
+			return nil, wcErr
+		}
+	}
+	return nil, last
+}
+
+func writeCheckOnce(ctx context.Context, b Backend, opts WriteCheckOptions) (deleteErr error, _ *WriteCheckError) {
+	var rnd [8]byte
+	_, _ = rand.Read(rnd[:])
+	key := WriteCheckRoot + "/" + hex.EncodeToString(rnd[:]) + writeCheckSuffix
+	body := []byte("arc startup write check " + time.Now().UTC().Format(time.RFC3339Nano) + " " + opts.Body + "\n")
+
+	step := func(op string, fn func(context.Context) error) *WriteCheckError {
+		sctx, cancel := context.WithTimeout(ctx, opts.AttemptTimeout)
+		defer cancel()
+		if err := fn(sctx); err != nil {
+			return &WriteCheckError{Op: op, Class: ClassifyErr(err), Err: err}
+		}
+		return nil
+	}
+	if e := step("write", func(c context.Context) error { return b.Write(c, key, body) }); e != nil {
+		return nil, e
+	}
+	var got []byte
+	if e := step("read", func(c context.Context) (err error) { got, err = b.Read(c, key); return err }); e != nil {
+		if IsNotFound(e.Err) {
+			// An eventually consistent clone may not serve it yet.
+			e.Class = ErrClassTransient
+		}
+		cleanupWriteCheck(ctx, b, key, opts.AttemptTimeout)
+		return nil, e
+	}
+	if !bytes.Equal(got, body) {
+		cleanupWriteCheck(ctx, b, key, opts.AttemptTimeout)
+		return nil, &WriteCheckError{Op: "compare", Class: ErrClassOther,
+			Err: fmt.Errorf("read back %d bytes that differ from the %d written", len(got), len(body))}
+	}
+	return cleanupWriteCheck(ctx, b, key, opts.AttemptTimeout), nil
+}
+
+func cleanupWriteCheck(ctx context.Context, b Backend, key string, timeout time.Duration) error {
+	dctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return b.Delete(dctx, key)
+}
+
+// SweepWriteChecks deletes probe objects earlier checks left behind (a crash
+// between write and delete, or a store that refused a delete then and allows
+// it now). Best effort: errors are returned for logging only.
+func SweepWriteChecks(ctx context.Context, b Backend) (int, error) {
+	keys, err := b.List(ctx, WriteCheckRoot+"/")
+	if err != nil {
+		return 0, err
+	}
+	removed := 0
+	var errs []error
+	for _, k := range keys {
+		if !strings.HasSuffix(k, writeCheckSuffix) {
+			continue
+		}
+		if err := b.Delete(ctx, k); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		removed++
+	}
+	return removed, errors.Join(errs...)
+}

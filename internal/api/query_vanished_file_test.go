@@ -359,3 +359,26 @@ func TestUnderRoot(t *testing.T) {
 		require.Equal(t, c.want, underRoot(c.path, c.root), "root %q path %q", c.root, c.path)
 	}
 }
+
+// #2079: a query the object store refused (HTTP 403) tells the client what
+// to check; a 404 or another HTTP status does not get that hint.
+func TestObjectStoreDeniedHint(t *testing.T) {
+	denied := fmt.Errorf("arrow query failed: %w", &duckdb.Error{Type: duckdb.ErrorTypeHTTP,
+		Msg: "HTTP Error: HTTP GET error reading 's3://b/db/m/f.parquet' in region 'us-east-2' (HTTP 403 Forbidden)"})
+	if !objectStoreDenied(denied) {
+		t.Fatal("a DuckDB 403 was not recognised")
+	}
+	text := clientErrText(zerolog.Nop(), denied)
+	if !strings.Contains(text, "kms:Decrypt") || strings.Contains(text, "s3://b/") {
+		t.Fatalf("client text = %q, want the hint and no storage path", text)
+	}
+	for _, other := range []error{
+		&duckdb.Error{Type: duckdb.ErrorTypeHTTP, Msg: "HTTP Error: HTTP GET error reading 's3://b/x' in region 'r' (HTTP 404 Not Found)"},
+		&duckdb.Error{Type: duckdb.ErrorTypeIO, Msg: "IO Error: (HTTP 403 Forbidden)"},
+		errors.New("HTTP Error: HTTP GET error reading 'x' (HTTP 403 Forbidden)"),
+	} {
+		if objectStoreDenied(other) {
+			t.Errorf("hint given for %v", other)
+		}
+	}
+}

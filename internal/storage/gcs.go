@@ -290,6 +290,8 @@ func gcsTransient(err error) bool {
 	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
+func init() { gcsStatusCode = gcsHTTPCode }
+
 // gcsHTTPCode is the HTTP status of a JSON API error, or 0.
 func gcsHTTPCode(err error) int {
 	var gerr *googleapi.Error

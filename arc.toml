@@ -97,6 +97,15 @@ backend = "local"           # "local", "s3", "azure" or "gcs"
 # refused as itself.
 local_path = "./data/arc"
 
+# At startup, every node that writes checks that the store takes a write,
+# serves it back and deletes it (a small object under _arc_write_check/), and
+# refuses to start when it does not: a bucket whose SSE-KMS key Arc may not
+# use, a policy that denies writes, a read-only volume (#2079). The cold tier
+# gets the same check; a failure there turns migration to cold off instead.
+# false skips the check, for a deliberately read-only node or a store that
+# must not see a probe object.
+startup_write_check = true
+
 # S3/MinIO (when backend = "s3")
 #
 # NOTE: the values below are the MinIO/local-dev defaults. For real AWS S3 set

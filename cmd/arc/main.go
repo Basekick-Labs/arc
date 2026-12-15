@@ -1170,6 +1170,20 @@ func main() {
 		log.Fatal().Err(seedErr).Msg("Could not read the re-home job journal")
 	}
 
+	// #2079: before anything writes (WAL replay, MQTT, compaction, the Raft
+	// join all come later), check the store takes a write and serves it
+	// back. An SSE-KMS bucket whose key Arc's principal may not use passes
+	// HeadBucket and the journal LIST above, then refuses every flush.
+	primaryWriteChecked := false
+	if why := primaryWriteCheckSkip(cfg, storageBackend, licenseClient); why != "" {
+		log.Info().Str("reason", why).Msg("Startup write check skipped for the primary store")
+	} else {
+		if err := runStartupWriteCheck(storageBackend, cfg, "hot", log.Logger); err != nil {
+			log.Fatal().Err(err).Msg("Startup write check failed on the primary store. " + writeCheckFatalHint)
+		}
+		primaryWriteChecked = true
+	}
+
 	// #1626: a database named after a subdirectory Iceberg warehouse would
 	// write inside it. Set before any writer starts (MQTT subscriptions start
 	// below, long before the Iceberg block), from the same warehouse URI the
@@ -2939,6 +2953,13 @@ func main() {
 		nodeRole = clusterCoordinator.GetRole()
 	}
 	nodeCapabilities := nodeRole.GetCapabilities()
+	// A reader skipped the startup write check above; if it ingests after all
+	// (its cluster did not start, so it runs standalone), check now (#2079).
+	if !primaryWriteChecked && nodeCapabilities.CanIngest && cfg.Storage.StartupWriteCheck && storageBackend != nil {
+		if err := runStartupWriteCheck(storageBackend, cfg, "hot", log.Logger); err != nil {
+			log.Fatal().Err(err).Msg("Startup write check failed on the primary store. " + writeCheckFatalHint)
+		}
+	}
 
 	// Log node role and capabilities (useful for debugging cluster deployments)
 	if nodeRole != cluster.RoleStandalone {
@@ -6080,6 +6101,20 @@ func main() {
 					// wiring is further down, with the handlers.
 					if clusterCoordinator != nil {
 						clusterCoordinator.SetTierRecorder(tieringManager)
+					}
+
+					// #2079: the cold store gets the same startup write check
+					// as the primary, on the nodes that can migrate to it. A
+					// failure does not stop Arc (migration copies before it
+					// releases the hot copy, so nothing is lost by a refused
+					// cold write); it turns migration to cold off, because a
+					// store that takes writes but will not serve them back
+					// (SSE-KMS without kms:Decrypt) would strand what moved.
+					if cfg.Storage.StartupWriteCheck && coldBackend != nil && nodeCapabilities.CanIngest {
+						if err := runStartupWriteCheck(coldBackend, cfg, "cold", log.Logger); err != nil {
+							tieringManager.BlockColdWrites(err.Error())
+							log.Error().Err(err).Msg("Startup write check failed on the cold tier: migration to cold is off on this node and files stay hot. Fix the cold store's permissions (for an SSE-KMS bucket: kms:GenerateDataKey and kms:Decrypt on its key) and restart, or set storage.startup_write_check=false to migrate without the check")
+						}
 					}
 
 					// Start tiering manager
