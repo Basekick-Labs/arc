@@ -1176,7 +1176,12 @@ func main() {
 	// HeadBucket and the journal LIST above, then refuses every flush.
 	primaryWriteChecked := false
 	if why := primaryWriteCheckSkip(cfg, storageBackend, licenseClient); why != "" {
-		log.Info().Str("reason", why).Msg("Startup write check skipped for the primary store")
+		ev := log.Info()
+		if !cfg.Storage.StartupWriteCheck {
+			// The operator turned it off: say what that gives up.
+			ev = log.Warn()
+		}
+		ev.Str("reason", why).Msg("Startup write check skipped for the primary store; a store that refuses writes will be found at the first flush")
 	} else {
 		if err := runStartupWriteCheck(storageBackend, cfg, "hot", log.Logger); err != nil {
 			log.Fatal().Err(err).Msg("Startup write check failed on the primary store. " + writeCheckFatalHint)
