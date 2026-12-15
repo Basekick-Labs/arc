@@ -2,6 +2,30 @@
 
 > **Status:** Planned — January 2027 release.
 
+## New: backup destinations and the edge-sync relay bucket get a write check ([#2080](https://github.com/Basekick-Labs/arc/issues/2080))
+
+**Who is affected:** deployments with a backup target, or an edge-sync relay bucket, that Arc can reach but not write to or read back from. The usual case is a bucket encrypted by default with SSE-KMS whose key Arc's principal may not use. It also covers a policy that denies writes, and an unwritable local backup directory.
+
+Such a target used to be found by the first backup or relay pass.
+
+**The check:** the same one the primary store and the cold tier got in [#2079](https://github.com/Basekick-Labs/arc/issues/2079). Arc writes a small object under `_arc_write_check/`, reads it back and deletes it, and names the missing `kms:` action on an SSE-KMS denial.
+- **Which destinations:**
+  - every backup target, or `backup.local_path` when none is configured;
+  - each enabled relay side.
+- **When and where:** in the background, at startup, so a slow or unreachable bucket does not hold up the boot. On a cluster, only writers check; readers and compactors run neither backups nor scheduled relay passes.
+- **A failure does not refuse to start or block backups.** It is logged at Error (Warn when it is only transient), and the backups or relay passes fail with the same error until it is fixed.
+- **`GET /api/v1/backup/targets`** lists each backup destination with its last check: `ok`, `failed` (with the class and the KMS hint, never the store's own error text), `skipped`, `running` or `not_run`.
+- **`POST /api/v1/backup/targets/check`** re-checks every destination now, or one with `?target=<name>`. It runs without a restart, and alongside a backup. Both routes are admin-only.
+  - A destination whose startup check is still running is reported as `running` rather than checked twice, so a call right after boot can answer `ok: false` for it.
+  - The call can take up to two minutes on a slow store, longer than many reverse proxies wait.
+- **Where the probe goes:**
+  - inside the target's own prefix;
+  - a spoke's under `<s3_prefix><spoke_id>/`, the only part of the relay bucket it writes;
+  - the hub's at the relay root (`<s3_prefix>`), which its poll skips.
+- **A policy scoped by key** must allow `s3:PutObject` and `s3:GetObject` on those `_arc_write_check/*` prefixes. Otherwise the check reports a failure for a destination whose backups or relay passes would work: grant them, or turn the check off for that destination. Without `s3:DeleteObject` and `s3:ListBucket` there, the check still passes and Arc only warns that it cannot clean up the probe objects.
+- **Opting out.** `startup_write_check = false` on a backup target or relay side (`ARC_BACKUP_TARGETS_<NAME>_STARTUP_WRITE_CHECK`, `ARC_EDGE_SYNC_SPOKE_RELAY_STARTUP_WRITE_CHECK`, `ARC_EDGE_SYNC_IMPORT_RELAY_STARTUP_WRITE_CHECK`) skips that destination at startup. This is for a WORM or Object-Lock bucket, where each probe would stay locked. `storage.startup_write_check = false` skips them all, and is the only switch for `backup.local_path`, which has no per-target key.
+- **Probe names now carry their write time,** and a cleanup leaves probes younger than ten minutes alone. Nodes that share a store no longer delete each other's probe mid-check; this applies to the primary store's check too.
+
 ## Fix: a store Arc cannot write to, such as an SSE-KMS bucket without key permissions, is found at startup ([#2079](https://github.com/Basekick-Labs/arc/issues/2079))
 
 **Who is affected:** deployments whose credentials can reach the store but cannot write to it or read back from it. The case that prompted this is an S3 bucket encrypted by default with SSE-KMS, where Arc's IAM principal has `s3:*` but not `kms:GenerateDataKey` and `kms:Decrypt` on the bucket's key. It also covers a bucket policy that denies writes, GCS with CMEK, and a read-only local volume.
@@ -21,7 +45,7 @@ Now:
   - A cold store that is only unreachable at boot (timeouts, 5xx) does not block anything: as before, cycles fail until it answers.
 - **S3 errors** that are an SSE-KMS denial now say which `kms:` action is missing, on writes, multipart uploads, copies and reads.
 - **A query on S3 or GCS** that the object store refuses with HTTP 403 ends with a hint: check Arc's credentials, the bucket policy and, if the bucket uses SSE-KMS, `kms:Decrypt` on its key. An Azure query error does not carry the hint, because DuckDB reports it differently.
-- `storage.startup_write_check` (default `true`) turns the check off.
+- `storage.startup_write_check` (default `true`) turns the check off, and with it the backup and relay destination checks ([#2080](https://github.com/Basekick-Labs/arc/issues/2080), above).
 
 ## Upgrade note: Arc refuses to start when its primary store will not take a write ([#2079](https://github.com/Basekick-Labs/arc/issues/2079))
 
