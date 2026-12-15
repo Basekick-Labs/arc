@@ -573,14 +573,28 @@ func TestOutboxAcksAreDurable(t *testing.T) {
 	r.HandOff(m, &fakeOutboxStorage{sizes: map[string]int64{outPathA: 10}}, "writer-1")
 	waitOutbox(t, "registered", func() bool { return r.Pending() == 0 })
 
-	mu.Lock()
-	defer mu.Unlock()
-	for _, snap := range syncedSnapshots {
-		if strings.Contains(snap, `"op":"ack"`) && strings.Contains(snap, outPathA) {
-			return
+	// Pending() reaches 0 before the ack is appended and synced: the flush
+	// fsyncs it afterwards, so wait for that fsync rather than for Pending
+	// (#2075).
+	ackSynced := func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, snap := range syncedSnapshots {
+			if strings.Contains(snap, `"op":"ack"`) && strings.Contains(snap, outPathA) {
+				return true
+			}
 		}
+		return false
 	}
-	t.Fatalf("no fsync covered the ack before the journal was emptied: %q", syncedSnapshots)
+	deadline := time.Now().Add(5 * time.Second)
+	for !ackSynced() {
+		if time.Now().After(deadline) {
+			mu.Lock()
+			defer mu.Unlock()
+			t.Fatalf("no fsync covered the ack before the journal was emptied: %q", syncedSnapshots)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 // One fsync per flush, however many files the flush registered.
