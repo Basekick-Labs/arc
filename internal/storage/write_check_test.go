@@ -15,6 +15,7 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
+	sqlutil "github.com/basekick-labs/arc/internal/sql"
 	"github.com/rs/zerolog"
 )
 
@@ -279,5 +280,23 @@ func TestCheckWriteAccessReadNotFoundIsRetried(t *testing.T) {
 	b.readErrs = []error{fmt.Errorf("%w: probe", ErrObjectNotFound)}
 	if _, err := CheckWriteAccess(context.Background(), b, fastOpts); err != nil {
 		t.Fatalf("a read-back not-found that clears failed the check: %v", err)
+	}
+}
+
+// The hint must survive the log sanitiser, which redacts quoted spans it
+// takes for storage paths: an apostrophe pair in the wording ("Arc's ...
+// bucket's") was eaten in a live run (#2079). And it must appear once.
+func TestKMSHintSurvivesLogSanitiser(t *testing.T) {
+	kms := s3DenyBackend(t, "User: arn:aws:iam::1:user/arc is not authorized to perform: kms:GenerateDataKey on resource: arn:aws:kms:us-east-2:1:key/x")
+	_, err := CheckWriteAccess(context.Background(), kms, fastOpts)
+	if err == nil {
+		t.Fatal("the check passed against a store that denies writes")
+	}
+	clean := sqlutil.SanitizeErrText(err.Error())
+	if !strings.Contains(clean, "lacks kms:GenerateDataKey on its key: grant kms:GenerateDataKey and kms:Decrypt on the KMS key of the bucket") {
+		t.Fatalf("hint lost by the sanitiser: %s", clean)
+	}
+	if n := strings.Count(err.Error(), "the bucket encrypts with SSE-KMS"); n != 1 {
+		t.Fatalf("hint appears %d times, want 1: %s", n, err)
 	}
 }

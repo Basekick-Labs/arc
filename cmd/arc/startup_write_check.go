@@ -73,4 +73,4 @@ func runStartupWriteCheck(backend storage.Backend, cfg *config.Config, tier stri
 }
 
 // writeCheckFatalHint is the end of the Fatal line for a failed primary check.
-const writeCheckFatalHint = "Arc refuses to start rather than acknowledge writes it cannot store. Fix the store's permissions (for an SSE-KMS bucket: kms:GenerateDataKey and kms:Decrypt on its key), or set storage.startup_write_check=false to start without the check"
+const writeCheckFatalHint = "Arc refuses to start rather than acknowledge writes it cannot store. Fix the permissions on the store (for an SSE-KMS bucket: kms:GenerateDataKey and kms:Decrypt on its key), or set storage.startup_write_check=false to start without the check"

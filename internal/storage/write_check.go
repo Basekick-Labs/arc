@@ -120,15 +120,15 @@ func KMSPermissionHint(err error) string {
 	}
 	code, msg := apiErr.ErrorCode(), apiErr.ErrorMessage()
 	if strings.HasPrefix(code, "KMS.") {
-		return "the bucket's SSE-KMS key cannot be used (" + code + "): check that the key exists, is enabled, and that Arc's IAM principal may use it"
+		return "the SSE-KMS key of the bucket cannot be used (" + code + "): check that the key exists, is enabled, and that the IAM principal Arc uses may use it"
 	}
 	if code != "AccessDenied" {
 		return ""
 	}
 	for _, action := range []string{"kms:GenerateDataKey", "kms:Decrypt", "kms:Encrypt"} {
 		if strings.Contains(msg, action) {
-			return "the bucket encrypts with SSE-KMS and Arc's IAM principal lacks " + action +
-				" on its key: grant kms:GenerateDataKey and kms:Decrypt on the bucket's KMS key"
+			return "the bucket encrypts with SSE-KMS and the IAM principal Arc uses lacks " + action +
+				" on its key: grant kms:GenerateDataKey and kms:Decrypt on the KMS key of the bucket"
 		}
 	}
 	return ""
@@ -144,7 +144,10 @@ type WriteCheckError struct {
 
 func (e *WriteCheckError) Error() string {
 	msg := fmt.Sprintf("storage write check: %s failed (%s): %v", e.Op, e.Class, e.Err)
-	if hint := KMSPermissionHint(e.Err); hint != "" {
+	// The S3 backend adds the hint itself (withKMSHint); add it only for an
+	// error that did not come through there.
+	var hinted *hintedError
+	if hint := KMSPermissionHint(e.Err); hint != "" && !errors.As(e.Err, &hinted) {
 		msg += "; " + hint
 	}
 	return msg

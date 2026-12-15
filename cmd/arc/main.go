@@ -6118,7 +6118,7 @@ func main() {
 					if cfg.Storage.StartupWriteCheck && coldBackend != nil && nodeCapabilities.CanIngest {
 						if err := runStartupWriteCheck(coldBackend, cfg, "cold", log.Logger); err != nil {
 							tieringManager.BlockColdWrites(err.Error())
-							log.Error().Err(err).Msg("Startup write check failed on the cold tier: migration to cold is off on this node and files stay hot. Fix the cold store's permissions (for an SSE-KMS bucket: kms:GenerateDataKey and kms:Decrypt on its key) and restart, or set storage.startup_write_check=false to migrate without the check")
+							log.Error().Err(err).Msg("Startup write check failed on the cold tier: migration to cold is off on this node and files stay hot. Fix the permissions on the cold store (for an SSE-KMS bucket: kms:GenerateDataKey and kms:Decrypt on its key) and restart, or set storage.startup_write_check=false to migrate without the check")
 						}
 					}
 

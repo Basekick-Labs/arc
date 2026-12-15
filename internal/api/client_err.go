@@ -32,7 +32,7 @@ func clientErrText(logger zerolog.Logger, err error) string {
 // 403) is told to check (#2079). DuckDB's 403 says nothing more, and the
 // startup write check proves only that Arc's own client can read; DuckDB
 // reads with its own secret.
-const objectStoreDeniedHint = "HINT: the object store refused access (HTTP 403). Check Arc's credentials, the bucket policy and, if the bucket uses SSE-KMS, kms:Decrypt on its key."
+const objectStoreDeniedHint = "HINT: the object store refused access (HTTP 403). Check the credentials Arc uses, the bucket policy and, if the bucket uses SSE-KMS, kms:Decrypt on its key."
 
 // objectStoreDenied reports a DuckDB HTTP error whose status is 403, by the
 // error's type and its anchored prefix, as vanishedFile does for 404.

@@ -248,7 +248,7 @@ func (h *TieringHandler) TriggerMigration(c *fiber.Ctx) error {
 		if errors.Is(err, tiering.ErrColdWriteBlocked) {
 			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
 				"error":   "Migration to cold is off on this node",
-				"message": "The cold store failed the startup write check (" + h.manager.ColdWritesBlocked() + "). Files stay hot. Fix the cold store's permissions and restart.",
+				"message": "The cold store failed the startup write check (" + h.manager.ColdWritesBlocked() + "). Files stay hot. Fix the permissions on the cold store and restart.",
 			})
 		}
 		h.logger.Error().Err(err).Msg("Failed to trigger migration")
