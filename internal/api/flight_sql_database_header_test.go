@@ -68,9 +68,11 @@ func newDatabaseHeaderFlightServer(t *testing.T, rbac RBACChecker) (*flightsql.C
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	port := ln.Addr().(*net.TCPAddr).Port
-	require.NoError(t, ln.Close())
+	// Handed to the server, never closed and bound again (#2067).
+	t.Cleanup(func() { _ = ln.Close() })
 	server, err := NewFlightSQLServer(queryHandler, FlightSQLServerConfig{Host: "127.0.0.1", Port: port}, logger)
 	require.NoError(t, err)
+	server.prebound = ln
 	require.NoError(t, server.Start())
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
