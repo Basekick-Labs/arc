@@ -53,6 +53,11 @@ type NodeConfig struct {
 
 	// TLSConfig for encrypted Raft transport (nil = plain TCP)
 	TLSConfig *tls.Config
+	// ListenFunc binds the Raft transport on BindAddr; nil means net.Listen.
+	// Production leaves it nil. Tests pass one that hands over a listener
+	// already bound to BindAddr, so the port is held from reservation to
+	// Start (#2071); BindAddr stays the address advertised by default.
+	ListenFunc func(network, address string) (net.Listener, error)
 
 	// SharedSecret authenticates the Raft transport connection via a mutual
 	// HMAC handshake (GHSA-wwfh-qrfq-6f8g). Required whenever a Raft node is
@@ -211,13 +216,13 @@ func (n *Node) Start() error {
 	// plaintext and TLS alike.
 	var baseStream raft.StreamLayer
 	if n.cfg.TLSConfig != nil {
-		stream, tlsErr := security.NewTLSStreamLayer(n.cfg.BindAddr, addr, n.cfg.TLSConfig)
+		stream, tlsErr := security.NewTLSStreamLayerWith(n.cfg.ListenFunc, n.cfg.BindAddr, addr, n.cfg.TLSConfig)
 		if tlsErr != nil {
 			return fmt.Errorf("failed to create TLS stream layer: %w", tlsErr)
 		}
 		baseStream = stream
 	} else {
-		stream, tcpErr := security.NewPlainTCPStreamLayer(n.cfg.BindAddr, addr)
+		stream, tcpErr := security.NewPlainTCPStreamLayerWith(n.cfg.ListenFunc, n.cfg.BindAddr, addr)
 		if tcpErr != nil {
 			return fmt.Errorf("failed to create TCP stream layer: %w", tcpErr)
 		}

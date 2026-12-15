@@ -3,7 +3,6 @@ package api
 import (
 	"encoding/json"
 	"io"
-	"net"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -11,6 +10,7 @@ import (
 	"github.com/gofiber/fiber/v2"
 
 	"github.com/basekick-labs/arc/internal/mqtt"
+	"github.com/basekick-labs/arc/internal/testnet"
 )
 
 // #1619: start and restart against a broker that cannot be reached answered
@@ -20,12 +20,7 @@ import (
 func TestMQTTSubscriptionHandler_BrokerConnectFailureIsBadGateway(t *testing.T) {
 	app := newMQTTSubscriptionTestApp(t)
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	closed := ln.Addr().String()
-	_ = ln.Close()
+	closed := testnet.RefusedAddr // not a released :0 port (#2071)
 
 	do := func(method, path, body string) (int, map[string]any, string) {
 		t.Helper()

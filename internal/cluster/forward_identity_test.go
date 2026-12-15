@@ -49,7 +49,7 @@ type fwdRig struct {
 // with the auth middleware on a real listener, and a router on reader-A.
 func newFwdRig(t *testing.T) *fwdRig {
 	t.Helper()
-	rn := startRaftNodeInDir(t, "writer-W", freeTCPAddr(t), t.TempDir(), true)
+	rn := startRaftNodeInDir(t, "writer-W", allocFreePort(t), t.TempDir(), true)
 	t.Cleanup(func() { _ = rn.Stop() })
 	waitLeader(t, rn)
 	for _, n := range []*raft.NodeInfo{
@@ -151,17 +151,6 @@ func waitLeader(t *testing.T, rn *raft.Node) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-}
-
-func freeTCPAddr(t *testing.T) string {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	return addr
 }
 
 // clientRequest is a write as a client sends it to reader-A, every

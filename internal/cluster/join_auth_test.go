@@ -10,6 +10,7 @@ import (
 	"github.com/basekick-labs/arc/internal/cluster/protocol"
 	"github.com/basekick-labs/arc/internal/cluster/security"
 	"github.com/basekick-labs/arc/internal/config"
+	"github.com/basekick-labs/arc/internal/testnet"
 	"github.com/rs/zerolog"
 )
 
@@ -363,20 +364,16 @@ func TestHandleJoinResponse_RejectsForgedRedirect(t *testing.T) {
 func TestHandleJoinResponse_ValidRedirectIsFollowed(t *testing.T) {
 	c := newJoinTestCoordinator(t, joinTestSecret)
 
-	// A port nothing is listening on: reserve one, then release it.
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve port: %v", err)
-	}
-	closedAddr := ln.Addr().String()
-	ln.Close()
+	// A port nothing is listening on. Not a released :0 port, which a
+	// parallel test could bind meanwhile (#2071).
+	closedAddr := testnet.RefusedAddr
 
 	reqNonce := "req-nonce"
 	info := &protocol.LeaderInfo{LeaderID: "leader-node", LeaderCoordAddr: closedAddr}
 	info.AuthTimestamp = time.Now().Unix()
 	info.AuthHMAC = security.ComputeLeaderInfoHMAC(joinTestSecret, reqNonce, info.AuthTimestamp, leaderInfoAuthFields(info))
 
-	err = c.handleJoinResponse(protocol.NewLeaderInfo(info), "10.0.0.9:9100", reqNonce)
+	err := c.handleJoinResponse(protocol.NewLeaderInfo(info), "10.0.0.9:9100", reqNonce)
 	if err == nil {
 		t.Fatal("expected the redirect dial to fail against a closed port")
 	}

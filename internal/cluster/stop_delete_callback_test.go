@@ -20,6 +20,7 @@ import (
 
 	"github.com/basekick-labs/arc/internal/cluster/raft"
 	"github.com/basekick-labs/arc/internal/config"
+	"github.com/basekick-labs/arc/internal/testnet"
 	"github.com/rs/zerolog"
 )
 
@@ -99,7 +100,7 @@ func registerTestFile(t *testing.T, raftNode *raft.Node, path string) {
 // matters; a command may legitimately return an FSM error (e.g. promoting an
 // unknown node).
 func TestFSMCallbacks_ApplyWhileCoordinatorLockHeld(t *testing.T) {
-	c, raftNode := newShutdownRig(t, allocFreePort(t), 1000) // peer port closed: pulls fail fast
+	c, raftNode := newShutdownRig(t, testnet.RefusedAddr, 1000) // peer port closed: pulls fail fast
 	const f1, f2, f3 = "testdb/cpu/2026/09/14/21/lock-1.parquet", "testdb/cpu/2026/09/14/21/lock-2.parquet", "testdb/cpu/2026/09/14/21/lock-3.parquet"
 	registerTestFile(t, raftNode, f1)
 	registerTestFile(t, raftNode, f2) // a delete of an unknown path fires no callback
@@ -279,7 +280,7 @@ func (localTypedBackend) Type() string { return "local" }
 // the previous life would append deletes no worker is left to drain (and,
 // when the hand-off was a channel, would send on the closed one and panic).
 func TestStop_UnregistersFileCallbacksBeforeStoppingTheWorkers(t *testing.T) {
-	c, raftNode := newShutdownRig(t, allocFreePort(t), 1000)
+	c, raftNode := newShutdownRig(t, testnet.RefusedAddr, 1000)
 	c.storage = localTypedBackend{newMemBackend()}
 	// Rebuild the closures with the local-typed backend captured.
 	c.mu.Lock()

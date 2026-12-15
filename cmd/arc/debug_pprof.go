@@ -73,6 +73,11 @@ const debugPprofIdleTimeout = 60 * time.Second
 // such a caller would inherit pprof handlers on the default mux; track
 // that by greppping for `http.DefaultServeMux` and unnamed `http.Server`
 // handler fields.
+// debugPprofListen binds the pprof listener. Production never changes it; a
+// test swaps it to hand over a port it holds, or to see that nothing binds
+// (#2071).
+var debugPprofListen = net.Listen
+
 func startDebugPprofIfEnabled(coord *shutdown.Coordinator, logger zerolog.Logger) {
 	// The caller (cmd/arc/main.go) passes logger.Get("debug-pprof"), which
 	// already carries the component field. Don't re-attach it; zerolog
@@ -115,7 +120,7 @@ func startDebugPprofIfEnabled(coord *shutdown.Coordinator, logger zerolog.Logger
 
 	// Bind the listener up-front so a port conflict surfaces as a startup
 	// error rather than a goroutine that silently fails behind a log line.
-	ln, err := net.Listen("tcp", addr)
+	ln, err := debugPprofListen("tcp", addr)
 	if err != nil {
 		logger.Error().Err(err).Str("addr", addr).Msg(debugPprofEnvVar + "=1 but failed to bind pprof listener; continuing without pprof")
 		return

@@ -3,12 +3,12 @@ package license
 import (
 	"bytes"
 	"context"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/basekick-labs/arc/internal/testnet"
 	"github.com/rs/zerolog"
 )
 
@@ -16,12 +16,7 @@ import (
 // and logged without the licence key: the request carries it in its address,
 // which the transport error quotes.
 func TestVerifyTransportErrorOmitsTheKey(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	ln.Close() // nothing listens: connection refused
+	addr := testnet.RefusedAddr // nothing listens: connection refused (#2071)
 
 	var logs bytes.Buffer
 	const key = "ARC-ENT-TESTKEY-0123456789ABCDEF"

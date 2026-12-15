@@ -15,18 +15,14 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/basekick-labs/arc/internal/metrics"
+	"github.com/basekick-labs/arc/internal/testnet"
 )
 
-// closedPort returns a local TCP address nothing listens on.
+// closedPort returns a local TCP address nothing listens on. Not a released
+// :0 port, which a parallel test could bind meanwhile (#2071).
 func closedPort(t *testing.T) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	return addr
+	return testnet.RefusedAddr
 }
 
 // fakeBroker accepts connections and hands each, after reading its CONNECT,
