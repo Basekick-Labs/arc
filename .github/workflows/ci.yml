@@ -31,6 +31,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The binaries build with go.mod's toolchain (CI, nightly) or
+      # release-build.yml's go-version (releases); the images build with the
+      # Dockerfile's builder tag, whose GOTOOLCHAIN=local ignores go.mod
+      # (#2076). All three must name the same Go.
+      - name: Go version pins match
+        run: |
+          mod=$(awk '$1 == "toolchain" { sub(/^go/, "", $2); print $2 }' go.mod)
+          rel=$(grep -oE "go-version: '[0-9.]+'" .github/workflows/release-build.yml | grep -oE '[0-9][0-9.]*' | sort -u)
+          img=$(grep -oE '^FROM golang:[0-9.]+' Dockerfile | sed 's/^FROM golang://' | sort -u)
+          echo "go.mod toolchain: $mod; release-build.yml: $rel; Dockerfile: $img"
+          if [ -z "$mod" ] || [ "$rel" != "$mod" ] || [ "$img" != "$mod" ]; then
+            echo "::error::Go versions differ: go.mod toolchain '$mod', release-build.yml '$rel', Dockerfile '$img'. Bump all three together."
+            exit 1
+          fi
+
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
