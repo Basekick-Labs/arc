@@ -573,9 +573,8 @@ func TestOutboxAcksAreDurable(t *testing.T) {
 	r.HandOff(m, &fakeOutboxStorage{sizes: map[string]int64{outPathA: 10}}, "writer-1")
 	waitOutbox(t, "registered", func() bool { return r.Pending() == 0 })
 
-	// Pending() reaches 0 before the ack is appended and synced: the flush
-	// fsyncs it afterwards, so wait for that fsync rather than for Pending
-	// (#2075).
+	// Pending() reaches 0 when the ack is appended, before it is fsynced:
+	// wait for that fsync (#2075).
 	ackSynced := func() bool {
 		mu.Lock()
 		defer mu.Unlock()
