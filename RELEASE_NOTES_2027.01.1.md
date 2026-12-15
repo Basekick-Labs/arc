@@ -14,7 +14,7 @@ Now:
   - A missing bucket is refused at once.
   - A full local volume, and a delete the store refuses (WORM, Object Lock, retention), only log a warning.
   - Cluster readers on a shared object store skip the check, because they never write there.
-  - An IAM or bucket policy scoped by key must allow `PutObject`, `GetObject` and `DeleteObject` on `<prefix>/_arc_write_check/*`.
+  - An IAM or bucket policy scoped by key must allow `s3:PutObject` and `s3:GetObject` on `_arc_write_check/*` under the bucket's prefix (or at the bucket root without one). `s3:DeleteObject` there, and `s3:ListBucket` on that prefix, let Arc clean up probe objects; without them it only logs a warning.
 - **The cold tier gets the same check.**
   - When the cold store refuses (a permission error, a missing bucket), Arc starts anyway: migration to cold and reconciliation are off on that node until a restart, and files stay hot.
   - Arc logs an Error naming what to grant, the tiering status reports the block (`cold_writes_blocked`), and a manual migration to cold or a reconciliation answers 503.
