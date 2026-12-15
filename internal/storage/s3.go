@@ -334,6 +334,7 @@ func (b *S3Backend) WriteIfAbsent(ctx context.Context, path string, data []byte)
 		} else {
 			attempt.done(err)
 		}
+		err = withKMSHint(err)
 		recordStorageError(ctx, err)
 		return false, fmt.Errorf("failed to write to S3: %w", err)
 	}
@@ -415,6 +416,7 @@ func (b *S3Backend) writeReader(ctx context.Context, path string, reader io.Read
 	})
 	attempt.done(err)
 	if err != nil {
+		err = withKMSHint(err)
 		recordStorageError(ctx, err)
 		b.logger.Error().
 			Err(err).
@@ -465,6 +467,7 @@ func (b *S3Backend) writeMultipart(ctx context.Context, path string, reader io.R
 		// same way as on the spooled path: by the caller. Everything else is
 		// the store's.
 		if !errors.Is(err, ErrBodyLength) {
+			err = withKMSHint(err)
 			recordStorageError(ctx, err)
 			b.logger.Error().
 				Err(err).
@@ -1011,11 +1014,30 @@ func (b *S3Backend) confirmObjectAbsent(ctx context.Context) error {
 // readError wraps a failed GET, tagging a missing bucket with ErrStoreNotFound
 // the way listError does, so a caller never mistakes it for a missing key.
 func readError(err error) error {
+	err = withKMSHint(err)
 	if isNoSuchBucketError(err) {
 		return fmt.Errorf("failed to read from S3: %w: %w", err, ErrStoreNotFound)
 	}
 	return fmt.Errorf("failed to read from S3: %w", err)
 }
+
+// withKMSHint adds to an S3 error what an SSE-KMS denial is missing
+// (KMSPermissionHint), keeping the error itself in the chain (#2079). Any
+// other error is returned as it is.
+func withKMSHint(err error) error {
+	if hint := KMSPermissionHint(err); hint != "" {
+		return &hintedError{err: err, hint: hint}
+	}
+	return err
+}
+
+type hintedError struct {
+	err  error
+	hint string
+}
+
+func (e *hintedError) Error() string { return e.err.Error() + "; " + e.hint }
+func (e *hintedError) Unwrap() error { return e.err }
 
 // isNoSuchBucketError reports S3's answer for a bucket that does not exist.
 // The listing methods turn it into ErrStoreNotFound; they do NOT decide that

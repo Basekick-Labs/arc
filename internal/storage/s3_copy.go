@@ -73,6 +73,7 @@ func (b *S3Backend) CopyObject(ctx context.Context, src, dst string, size int64,
 			MetadataDirective: types.MetadataDirectiveReplace, Metadata: shaMetadata(sha), ContentType: aws.String(contentType),
 		})
 		if err != nil {
+			err = withKMSHint(err)
 			recordStorageError(ctx, err)
 			return fmt.Errorf("CopyObject %s -> %s: %w", src, dst, err)
 		}
@@ -82,6 +83,7 @@ func (b *S3Backend) CopyObject(ctx context.Context, src, dst string, size int64,
 		Bucket: aws.String(b.bucket), Key: aws.String(dstKey), Metadata: shaMetadata(sha), ContentType: aws.String(contentType),
 	})
 	if err != nil {
+		err = withKMSHint(err)
 		recordStorageError(ctx, err)
 		return fmt.Errorf("CreateMultipartUpload %s: %w", dst, err)
 	}

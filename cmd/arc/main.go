@@ -1088,7 +1088,7 @@ func main() {
 		}
 		if seedErr = rehomeRegistry.Seed(context.Background()); seedErr == nil {
 			if rehomeRegistry.StoreMissing() {
-				log.Info().Msg("The storage bucket does not exist yet, so there are no re-home jobs to take up; the first write creates it on stores that allow that, and fails on stores that do not")
+				log.Info().Msg("The storage bucket does not exist yet, so there are no re-home jobs to take up; the startup write check below creates it on stores that allow that, and refuses to start on stores that do not")
 			}
 			for _, s := range rehomeRegistry.ReplacedSkipped() {
 				log.Warn().Str("record", s).Msg("A waived re-home job's record under _rehome/replaced cannot be used and is left where it is; the Iceberg export's commit of that job's old file is not tied to its new files (#1845)")
@@ -1168,6 +1168,23 @@ func main() {
 	}
 	if seedErr != nil {
 		log.Fatal().Err(seedErr).Msg("Could not read the re-home job journal")
+	}
+
+	// #2079: before anything writes (WAL replay, MQTT, compaction, the Raft
+	// join all come later), check the store takes a write and serves it
+	// back. An SSE-KMS bucket whose key Arc's principal may not use passes
+	// HeadBucket and the journal LIST above, then refuses every flush.
+	if why := primaryWriteCheckSkip(cfg, storageBackend, licenseHasClustering(licenseClient)); why != "" {
+		ev := log.Info()
+		if !cfg.Storage.StartupWriteCheck {
+			// The operator turned it off: say what that gives up.
+			ev = log.Warn()
+		}
+		ev.Str("reason", why).Msg("Startup write check skipped for the primary store; a store that refuses writes will be found at the first flush")
+	} else {
+		if err := runStartupWriteCheck(storageBackend, cfg, "hot", log.Logger); err != nil {
+			log.Fatal().Err(err).Msg("Startup write check failed on the primary store. " + writeCheckFatalHint)
+		}
 	}
 
 	// #1626: a database named after a subdirectory Iceberg warehouse would
@@ -6080,6 +6097,31 @@ func main() {
 					// wiring is further down, with the handlers.
 					if clusterCoordinator != nil {
 						clusterCoordinator.SetTierRecorder(tieringManager)
+					}
+
+					// #2079: the cold store gets the same startup write check
+					// as the primary, on the nodes that can migrate to it. A
+					// failure does not stop Arc (migration copies before it
+					// releases the hot copy, so nothing is lost by a refused
+					// cold write); it turns migration to cold off, because a
+					// store that takes writes but will not serve them back
+					// (SSE-KMS without kms:Decrypt) would strand what moved.
+					if cfg.Storage.StartupWriteCheck && coldBackend != nil && nodeCapabilities.CanIngest {
+						if err := runStartupWriteCheck(coldBackend, cfg, "cold", log.Logger); err != nil {
+							var wc *storage.WriteCheckError
+							if errors.As(err, &wc) && wc.Class == storage.ErrClassTransient {
+								// The cold store was down, not refusing: as
+								// before, cycles fail until it is back.
+								log.Error().Err(err).Msg("Startup write check could not reach the cold tier; migration to cold stays on and its cycles fail until the store answers")
+							} else {
+								reason := err.Error()
+								if wc != nil {
+									reason = wc.Summary()
+								}
+								tieringManager.BlockColdWrites(reason)
+								log.Error().Err(err).Msg("Startup write check failed on the cold tier: migration to cold is off on this node until a restart, and files stay hot. Fix the permissions on the cold store (for an SSE-KMS bucket: kms:GenerateDataKey and kms:Decrypt on its key) and restart, or set storage.startup_write_check=false to migrate without the check")
+							}
+						}
 					}
 
 					// Start tiering manager

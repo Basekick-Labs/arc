@@ -120,6 +120,12 @@ type Manager struct {
 	// layer routes from that metadata. See ManagerConfig.
 	clusterGate ClusterGate
 
+	// coldWriteBlocked, when set, is why migration to cold is off on this
+	// node: the cold store failed the startup write check (#2079), so a
+	// migration could leave files where Arc cannot write or read them.
+	// Metadata sync still runs; nothing moves.
+	coldWriteBlocked atomic.Pointer[string]
+
 	// manifest, when non-nil, is told about every hot copy tiering removes,
 	// before it is removed. See ManagerConfig. manifestMu serializes
 	// proposals and guards lastManifestProposal, which paces them.
@@ -442,6 +448,24 @@ func (m *Manager) IsRunning() bool {
 	return m.running.Load()
 }
 
+// ErrColdWriteBlocked is returned by a migration on a node whose cold store
+// failed the startup write check (#2079).
+var ErrColdWriteBlocked = errors.New("tiering: migration to cold is off on this node: the cold store failed the startup write check")
+
+// BlockColdWrites turns migration to cold off for the life of the process,
+// recording why (the failed startup write check, #2079). Files stay hot.
+func (m *Manager) BlockColdWrites(reason string) {
+	m.coldWriteBlocked.Store(&reason)
+}
+
+// ColdWritesBlocked is why migration to cold is off, or "".
+func (m *Manager) ColdWritesBlocked() string {
+	if r := m.coldWriteBlocked.Load(); r != nil {
+		return *r
+	}
+	return ""
+}
+
 // RunMigrationCycle runs a single migration cycle. On a node a cluster gate
 // excludes it syncs tier metadata and returns ErrMigrationRoleGated.
 func (m *Manager) RunMigrationCycle(ctx context.Context) error {
@@ -525,6 +549,11 @@ func (m *Manager) runCycle(ctx context.Context) error {
 		// only cold rows for may have just gained its first hot one.
 		m.notifyMigrationComplete(scanResult.ColdSynced+scanResult.HotRowsWritten, 0)
 		return ErrMigrationRoleGated
+	}
+	if reason := m.ColdWritesBlocked(); reason != "" {
+		m.notifyMigrationComplete(scanResult.ColdSynced+scanResult.HotRowsWritten, 0)
+		m.logger.Warn().Str("reason", reason).Msg("Migration cycle stopped after the metadata sync: migration to cold is off on this node because the cold store failed the startup write check; files stay hot")
+		return ErrColdWriteBlocked
 	}
 
 	var totalMigrated int
@@ -913,6 +942,9 @@ func (m *Manager) TriggerFilteredMigration(ctx context.Context, fromTier, toTier
 	if m.roleGated() {
 		return MigrationResult{}, ErrMigrationRoleGated
 	}
+	if toTier == TierCold && m.ColdWritesBlocked() != "" {
+		return MigrationResult{}, ErrColdWriteBlocked
+	}
 	if m.licenseClient != nil && !m.licenseClient.CanUseTieredStorage() {
 		return MigrationResult{}, nil
 	}
@@ -953,6 +985,12 @@ const maxReconcileWindow = 365 * 24 * time.Hour
 func (m *Manager) Reconcile(ctx context.Context, window time.Duration) (ReconcileResult, error) {
 	if m.roleGated() {
 		return ReconcileResult{}, ErrMigrationRoleGated
+	}
+	if m.ColdWritesBlocked() != "" {
+		// The sweep confirms a cold copy by its metadata only, which a store
+		// that will not decrypt it still answers: it must not release the
+		// hot copy, the only readable one (#2079).
+		return ReconcileResult{}, ErrColdWriteBlocked
 	}
 	if m.licenseClient != nil && !m.licenseClient.CanUseTieredStorage() {
 		return ReconcileResult{}, nil
@@ -1696,7 +1734,15 @@ func (m *Manager) syncColdTierMetadata(ctx context.Context) (int, error) {
 	if err := flushBatch(); err != nil {
 		return synced, err
 	}
-	objectCount := len(objects)
+	// Arc's reserved roots (the startup write check's probe, #2079) are not
+	// cold data: a listing holding only those is an empty store to the
+	// reader-retire guard, which reads "empty" as "the wrong store".
+	objectCount := 0
+	for _, o := range objects {
+		if root, _, _ := strings.Cut(o.Path, "/"); !storage.IsReservedRootDir(root) {
+			objectCount++
+		}
+	}
 	objects = nil
 	cleaned = nil
 

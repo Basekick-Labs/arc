@@ -171,6 +171,11 @@ type StorageConfig struct {
 	// roots the store's S3 clients and DuckDB's S3 queries trust. Absolute
 	// after Load; "" when unset or when the primary is not S3.
 	S3CACertFile string
+	// StartupWriteCheck is storage.startup_write_check (#2079, default true):
+	// write, read back and delete a probe object at startup, on the primary
+	// store and the cold tier, so a store Arc cannot write to is found at
+	// boot rather than at the first flush.
+	StartupWriteCheck bool
 	// Azure Blob Storage configuration
 	AzureConnectionString   string // Connection string (simplest auth method)
 	AzureAccountName        string // Storage account name
@@ -1559,7 +1564,8 @@ func Load() (*Config, error) {
 			S3PathStyle: v.GetBool("storage.s3_path_style"),
 			S3Prefix:    v.GetString("storage.s3_prefix"),
 			// Validated and made absolute by resolveS3CACertFiles.
-			S3CACertFile: v.GetString("storage.s3_ca_cert_file"),
+			S3CACertFile:      v.GetString("storage.s3_ca_cert_file"),
+			StartupWriteCheck: v.GetBool("storage.startup_write_check"),
 			// Azure Blob Storage
 			AzureConnectionString:   v.GetString("storage.azure_connection_string"),
 			AzureAccountName:        v.GetString("storage.azure_account_name"),
@@ -2834,6 +2840,12 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("storage.s3_access_key", "") // Empty = AWS_ACCESS_KEY_ID, then the AWS credential chain
 	v.SetDefault("storage.s3_secret_key", "")
 	v.SetDefault("storage.s3_use_ssl", true)
+	// #2079: at startup, write, read back and delete a small object under
+	// _arc_write_check/ on every node that writes, and refuse to start when
+	// the store will not take it (a missing SSE-KMS key permission, a policy
+	// that denies writes, a read-only volume). false skips it, for stores
+	// that must not see a probe object or deliberately read-only nodes.
+	v.SetDefault("storage.startup_write_check", true)
 	v.SetDefault("storage.s3_path_style", false) // Use virtual-hosted style by default (set true for MinIO)
 	v.SetDefault("storage.s3_prefix", "")        // Bucket root by default (#1109)
 	v.SetDefault("storage.s3_ca_cert_file", "")  // Default trust store (#2045)
