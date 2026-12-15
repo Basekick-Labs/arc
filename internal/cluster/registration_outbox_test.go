@@ -470,9 +470,9 @@ func TestOutboxAnUnreadableFileDoesNotBlockTheRest(t *testing.T) {
 	r.HandOff(m, store, "writer-1")
 	// Wait for the state checked, not the registration: the outbox registers
 	// a file, rechecks it, and only then drops it from pending (#2085).
-	waitOutbox(t, "the readable file registered and settled", func() bool { return m.isRegistered(outPathB) && r.Pending() <= 1 })
-	if got := r.Pending(); got != 1 {
-		t.Fatalf("pending = %d, want the unreadable file kept", got)
+	waitOutbox(t, "the readable file registered and settled", func() bool { return m.isRegistered(outPathB) && !r.IsPending(outPathB) })
+	if got := r.Pending(); got != 1 || !r.IsPending(outPathA) {
+		t.Fatalf("pending = %d (unreadable file pending: %v), want only the unreadable file kept", got, r.IsPending(outPathA))
 	}
 }
 
@@ -524,7 +524,14 @@ func TestOutboxAnAppendAfterACompactionSurvivesARestart(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		register(r, fmt.Sprintf("db/cpu/2026/10/11/10/c%02d.parquet", i), 1)
 	}
-	waitOutbox(t, "all but the first registered", func() bool { return r.Pending() == 1 })
+	// Wait for the compaction the test is about, not only the acks: ack drops
+	// a file from pending, fsyncs, settles, and only then compacts (#2085).
+	waitOutbox(t, "all but the first registered and the journal compacted", func() bool {
+		r.mu.Lock()
+		records := r.fileRecords
+		r.mu.Unlock()
+		return r.Pending() == 1 && records <= outboxCompactSlack+2
+	})
 
 	m.mu.Lock()
 	m.batchErrs = make([]error, 100000) // nothing registers from here
