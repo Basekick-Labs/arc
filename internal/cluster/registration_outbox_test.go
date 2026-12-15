@@ -468,7 +468,9 @@ func TestOutboxAnUnreadableFileDoesNotBlockTheRest(t *testing.T) {
 	store := &fakeOutboxStorage{sizes: map[string]int64{outPathA: 10, outPathB: 20}, broken: map[string]bool{outPathA: true}}
 	m := newFakeOutboxManifest()
 	r.HandOff(m, store, "writer-1")
-	waitOutbox(t, "the readable file registered", func() bool { return m.isRegistered(outPathB) })
+	// Wait for the state checked, not the registration: the outbox registers
+	// a file, rechecks it, and only then drops it from pending (#2085).
+	waitOutbox(t, "the readable file registered and settled", func() bool { return m.isRegistered(outPathB) && r.Pending() <= 1 })
 	if got := r.Pending(); got != 1 {
 		t.Fatalf("pending = %d, want the unreadable file kept", got)
 	}
