@@ -300,3 +300,16 @@ func TestKMSHintSurvivesLogSanitiser(t *testing.T) {
 		t.Fatalf("hint appears %d times, want 1: %s", n, err)
 	}
 }
+
+func TestWriteCheckErrorSummaryOmitsStoreText(t *testing.T) {
+	kms := s3DenyBackend(t, "User: arn:aws:iam::1:user/arc is not authorized to perform: kms:GenerateDataKey on resource: arn:aws:kms:us-east-2:1:key/x")
+	_, err := CheckWriteAccess(context.Background(), kms, fastOpts)
+	var wc *WriteCheckError
+	if !errors.As(err, &wc) {
+		t.Fatalf("err = %v", err)
+	}
+	s := wc.Summary()
+	if strings.Contains(s, "arn:aws") || strings.Contains(s, "RequestID") || !strings.Contains(s, "kms:GenerateDataKey") {
+		t.Fatalf("summary = %q", s)
+	}
+}

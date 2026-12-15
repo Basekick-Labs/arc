@@ -155,6 +155,17 @@ func (e *WriteCheckError) Error() string {
 
 func (e *WriteCheckError) Unwrap() error { return e.Err }
 
+// Summary is the failure without the store's own error text (request ids,
+// host ids, ARNs): which step failed, how, and the KMS hint if there is one.
+// For API responses; the log keeps the full error.
+func (e *WriteCheckError) Summary() string {
+	s := e.Op + " failed (" + e.Class.String() + ")"
+	if hint := KMSPermissionHint(e.Err); hint != "" {
+		s += ": " + hint
+	}
+	return s
+}
+
 // WriteCheckOptions tunes CheckWriteAccess; zero values take the defaults.
 type WriteCheckOptions struct {
 	Tries          int           // attempts while failures are transient (default 5)
