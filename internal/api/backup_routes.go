@@ -44,7 +44,14 @@ type BackupHandler struct {
 	// operation holds.
 	rehomeBlock   func(prefix string) (release func(), ok bool)
 	rehomeRelease atomic.Pointer[func()]
+	// writeCheckBody identifies this node in the probes of an on-demand
+	// destination write check (#2080).
+	writeCheckBody string
 }
+
+// SetWriteCheckBody sets what an on-demand destination write check records
+// in its probe object (the node), as the startup check does.
+func (h *BackupHandler) SetWriteCheckBody(body string) { h.writeCheckBody = body }
 
 // SetRehomeBlock gives the handler the block a backup or a restore takes over
 // every data file while it runs: it is refused while a re-home job is in
@@ -171,6 +178,11 @@ func (h *BackupHandler) RegisterRoutes(app fiber.Router) {
 	group.Post("/", h.CreateBackup)
 	group.Get("/", h.ListBackups)
 	group.Get("/status", h.GetStatus)
+	// Before /:id, which would otherwise take "targets" as a backup id
+	// (Fiber matches in registration order). Admin like the rest of the
+	// group: a check writes an object to each destination (#2080).
+	group.Get("/targets", h.ListTargets)
+	group.Post("/targets/check", h.CheckTargets)
 	group.Get("/:id", h.GetBackup)
 	group.Delete("/:id", h.DeleteBackup)
 	group.Post("/restore", h.RestoreBackup)
@@ -828,4 +840,44 @@ func (h *BackupHandler) operationConflict(c *fiber.Ctx, operation string) error 
 		"status":    "running",
 		"operation": operation,
 	})
+}
+
+// ListTargets returns every backup destination with its last write check
+// (#2080): ok, failed (with the class and a summary, never the store's own
+// error text), skipped, running or not_run.
+// GET /api/v1/backup/targets
+func (h *BackupHandler) ListTargets(c *fiber.Ctx) error {
+	return c.JSON(fiber.Map{"targets": h.manager.TargetWriteChecks()})
+}
+
+// CheckTargets runs the write check now (#2080): every destination, or the
+// one named by ?target= (an empty value is backup.local_path when no targets
+// are configured). It writes a probe object to each, reads it back and
+// deletes it, concurrently, and answers 200 with the results whether they
+// passed or not; 404 for a name that is not configured. Not the backup
+// slot: a check runs alongside a backup or restore, one per destination at a
+// time.
+// POST /api/v1/backup/targets/check
+func (h *BackupHandler) CheckTargets(c *fiber.Ctx) error {
+	ctx, cancel := context.WithTimeout(c.Context(), 150*time.Second)
+	defer cancel()
+	all := !c.Context().QueryArgs().Has("target")
+	results, err := h.manager.CheckTargetWrites(ctx, c.Query("target"), all, h.writeCheckBody)
+	if errors.Is(err, backup.ErrUnknownTarget) {
+		names := make([]string, 0)
+		for _, t := range h.manager.TargetWriteChecks() {
+			names = append(names, t.Target)
+		}
+		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": err.Error(), "targets": names})
+	}
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "write check could not run"})
+	}
+	ok := true
+	for _, r := range results {
+		if r.Status != backup.WriteCheckOK {
+			ok = false
+		}
+	}
+	return c.JSON(fiber.Map{"ok": ok, "results": results})
 }

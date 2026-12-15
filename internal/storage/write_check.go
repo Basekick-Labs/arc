@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -172,6 +173,17 @@ type WriteCheckOptions struct {
 	AttemptTimeout time.Duration // per step (default 10s)
 	Backoff        func(try int) time.Duration
 	Body           string // recorded in the probe, e.g. the node id
+	// KeyPrefix places the probe under KeyPrefix+WriteCheckRoot instead of at
+	// the backend's root, for a caller whose IAM scope is a sub-prefix (an
+	// edge-sync spoke writes only under <spoke>/ in the relay bucket, #2080).
+	// "" or a path ending in "/".
+	KeyPrefix string
+}
+
+// writeCheckDir is the directory the probe objects of a check with this key
+// prefix live in.
+func writeCheckDir(keyPrefix string) string {
+	return keyPrefix + WriteCheckRoot + "/"
 }
 
 // CheckWriteAccess writes a small object under WriteCheckRoot, reads it back
@@ -215,7 +227,9 @@ func CheckWriteAccess(ctx context.Context, b Backend, opts WriteCheckOptions) (d
 func writeCheckOnce(ctx context.Context, b Backend, opts WriteCheckOptions) (deleteErr error, _ *WriteCheckError) {
 	var rnd [8]byte
 	_, _ = rand.Read(rnd[:])
-	key := WriteCheckRoot + "/" + hex.EncodeToString(rnd[:]) + writeCheckSuffix
+	// The write time leads the name, so a sweep can leave a probe another
+	// node or process may still be reading back alone (#2080).
+	key := writeCheckDir(opts.KeyPrefix) + strconv.FormatInt(time.Now().UnixNano(), 10) + "-" + hex.EncodeToString(rnd[:]) + writeCheckSuffix
 	body := []byte("arc startup write check " + time.Now().UTC().Format(time.RFC3339Nano) + " " + opts.Body + "\n")
 
 	step := func(op string, fn func(context.Context) error) *WriteCheckError {
@@ -252,21 +266,41 @@ func cleanupWriteCheck(ctx context.Context, b Backend, key string, timeout time.
 	return b.Delete(dctx, key)
 }
 
+// writeCheckSweepMinAge is how old a probe must be before a sweep deletes it.
+// Several nodes, or a backup target and its own endpoint check, can share one
+// probe directory; a sweep that took a probe another check was about to read
+// back would turn that check into a retry. Ten minutes is far past any
+// check's budget.
+const writeCheckSweepMinAge = 10 * time.Minute
+
 // SweepWriteChecks deletes up to limit probe objects earlier checks left
 // behind (a crash between write and delete, or a store that refused a delete
-// then and allows it now). Best effort: it reports how many it removed and
-// how many deletes failed; err is only a failed listing. A context that runs
-// out stops it quietly.
+// then and allows it now) under the backend's root. Best effort: it reports
+// how many it removed and how many deletes failed; err is only a failed
+// listing. A context that runs out stops it quietly.
 func SweepWriteChecks(ctx context.Context, b Backend, limit int) (removed, failed int, err error) {
-	keys, err := b.List(ctx, WriteCheckRoot+"/")
+	return SweepWriteChecksIn(ctx, b, "", limit)
+}
+
+// SweepWriteChecksIn is SweepWriteChecks for probes under keyPrefix (see
+// WriteCheckOptions.KeyPrefix). A probe younger than writeCheckSweepMinAge is
+// left alone; one whose name carries no write time (written before #2080) is
+// old by definition and swept.
+func SweepWriteChecksIn(ctx context.Context, b Backend, keyPrefix string, limit int) (removed, failed int, err error) {
+	dir := writeCheckDir(keyPrefix)
+	keys, err := b.List(ctx, dir)
 	if err != nil {
 		return 0, 0, err
 	}
+	cutoff := time.Now().Add(-writeCheckSweepMinAge)
 	for _, k := range keys {
 		if ctx.Err() != nil || removed+failed >= limit {
 			break
 		}
 		if !strings.HasSuffix(k, writeCheckSuffix) {
+			continue
+		}
+		if at, ok := probeWriteTime(k); ok && at.After(cutoff) {
 			continue
 		}
 		if err := b.Delete(ctx, k); err != nil {
@@ -276,4 +310,50 @@ func SweepWriteChecks(ctx context.Context, b Backend, limit int) (removed, faile
 		removed++
 	}
 	return removed, failed, nil
+}
+
+// probeWriteTime is the write time a probe's name carries
+// (<unixnano>-<hex>.probe), and whether it carries one.
+func probeWriteTime(key string) (time.Time, bool) {
+	name := key[strings.LastIndex(key, "/")+1:]
+	ts, _, ok := strings.Cut(name, "-")
+	if !ok {
+		return time.Time{}, false
+	}
+	n, err := strconv.ParseInt(ts, 10, 64)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return time.Unix(0, n), true
+}
+
+// WriteCheckOutcome is one RunWriteCheck: the sweep of earlier probes and
+// the check itself, for the caller to judge (#2080). Err is a
+// *WriteCheckError when the check failed; DeleteErr is a probe that was
+// written and read back but could not be deleted (a WORM bucket).
+type WriteCheckOutcome struct {
+	SweepRemoved, SweepFailed int
+	SweepErr                  error
+	DeleteErr                 error
+	Err                       error
+	Took                      time.Duration
+}
+
+// RunWriteCheck sweeps probes earlier checks left behind (its own short
+// budget and a cap of 100, so a store that refuses deletes cannot eat the
+// check's time) and then runs CheckWriteAccess under ctx. It decides
+// nothing: the primary store tolerates a full volume, a backup target does
+// not, and each caller logs in its own words.
+func RunWriteCheck(ctx context.Context, b Backend, opts WriteCheckOptions) WriteCheckOutcome {
+	var out WriteCheckOutcome
+	sweepCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	out.SweepRemoved, out.SweepFailed, out.SweepErr = SweepWriteChecksIn(sweepCtx, b, opts.KeyPrefix, 100)
+	cancel()
+	if out.SweepErr != nil && IsStoreNotFound(out.SweepErr) {
+		out.SweepErr = nil // the check reports a missing store itself
+	}
+	start := time.Now()
+	out.DeleteErr, out.Err = CheckWriteAccess(ctx, b, opts)
+	out.Took = time.Since(start)
+	return out
 }

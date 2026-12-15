@@ -6569,6 +6569,28 @@ func main() {
 			log.Error().Err(err).Str("target", cfg.Backup.DefaultTarget).Msg("Failed to initialize backup manager")
 		} else {
 			backupHandler := api.NewBackupHandler(backupManager, authManager, cfg.Backup.OperationTimeout, logger.Get("backup-api"))
+			backupHandler.SetWriteCheckBody(writeCheckBody(cfg))
+			// Destination write checks (#2080): in the background, so a slow
+			// or unreachable bucket cannot hold up the boot; cancelled at
+			// shutdown so a clean stop does not read as a failed check. A
+			// failure is logged and shown by GET /api/v1/backup/targets; it
+			// neither refuses to start nor blocks backups.
+			if why := destinationWriteCheckSkip(cfg, licenseHasClustering(licenseClient)); why != "" {
+				log.Info().Str("reason", why).Msg("Backup destination write checks skipped at startup")
+			} else {
+				skip := map[string]bool{}
+				for name, t := range cfg.Backup.Targets {
+					if !t.StartupWriteCheck {
+						skip[name] = true
+					}
+				}
+				wcCtx, wcCancel := context.WithCancel(context.Background())
+				shutdownCoordinator.RegisterHook("backup-write-check", func(context.Context) error {
+					wcCancel()
+					return nil
+				}, shutdown.PriorityBuffer)
+				backupManager.StartupWriteChecks(wcCtx, skip, writeCheckBody(cfg))
+			}
 			// Files a restore wrote are read at once, not after the query
 			// caches' TTL (#1764).
 			backupManager.SetOnDataRestored(queryHandler.InvalidateCaches)

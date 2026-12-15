@@ -165,7 +165,9 @@ func (p *RelayPoller) Run(ctx context.Context) (*RelayPollResult, error) {
 		if err := ctx.Err(); err != nil {
 			return res, err
 		}
-		if validateSpokeID(spokeID) != nil {
+		// The hub's own write check probe directory (#2080) is not a spoke.
+		// Exact: a spoke ID may start with "_".
+		if spokeID == storage.WriteCheckRoot || validateSpokeID(spokeID) != nil {
 			continue
 		}
 		if err := p.pollSpoke(ctx, spokeID, res); err != nil {
