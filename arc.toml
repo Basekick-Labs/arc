@@ -631,7 +631,7 @@ enabled = false
 # s3_bucket = "arc-relay"
 # s3_prefix = "fleet-a/"
 # s3_ca_cert_file = ""        # may differ from the spoke's: each host trusts its own
-# startup_write_check = true  # probe _arc_write_check/ at the bucket root at startup (#2080)
+# startup_write_check = true  # probe _arc_write_check/ at the relay root (under s3_prefix) at startup (#2080)
 #
 # allowed_dirs (in both [edge_sync.import] and [edge_sync.spoke.bundle]) is a
 # TOML array, or a comma-separated string; a path may contain spaces, and a

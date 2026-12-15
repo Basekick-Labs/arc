@@ -80,7 +80,7 @@ func startHubRelay(cfg *config.Config, importer *edgesync.Importer, authManager 
 	rc := cfg.EdgeSync.Import.Relay
 	relay := openRelayBackend(rc.Target, "edgesync-relay-hub", sc)
 	// The hub writes acks under every spoke's prefix; its probe goes to the
-	// bucket root, which its poll skips (#2080).
+	// relay root (the bucket, or its s3_prefix), which its poll skips (#2080).
 	startRelayWriteCheck(relay, rc.Target, "edgesync-relay-hub", "", cfg, licenseClient, sc, lg)
 	poller, err := edgesync.NewRelayPoller(edgesync.RelayPollerConfig{
 		Relay: relay, Importer: importer, StagingDir: rc.StagingDir, HubID: cfg.EdgeSync.HubID, Logger: lg,

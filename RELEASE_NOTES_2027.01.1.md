@@ -20,9 +20,9 @@ Such a target used to be found by the first backup or relay pass.
   - The call can take up to two minutes on a slow store, longer than many reverse proxies wait.
 - **Where the probe goes:**
   - inside the target's own prefix;
-  - a spoke's under `<spoke_id>/`, the only part of the relay bucket it writes;
-  - the hub's at the bucket root, which its poll skips.
-- **A policy scoped by key** must allow `s3:PutObject` and `s3:GetObject` on those `_arc_write_check/*` prefixes, and `s3:DeleteObject` and `s3:ListBucket` for cleanup. Otherwise the check reports a failure for a destination whose backups or relay passes would work. Grant it, or turn the check off for that destination.
+  - a spoke's under `<s3_prefix><spoke_id>/`, the only part of the relay bucket it writes;
+  - the hub's at the relay root (`<s3_prefix>`), which its poll skips.
+- **A policy scoped by key** must allow `s3:PutObject` and `s3:GetObject` on those `_arc_write_check/*` prefixes. Otherwise the check reports a failure for a destination whose backups or relay passes would work: grant them, or turn the check off for that destination. Without `s3:DeleteObject` and `s3:ListBucket` there, the check still passes and Arc only warns that it cannot clean up the probe objects.
 - **Opting out.** `startup_write_check = false` on a backup target or relay side (`ARC_BACKUP_TARGETS_<NAME>_STARTUP_WRITE_CHECK`, `ARC_EDGE_SYNC_SPOKE_RELAY_STARTUP_WRITE_CHECK`, `ARC_EDGE_SYNC_IMPORT_RELAY_STARTUP_WRITE_CHECK`) skips that destination at startup. This is for a WORM or Object-Lock bucket, where each probe would stay locked. `storage.startup_write_check = false` skips them all, and is the only switch for `backup.local_path`, which has no per-target key.
 - **Probe names now carry their write time,** and a cleanup leaves probes younger than ten minutes alone. Nodes that share a store no longer delete each other's probe mid-check; this applies to the primary store's check too.
 
