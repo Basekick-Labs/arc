@@ -28,7 +28,8 @@ var (
 	errNotAdvertisable = errors.New("local bind address is not advertisable")
 )
 
-// ListenFunc binds a stream layer's listener: net.Listen when nil. Tests pass
+// ListenFunc binds a stream layer's listener: net.Listen when nil (tls.Listen
+// for the TLS layer). Tests pass
 // one that hands over a listener already bound to the address, so the port is
 // held from reservation to serving (#2071).
 type ListenFunc func(network, address string) (net.Listener, error)

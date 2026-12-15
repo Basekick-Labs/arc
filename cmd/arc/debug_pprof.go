@@ -51,6 +51,11 @@ const debugPprofWriteTimeout = 10 * time.Minute
 // fight the listener.
 const debugPprofIdleTimeout = 60 * time.Second
 
+// debugPprofListen binds the pprof listener. Production never changes it; a
+// test swaps it to hand over a port it holds, or to see that nothing binds
+// (#2071).
+var debugPprofListen = net.Listen
+
 // startDebugPprofIfEnabled starts an opt-in pprof HTTP server on a separate
 // listener when ARC_DEBUG_PPROF is truthy. The listener is bound to
 // localhost by default and is NEVER attached to the public Fiber app —
@@ -73,11 +78,6 @@ const debugPprofIdleTimeout = 60 * time.Second
 // such a caller would inherit pprof handlers on the default mux; track
 // that by greppping for `http.DefaultServeMux` and unnamed `http.Server`
 // handler fields.
-// debugPprofListen binds the pprof listener. Production never changes it; a
-// test swaps it to hand over a port it holds, or to see that nothing binds
-// (#2071).
-var debugPprofListen = net.Listen
-
 func startDebugPprofIfEnabled(coord *shutdown.Coordinator, logger zerolog.Logger) {
 	// The caller (cmd/arc/main.go) passes logger.Get("debug-pprof"), which
 	// already carries the component field. Don't re-attach it; zerolog

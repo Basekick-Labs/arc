@@ -53,7 +53,8 @@ type NodeConfig struct {
 
 	// TLSConfig for encrypted Raft transport (nil = plain TCP)
 	TLSConfig *tls.Config
-	// ListenFunc binds the Raft transport on BindAddr; nil means net.Listen.
+	// ListenFunc binds the Raft transport on BindAddr; nil means net.Listen
+	// (tls.Listen with TLSConfig).
 	// Production leaves it nil. Tests pass one that hands over a listener
 	// already bound to BindAddr, so the port is held from reservation to
 	// Start (#2071); BindAddr stays the address advertised by default.

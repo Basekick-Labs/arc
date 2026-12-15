@@ -141,8 +141,8 @@ func TestForwardApplyToLeader_UsesCallerDeadline(t *testing.T) {
 	}
 }
 
-// allocFreePort grabs a single free TCP port on 127.0.0.1. Convenience
-// wrapper around allocFreePorts for single-port callers.
+// allocFreePort reserves one loopback port for a Raft node: allocFreePorts
+// for single-port callers.
 func allocFreePort(t *testing.T) string {
 	t.Helper()
 	return allocFreePorts(t, 1)[0]

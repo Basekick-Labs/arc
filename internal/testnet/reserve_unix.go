@@ -13,8 +13,10 @@ import (
 
 // Reserve binds a TCP socket to 127.0.0.1:0 without listening on it, and
 // holds it until the test ends or Listener is called. The socket does not set
-// SO_REUSEADDR, so no other socket can bind the port meanwhile, with or
-// without that option, and a bind to port 0 elsewhere never receives it.
+// SO_REUSEADDR. On Linux (CI) no other socket can then bind the port, with or
+// without that option, and a bind to port 0 never receives it. On macOS that
+// holds for binds to 127.0.0.1, which is what Arc's tests use; a wildcard
+// bind (":0", "0.0.0.0:<port>") can still land on the port there.
 func Reserve(t testing.TB) *Reservation {
 	t.Helper()
 	syscall.ForkLock.RLock()

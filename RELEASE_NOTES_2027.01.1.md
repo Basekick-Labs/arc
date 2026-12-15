@@ -4,9 +4,9 @@
 
 ## Internal: listener hooks so tests hold their ports from reservation to serving ([#2071](https://github.com/Basekick-Labs/arc/issues/2071))
 
-No behaviour change. The Raft transport takes an optional listen function (`raft.NodeConfig.ListenFunc`, and `security.NewPlainTCPStreamLayerWith` / `NewTLSStreamLayerWith`), and the pprof starter binds through a package variable. Production leaves both at `net.Listen`.
+No behaviour change. The Raft transport takes an optional listen function (`raft.NodeConfig.ListenFunc`, and `security.NewPlainTCPStreamLayerWith` / `NewTLSStreamLayerWith`), and the pprof starter binds through a package variable. Production leaves both at their defaults (`net.Listen`, or `tls.Listen` for a TLS Raft transport).
 
-Tests now hand over a port they hold instead of releasing it and binding it again, which let a parallel test take it (`bind: address already in use` in CI). A test that needs a peer that is down uses `127.0.0.1:1`, which refuses at once, instead of a released port.
+Tests now hand over a port they hold instead of releasing it and binding it again, which let a parallel test take it (`bind: address already in use` in CI). A test that restarts a node on the same address still binds it again after the first node stops. A test that needs a peer that is down uses `127.0.0.1:1`, which refuses at once, instead of a released port.
 
 ## New: backup destinations and the edge-sync relay bucket get a write check ([#2080](https://github.com/Basekick-Labs/arc/issues/2080))
 

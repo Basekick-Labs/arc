@@ -78,7 +78,15 @@ func TestNodeStartFailureReleasesRaftPort(t *testing.T) {
 	if calls != 1 || got == nil {
 		t.Fatalf("ListenFunc called %d times (listener %v), want once", calls, got)
 	}
-	if _, err := got.Accept(); !errors.Is(err, net.ErrClosed) {
+	// A deadline, so a listener left open fails the test instead of
+	// blocking it: the transport's own accept goroutine would be waiting on
+	// the same listener.
+	tl, ok := got.(*net.TCPListener)
+	if !ok {
+		t.Fatalf("adopted listener is %T", got)
+	}
+	_ = tl.SetDeadline(time.Now().Add(time.Second))
+	if _, err := tl.Accept(); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("Raft listener still open after a failed Start: Accept = %v", err)
 	}
 }

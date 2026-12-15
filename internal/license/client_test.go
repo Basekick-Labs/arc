@@ -257,7 +257,8 @@ func TestRuntimeBootRejectionCannotResurrectCache(t *testing.T) {
 		t.Fatalf("want definitive boot rejection: %v", err)
 	}
 	ts.Close()
-	restarted := newTestClient(t, ts.URL, c.cacheDir)
+	// A down server: RefusedAddr, not the closed ts.URL (#2071).
+	restarted := newTestClient(t, "http://"+testnet.RefusedAddr, c.cacheDir)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
 	defer cancel()
 	if _, _, err := restarted.ActivateOrVerifyResilient(ctx); err == nil {
