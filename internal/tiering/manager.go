@@ -986,6 +986,12 @@ func (m *Manager) Reconcile(ctx context.Context, window time.Duration) (Reconcil
 	if m.roleGated() {
 		return ReconcileResult{}, ErrMigrationRoleGated
 	}
+	if m.ColdWritesBlocked() != "" {
+		// The sweep confirms a cold copy by its metadata only, which a store
+		// that will not decrypt it still answers: it must not release the
+		// hot copy, the only readable one (#2079).
+		return ReconcileResult{}, ErrColdWriteBlocked
+	}
 	if m.licenseClient != nil && !m.licenseClient.CanUseTieredStorage() {
 		return ReconcileResult{}, nil
 	}
@@ -1728,7 +1734,15 @@ func (m *Manager) syncColdTierMetadata(ctx context.Context) (int, error) {
 	if err := flushBatch(); err != nil {
 		return synced, err
 	}
-	objectCount := len(objects)
+	// Arc's reserved roots (the startup write check's probe, #2079) are not
+	// cold data: a listing holding only those is an empty store to the
+	// reader-retire guard, which reads "empty" as "the wrong store".
+	objectCount := 0
+	for _, o := range objects {
+		if root, _, _ := strings.Cut(o.Path, "/"); !storage.IsReservedRootDir(root) {
+			objectCount++
+		}
+	}
 	objects = nil
 	cleaned = nil
 

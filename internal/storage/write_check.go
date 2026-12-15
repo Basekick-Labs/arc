@@ -252,25 +252,28 @@ func cleanupWriteCheck(ctx context.Context, b Backend, key string, timeout time.
 	return b.Delete(dctx, key)
 }
 
-// SweepWriteChecks deletes probe objects earlier checks left behind (a crash
-// between write and delete, or a store that refused a delete then and allows
-// it now). Best effort: errors are returned for logging only.
-func SweepWriteChecks(ctx context.Context, b Backend) (int, error) {
+// SweepWriteChecks deletes up to limit probe objects earlier checks left
+// behind (a crash between write and delete, or a store that refused a delete
+// then and allows it now). Best effort: it reports how many it removed and
+// how many deletes failed; err is only a failed listing. A context that runs
+// out stops it quietly.
+func SweepWriteChecks(ctx context.Context, b Backend, limit int) (removed, failed int, err error) {
 	keys, err := b.List(ctx, WriteCheckRoot+"/")
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	removed := 0
-	var errs []error
 	for _, k := range keys {
+		if ctx.Err() != nil || removed+failed >= limit {
+			break
+		}
 		if !strings.HasSuffix(k, writeCheckSuffix) {
 			continue
 		}
 		if err := b.Delete(ctx, k); err != nil {
-			errs = append(errs, err)
+			failed++
 			continue
 		}
 		removed++
 	}
-	return removed, errors.Join(errs...)
+	return removed, failed, nil
 }

@@ -217,9 +217,9 @@ func TestSweepWriteChecks(t *testing.T) {
 	ctx := context.Background()
 	_ = b.Backend.Write(ctx, WriteCheckRoot+"/old1.probe", []byte("x"))
 	_ = b.Backend.Write(ctx, WriteCheckRoot+"/other.txt", []byte("x"))
-	n, err := SweepWriteChecks(ctx, b)
-	if err != nil || n != 1 {
-		t.Fatalf("sweep removed %d (%v), want 1", n, err)
+	n, failed, err := SweepWriteChecks(ctx, b, 100)
+	if err != nil || n != 1 || failed != 0 {
+		t.Fatalf("sweep removed %d, failed %d (%v), want 1, 0", n, failed, err)
 	}
 	if left := probesLeft(t, b); len(left) != 1 || !strings.HasSuffix(left[0], "other.txt") {
 		t.Fatalf("left %v, want only the non-probe key", left)

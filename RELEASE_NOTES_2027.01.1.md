@@ -14,15 +14,19 @@ Now:
   - A missing bucket is refused at once.
   - A full local volume, and a delete the store refuses (WORM, Object Lock, retention), only log a warning.
   - Cluster readers on a shared object store skip the check, because they never write there.
-- **The cold tier gets the same check.** On a failure Arc starts anyway, migration to cold is off, files stay hot, and Arc logs an Error naming what to grant. A manual migration to cold answers 503.
+  - An IAM or bucket policy scoped by key must allow `PutObject`, `GetObject` and `DeleteObject` on `<prefix>/_arc_write_check/*`.
+- **The cold tier gets the same check.**
+  - When the cold store refuses (a permission error, a missing bucket), Arc starts anyway: migration to cold and reconciliation are off on that node until a restart, and files stay hot.
+  - Arc logs an Error naming what to grant, the tiering status reports the block (`cold_writes_blocked`), and a manual migration to cold or a reconciliation answers 503.
+  - A cold store that is only unreachable at boot (timeouts, 5xx) does not block anything: as before, cycles fail until it answers.
 - **S3 errors** that are an SSE-KMS denial now say which `kms:` action is missing, on writes, multipart uploads, copies and reads.
-- **A query** that the object store refuses with HTTP 403 ends with a hint: check Arc's credentials, the bucket policy and, if the bucket uses SSE-KMS, `kms:Decrypt` on its key.
+- **A query on S3 or GCS** that the object store refuses with HTTP 403 ends with a hint: check Arc's credentials, the bucket policy and, if the bucket uses SSE-KMS, `kms:Decrypt` on its key. An Azure query error does not carry the hint, because DuckDB reports it differently.
 - `storage.startup_write_check` (default `true`) turns the check off.
 
 ## Upgrade note: Arc refuses to start when its primary store will not take a write ([#2079](https://github.com/Basekick-Labs/arc/issues/2079))
 
 - **Credentials that cannot write.** A node that writes, and whose credentials cannot write to or read back from the primary store, now fails at startup instead of starting and losing writes. That includes a standalone node deliberately given read-only credentials. Set `storage.startup_write_check = false` for such a node.
-- **A bucket that does not exist** is now refused at startup by stores that do not create a bucket on first write. Stores that do create one (SeaweedFS, MinIO) still create it, now during the check.
+- **A bucket that does not exist** is now refused at startup by stores that do not create a bucket on first write. A store that does create one (SeaweedFS) still creates it, now during the check.
 - **External Iceberg readers** of an SSE-KMS bucket also need `kms:Decrypt` on its key.
 
 ## Security: Go 1.26.12 and golang.org/x/net 0.64 ([#2073](https://github.com/Basekick-Labs/arc/issues/2073))

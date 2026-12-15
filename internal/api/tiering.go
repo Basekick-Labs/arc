@@ -347,6 +347,11 @@ func (h *TieringHandler) Reconcile(c *fiber.Ctx) error {
 				"error":   "Migration cycle already running",
 				"message": "A migration or reconciliation is already in progress on this node. Wait for it to complete.",
 			})
+		case errors.Is(err, tiering.ErrColdWriteBlocked):
+			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
+				"error":   "Reconciliation is off on this node",
+				"message": "The cold store failed the startup write check (" + h.manager.ColdWritesBlocked() + "). Fix the permissions on the cold store and restart.",
+			})
 		case errors.Is(err, tiering.ErrColdSyncFailed):
 			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
 				"error":   err.Error(),

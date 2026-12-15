@@ -118,6 +118,7 @@ func (s *Scheduler) Status() *SchedulerStatus {
 	}
 	if s.manager != nil {
 		status.RoleGated = s.manager.roleGated()
+		status.ColdWritesBlocked = s.manager.ColdWritesBlocked()
 	}
 
 	return status
@@ -150,6 +151,8 @@ func (s *Scheduler) runMigration() {
 		s.logger.Debug().Str("role", role).Msg("Scheduled migration cycle ran metadata sync only: node is not the primary writer")
 	case errors.Is(err, ErrMigrationCycleRunning):
 		s.logger.Warn().Msg("Scheduled migration cycle skipped: previous cycle still running")
+	case errors.Is(err, ErrColdWriteBlocked):
+		// Logged by runCycle; the block is reported in the scheduler status.
 	case err != nil:
 		s.logger.Error().Err(err).Msg("Scheduled migration cycle failed")
 	}

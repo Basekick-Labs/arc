@@ -8,7 +8,6 @@ import (
 
 	"github.com/basekick-labs/arc/internal/cluster"
 	"github.com/basekick-labs/arc/internal/config"
-	"github.com/basekick-labs/arc/internal/license"
 	"github.com/basekick-labs/arc/internal/storage"
 	"github.com/rs/zerolog"
 )
@@ -16,17 +15,19 @@ import (
 // primaryWriteCheckSkip says why this node skips the startup write check on
 // the primary store (#2079), or "" when it runs it. Only a licensed cluster
 // reader on a shared object store never writes there: on local storage with
-// replication a reader's puller writes, and a reader whose cluster does not
-// start (no licence, a coordinator failure) runs standalone and ingests, which
-// the deferred check after the role is known catches.
-func primaryWriteCheckSkip(cfg *config.Config, backend storage.Backend, lc *license.Client) string {
+// replication a reader's puller writes, and an unlicensed cluster never
+// starts, so its "reader" runs standalone and ingests. (A licensed reader on
+// an object store whose coordinator fails to start does not run standalone:
+// startup refuses it further down.) hasClustering is
+// licenseHasClustering(licenseClient).
+func primaryWriteCheckSkip(cfg *config.Config, backend storage.Backend, hasClustering bool) string {
 	if !cfg.Storage.StartupWriteCheck {
 		return "storage.startup_write_check is false"
 	}
 	if backend == nil {
 		return "no storage backend"
 	}
-	if cfg.Cluster.Enabled && licenseHasClustering(lc) && backend.Type() != "local" {
+	if cfg.Cluster.Enabled && hasClustering && backend.Type() != "local" {
 		if role, err := cluster.ResolveRole(cfg.Cluster.Role); err == nil && role == cluster.RoleReader {
 			return "cluster reader on a shared object store: it never writes the primary store"
 		}
@@ -46,12 +47,19 @@ func writeCheckBody(cfg *config.Config) string {
 // act on; a full local volume and a refused delete are logged and are not
 // errors.
 func runStartupWriteCheck(backend storage.Backend, cfg *config.Config, tier string, logger zerolog.Logger) error {
+	// The sweep has its own short budget and a cap: on a store that refuses
+	// deletes the leftovers grow by one per start, and the sweep must never
+	// eat the time the check itself needs.
+	sweepCtx, sweepCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	if n, failed, err := storage.SweepWriteChecks(sweepCtx, backend, 100); err != nil && !storage.IsStoreNotFound(err) {
+		logger.Warn().Err(err).Str("tier", tier).Msg("Could not list the probe objects earlier startup write checks left under " + storage.WriteCheckRoot + "/")
+	} else if failed > 0 {
+		logger.Warn().Str("tier", tier).Int("removed", n).Int("not_removed", failed).
+			Msg("Some probe objects earlier startup write checks left under " + storage.WriteCheckRoot + "/ could not be deleted (a store that refuses deletes keeps them); they are tiny and ignored by Arc")
+	}
+	sweepCancel()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	if n, err := storage.SweepWriteChecks(ctx, backend); err != nil {
-		logger.Warn().Err(err).Str("tier", tier).Int("removed", n).
-			Msg("Could not remove every probe object an earlier startup write check left under " + storage.WriteCheckRoot + "/; they are tiny and ignored by Arc")
-	}
 	start := time.Now()
 	deleteErr, err := storage.CheckWriteAccess(ctx, backend, storage.WriteCheckOptions{Body: writeCheckBody(cfg)})
 	var wc *storage.WriteCheckError
