@@ -58,7 +58,7 @@ func newFreshRig(t *testing.T) *freshRig {
 		}, 1))
 	}
 	row("cpu")
-	require.NoError(t, buffer.FlushAllAndWait(ctx))
+	require.NoError(t, buffer.FlushAllAndWait(freshTestCtx(t)))
 	row("fresh") // stays buffered: no request below may flush it
 
 	duck, err := database.New(&database.Config{MemoryLimit: "256MB", ThreadCount: 2, MaxConnections: 4, LocalStorageRoot: dataDir}, logger)
@@ -120,7 +120,7 @@ func (r *freshRig) sendValues(t *testing.T, method, path, body, token string, va
 	if values != nil {
 		req.Header[http.CanonicalHeaderKey(FreshnessHeader)] = values
 	}
-	resp, err := r.app.Test(req, -1)
+	resp, err := r.app.Test(req, freshTestMs)
 	require.NoError(t, err)
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
@@ -235,12 +235,12 @@ func TestFreshness_RefusedBeforeGovernance(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		req := httptest.NewRequest("GET", "/api/v1/query/cpu?database=default", nil)
 		req.Header.Set(FreshnessHeader, "flush")
-		resp, err := app.Test(req, -1)
+		resp, err := app.Test(req, freshTestMs)
 		require.NoError(t, err)
 		resp.Body.Close()
 		require.Equal(t, http.StatusForbidden, resp.StatusCode, "refused request %d", i)
 	}
-	resp, err := app.Test(httptest.NewRequest("GET", "/api/v1/query/cpu?database=default", nil), -1)
+	resp, err := app.Test(httptest.NewRequest("GET", "/api/v1/query/cpu?database=default", nil), freshTestMs)
 	require.NoError(t, err)
 	resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode, "the refused requests used the token's rate limit")
@@ -255,12 +255,12 @@ func TestFreshness_CORS(t *testing.T) {
 	req.Header.Set("Origin", "https://app.example")
 	req.Header.Set("Access-Control-Request-Method", "POST")
 	req.Header.Set("Access-Control-Request-Headers", FreshnessHeader)
-	resp, err := app.Test(req, -1)
+	resp, err := app.Test(req, freshTestMs)
 	require.NoError(t, err)
 	require.Contains(t, strings.ToLower(resp.Header.Get("Access-Control-Allow-Headers")), FreshnessHeader)
 	req = httptest.NewRequest(http.MethodPost, "/q", nil)
 	req.Header.Set("Origin", "https://app.example")
-	resp, err = app.Test(req, -1)
+	resp, err = app.Test(req, freshTestMs)
 	require.NoError(t, err)
 	exposed := resp.Header.Get("Access-Control-Expose-Headers")
 	require.Contains(t, exposed, FreshnessAnswerHeader)
