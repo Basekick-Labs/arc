@@ -2,7 +2,8 @@
 # Check one platform of a nightly image (#2087) against the night's assets:
 # /app/arc and /app/nightly.json byte for byte, the binary executable and
 # owned by arc (uid 1000), the seeded DuckDB extensions for that arch, the
-# user, the entrypoint and the revision label.
+# user, the entrypoint and the revision label. Nothing in the image is run,
+# so a foreign arch needs no emulation.
 #
 # usage: check.sh REF ARCH ASSETS_DIR REVISION
 #   REF   a local tag, or a registry reference (pulled for ARCH first)
@@ -37,10 +38,13 @@ print("%o %d:%d" % (m.mode & 0o7777, m.uid, m.gid))')
 n=$(docker cp --quiet "$cid:/home/arc/.duckdb" - | tar -tf - | grep -c "/linux_$arch/.*\.duckdb_extension$" || true)
 [ "$n" -gt 0 ] || fail "no linux_$arch DuckDB extensions in /home/arc/.duckdb"
 
-image=$(docker container inspect --format '{{.Image}}' "$cid")
-got=$(docker image inspect --format '{{.Architecture}} {{.Config.User}} {{json .Config.Entrypoint}}' "$image")
-[ "$got" = "$arch arc [\"./arc\"]" ] || fail "architecture/user/entrypoint is '$got'"
-label=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")
+# From the container, not docker image inspect: with the containerd image
+# store a pulled multi-platform reference resolves to the index, and image
+# inspect then reports the host's platform. The arch itself is proven above:
+# /app/arc is byte for byte arc-linux-$arch, and the extensions are linux_$arch.
+got=$(docker container inspect --format '{{.Config.User}} {{json .Config.Entrypoint}}' "$cid")
+[ "$got" = 'arc ["./arc"]' ] || fail "user/entrypoint is '$got'"
+label=$(docker container inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$cid")
 [ "$label" = "$revision" ] || fail "revision label '$label', expected $revision"
 
 echo "$ref ($arch): /app/arc and /app/nightly.json match, $n extensions, user arc"

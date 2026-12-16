@@ -20,7 +20,7 @@ cid=$(docker run -d --network none --read-only --user 1000:1000 -e HOME=/home/ar
   -e ARC_DATABASE_TEMP_DIRECTORY=$v/tmp -e ARC_COMPACTION_TEMP_DIRECTORY=$v/compaction \
   -e ARC_WAL_DIRECTORY=$v/wal -e ARC_TELEMETRY_DATA_DIR=$v -e ARC_BACKUP_LOCAL_PATH=$v/backups \
   --entrypoint /app/arc "$ref")
-trap 'docker rm -f "$cid" > /dev/null 2>&1 || true' EXIT
+trap 'docker rm -fv "$cid" > /dev/null 2>&1 || true' EXIT
 
 fail() {
   echo "::error::$ref: $1"
@@ -53,8 +53,11 @@ for _ in $(seq 1 60); do
 done
 [ "$flushed" = 1 ] || fail "the write was not flushed to Parquet within 60 s"
 
-n=$(inside curl -sf -XPOST http://127.0.0.1:8000/api/v1/query -H 'Content-Type: application/json' \
-  -d '{"sql":"SELECT count(*) AS n FROM cpu"}' | jq -r '.data[0][0]')
+if ! out=$(inside curl -sf -XPOST http://127.0.0.1:8000/api/v1/query -H 'Content-Type: application/json' \
+  -d '{"sql":"SELECT count(*) AS n FROM cpu"}'); then
+  fail "query refused"
+fi
+n=$(jq -r '.data[0][0]' <<<"$out")
 [ "$n" = 1 ] || fail "query returned '$n' rows, expected 1"
 
 echo "$ref: started read-only with no network, loaded spatial, wrote and read back a row"

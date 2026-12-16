@@ -1,7 +1,9 @@
 name: Nightly release
 
-# Nightly prerelease of main (#2036). Pull requests that touch this workflow
-# or the config-keys generator run it as a dry run: build and smoke test only.
+# Nightly prerelease of main (#2036), with its container image (#2087). Pull
+# requests that touch this workflow, the config-keys generator or the image
+# (Dockerfile, the extension seeder, scripts/nightly-image) run it as a dry
+# run: build, check and smoke test, nothing published or pushed.
 
 on:
   schedule:
@@ -267,8 +269,19 @@ jobs:
           set -euo pipefail
           seed="$RUNNER_TEMP/seed"
           mkdir -p "$seed"
-          GOCACHE=$(go env GOCACHE) GOMODCACHE=$(go env GOMODCACHE) HOME="$seed" \
-            go run -tags=duckdb_arrow ./scripts/duckdbseed
+          gocache=$(go env GOCACHE) gomodcache=$(go env GOMODCACHE)
+          # extensions.duckdb.org is a dependency of every nightly now: retry it.
+          for attempt in 1 2 3; do
+            rm -rf "$seed/.duckdb"
+            if GOCACHE=$gocache GOMODCACHE=$gomodcache HOME="$seed" go run -tags=duckdb_arrow ./scripts/duckdbseed; then
+              break
+            fi
+            if [ "$attempt" = 3 ]; then
+              echo "::error::seeding the DuckDB extensions failed 3 times"
+              exit 1
+            fi
+            sleep 20
+          done
           tar -C "$seed" -cf "$RUNNER_TEMP/duckdb-extensions-${{ matrix.arch }}.tar" .duckdb
 
       - name: Upload the seeded extensions
@@ -627,12 +640,21 @@ jobs:
         run: |
           set -uo pipefail
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          # The same newest-14 the publish job keeps, plus tonight's.
-          keep=$(gh api --method GET --paginate --slurp "repos/$REPOSITORY/releases" -F per_page=100 |
+          # The same newest-14 the publish job keeps, plus tonight's. Without
+          # the list, prune nothing: tonight's tag alone would select every
+          # other nightly's image, the published ones included.
+          if ! keep=$(gh api --method GET --paginate --slurp "repos/$REPOSITORY/releases" -F per_page=100 |
             jq -r '[add[] | select((.draft | not) and (.tag_name | test("^nightly-[0-9]{8}(\\.[0-9]+)?$")))]
               | sort_by([.tag_name[8:16], ((.tag_name | capture("\\.(?<n>[0-9]+)$").n) // "1" | tonumber)])
-              | reverse | .[:14][] | .tag_name')
-          scripts/nightly-image/prune.sh "$GITHUB_REPOSITORY_OWNER" arc "$NIGHTLY_TAG $keep"
+              | reverse | .[:14][] | .tag_name'); then
+            echo "::warning::could not list the nightly releases; no image pruned"
+            exit 0
+          fi
+          if ! grep -qxF "$NIGHTLY_TAG" <<<"$keep"; then
+            echo "::warning::the release list lacks $NIGHTLY_TAG; no image pruned"
+            exit 0
+          fi
+          scripts/nightly-image/prune.sh "$GITHUB_REPOSITORY_OWNER" arc "$keep"
 
   clean-failed-draft:
     name: Remove a failed draft

@@ -9,8 +9,12 @@
 # also points at one. Nothing else is touched: release images, their
 # untagged platform manifests and their .sig tags never match.
 #
-# The index is deleted before its platform manifests, so a failure part-way
-# leaves unreferenced manifests, never an index that points at a deleted one.
+# Three passes: read every candidate's platform manifests, delete the
+# indexes, then delete the platform manifests no remaining index points at
+# (a kept nightly, or a candidate whose delete failed). So a failure part-way
+# never leaves an index pointing at a deleted manifest. What it can leave is
+# untagged platform manifests: nothing finds those again once their index is
+# gone, so each such case is a warning.
 #
 # Never fails the run: the nightly is already published when this runs. Every
 # problem is a warning and a line in the step summary. Deleting needs the
@@ -23,12 +27,12 @@ keep_json=$(tr ' ' '\n' <<<"$keep" | grep -v '^$' | jq -R . | jq -cs .)
 summary=${GITHUB_STEP_SUMMARY:-/dev/null}
 
 warn() { echo "::warning::$1"; echo "- $1" >> "$summary"; }
-delete() { # delete ID WHAT
+delete() { # delete ID WHAT [WHAT_IF_LEFT]
   if [ "${DRY_RUN:-0}" = 1 ]; then echo "would delete $2"; return 0; fi
   if gh api --method DELETE "orgs/$owner/packages/container/$pkg/versions/$1" > /dev/null; then
     echo "deleted $2"
   else
-    warn "could not delete $2 (version $1); deleting needs the Admin role on the $pkg package for this repository"
+    warn "could not delete $2 (version $1)${3:+; $3}; deleting needs the Admin role on the $pkg package for this repository"
     return 1
   fi
 }
@@ -67,20 +71,51 @@ for digest in $(jq -r --argjson keep "$keep_json" '.[] | select(any(.metadata.co
   kept_children+=$c$'\n'
 done
 
-deleted=""
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# Pass 1: every candidate's platform manifests, before anything is deleted.
+i=0
 while read -r v; do
-  id=$(jq -r .id <<<"$v") name=$(jq -r .name <<<"$v") tags=$(jq -r .tags <<<"$v")
-  mine=""
-  if [ "$children_ok" = 1 ] && ! mine=$(children "$name"); then
-    warn "could not read $tags ($name); its platform manifests are left"
-    mine=""
+  i=$((i + 1))
+  echo "$v" > "$tmp/$i.json"
+  : > "$tmp/$i.children"
+  [ "$children_ok" = 1 ] || continue
+  name=$(jq -r .name <<<"$v")
+  if ! children "$name" > "$tmp/$i.children" < /dev/null; then
+    warn "could not read $(jq -r .tags <<<"$v") ($name); its platform manifests are left behind"
+    : > "$tmp/$i.children"
+    touch "$tmp/$i.unread"
   fi
-  delete "$id" "$tags ($name)" || continue
-  for c in $mine; do
-    grep -qxF "$c" <<<"$kept_children" && continue
-    grep -qxF "$c" <<<"$deleted" && continue
-    cid=$(jq -r --arg d "$c" '.[] | select(.name == $d and (.metadata.container.tags | length) == 0) | .id' <<<"$versions")
-    [ -n "$cid" ] || continue
-    delete "$cid" "platform manifest $c of $tags" && deleted+=$c$'\n'
-  done
 done <<<"$candidates"
+
+# Pass 2: the indexes. One that stays still points at its manifests.
+: > "$tmp/referenced"
+printf '%s' "$kept_children" >> "$tmp/referenced"
+: > "$tmp/gone"
+pruned=0
+for f in "$tmp"/*.json; do
+  b=${f%.json}
+  id=$(jq -r .id "$f") name=$(jq -r .name "$f") tags=$(jq -r .tags "$f")
+  if delete "$id" "$tags ($name)" < /dev/null; then
+    pruned=$((pruned + 1))
+    cat "$b.children" >> "$tmp/gone"
+  else
+    cat "$b.children" >> "$tmp/referenced"
+    # Its manifests are unknown, so any of them may be shared: delete none.
+    [ -e "$b.unread" ] && children_ok=0
+  fi
+done
+if [ "$children_ok" != 1 ]; then
+  [ "$pruned" -gt 0 ] && warn "the platform manifests of $pruned pruned nightly images are left behind; nothing will find them again"
+  exit 0
+fi
+
+# Pass 3: the platform manifests of deleted indexes that nothing else uses.
+sort -u "$tmp/gone" | while read -r c; do
+  [ -n "$c" ] || continue
+  grep -qxF "$c" "$tmp/referenced" && continue
+  cid=$(jq -r --arg d "$c" '.[] | select(.name == $d and (.metadata.container.tags | length) == 0) | .id' <<<"$versions")
+  [ -n "$cid" ] || continue
+  delete "$cid" "platform manifest $c" "nothing will find it again" < /dev/null || true
+done
