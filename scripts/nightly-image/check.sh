@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Check one platform of a nightly image (#2087) against the night's assets:
+# /app/arc and /app/nightly.json byte for byte, the binary executable and
+# owned by arc (uid 1000), the seeded DuckDB extensions for that arch, the
+# user, the entrypoint and the revision label.
+#
+# usage: check.sh REF ARCH ASSETS_DIR REVISION
+#   REF   a local tag, or a registry reference (pulled for ARCH first)
+#   ARCH  amd64 or arm64
+set -euo pipefail
+
+ref=$1 arch=$2 assets=$3 revision=$4
+fail() { echo "::error::$ref ($arch): $1"; exit 1; }
+
+case "$ref" in
+  *@sha256:*) docker pull --quiet --platform "linux/$arch" "$ref" > /dev/null ;;
+esac
+
+cid=$(docker create --platform "linux/$arch" "$ref")
+work=$(mktemp -d)
+trap 'docker rm -f "$cid" > /dev/null 2>&1 || true; rm -rf "$work"' EXIT
+
+docker cp --quiet "$cid:/app/arc" "$work/arc"
+cmp -s "$work/arc" "$assets/arc-linux-$arch" || fail "/app/arc differs from arc-linux-$arch"
+
+docker cp --quiet "$cid:/app/nightly.json" "$work/nightly.json"
+cmp -s "$work/nightly.json" "$assets/nightly.json" || fail "/app/nightly.json differs from the release's"
+
+mode=$(docker cp --quiet "$cid:/app/arc" - | tar -tvf - | awk '{print $1, $2}')
+[ "$mode" = "-rwxr-xr-x 1000/1000" ] || fail "/app/arc is '$mode', expected -rwxr-xr-x 1000/1000"
+
+n=$(docker cp --quiet "$cid:/home/arc/.duckdb" - | tar -tf - | grep -c "/linux_$arch/.*\.duckdb_extension$" || true)
+[ "$n" -gt 0 ] || fail "no linux_$arch DuckDB extensions in /home/arc/.duckdb"
+
+image=$(docker container inspect --format '{{.Image}}' "$cid")
+got=$(docker image inspect --format '{{.Architecture}} {{.Config.User}} {{json .Config.Entrypoint}}' "$image")
+[ "$got" = "$arch arc [\"./arc\"]" ] || fail "architecture/user/entrypoint is '$got'"
+label=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")
+[ "$label" = "$revision" ] || fail "revision label '$label', expected $revision"
+
+echo "$ref ($arch): /app/arc and /app/nightly.json match, $n extensions, user arc"

@@ -19,7 +19,12 @@ on:
       - scripts/arc-config-keys/**
       - scripts/check-glibc-floor.sh
       - scripts/setup-linux-release-toolchain.sh
+      - scripts/nightly-image/**
+      - scripts/duckdbseed/**
       - internal/config/default_keys*.go
+      - Dockerfile
+      - .dockerignore
+      - arc.toml
 
 concurrency:
   group: nightly-release-${{ github.ref }}
@@ -252,6 +257,28 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      # The image's DuckDB extensions (#2087), seeded here on the native runner
+      # for this arch: under QEMU in the image build it would take most of
+      # half an hour. Same go.mod, so the same DuckDB version as the binary.
+      # A tar, because upload-artifact skips the hidden .duckdb directory; and
+      # not named nightly-*, so assemble-assets does not ship it.
+      - name: Seed the image's DuckDB extensions
+        run: |
+          set -euo pipefail
+          seed="$RUNNER_TEMP/seed"
+          mkdir -p "$seed"
+          GOCACHE=$(go env GOCACHE) GOMODCACHE=$(go env GOMODCACHE) HOME="$seed" \
+            go run -tags=duckdb_arrow ./scripts/duckdbseed
+          tar -C "$seed" -cf "$RUNNER_TEMP/duckdb-extensions-${{ matrix.arch }}.tar" .duckdb
+
+      - name: Upload the seeded extensions
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-duckdb-${{ matrix.arch }}
+          path: ${{ runner.temp }}/duckdb-extensions-${{ matrix.arch }}.tar
+          if-no-files-found: error
+          retention-days: 1
+
   build-config-keys:
     name: Build default config keys
     needs: prepare
@@ -350,9 +377,171 @@ jobs:
         with:
           subject-path: dist/*
 
+  # The nightly container image (#2087): ghcr.io/basekick-labs/arc:<tag>, the
+  # release tag exactly. Built from the release's own assets (the Dockerfile's
+  # nightly target compiles nothing), checked byte for byte, run the way the
+  # Basekick platform runs it, and pushed BEFORE the release is published:
+  # publish needs this job, so every published nightly has its image. A push
+  # whose publish then fails leaves an image no release points at; consumers
+  # resolve the release first.
+  #
+  # Pull requests build and check both platforms and push nothing.
+  image:
+    name: Build the nightly image
+    needs: [prepare, build-binaries, attest]
+    if: ${{ !cancelled() && needs.prepare.outputs.build == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    env:
+      PUBLISH: ${{ needs.prepare.outputs.publish }}
+      NIGHTLY_TAG: ${{ needs.prepare.outputs.tag }}
+      DESCRIBE: ${{ needs.prepare.outputs.describe }}
+      ORDER: ${{ needs.prepare.outputs.order }}
+      BUILT_AT: ${{ needs.prepare.outputs.built_at }}
+      IMAGE: ghcr.io/basekick-labs/arc
+    steps:
+      # !cancelled() above lets this job run on a pull request, where attest
+      # is skipped. So check here what the needs gave us: a false if: would
+      # skip this job, then publish, and leave the run green with no nightly.
+      - name: Require the builds, and to publish, the attested assets
+        env:
+          BUILD_RESULT: ${{ needs.build-binaries.result }}
+          ATTEST_RESULT: ${{ needs.attest.result }}
+        run: |
+          set -euo pipefail
+          if [ "$BUILD_RESULT" != success ]; then
+            echo "::error::build-binaries: $BUILD_RESULT"
+            exit 1
+          fi
+          if [ "$PUBLISH" = true ]; then
+            if [ "$ATTEST_RESULT" != success ]; then
+              echo "::error::attest: $ATTEST_RESULT"
+              exit 1
+            fi
+            if [ "$GITHUB_RUN_ATTEMPT" != 1 ]; then
+              echo "::error::Do not re-run a nightly. Start a new workflow_dispatch run instead."
+              exit 1
+            fi
+          fi
+
+      - name: Check out the tested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Outside the checkout, so the ~200 MB of assets stay out of the main
+      # build context; they reach the build only as the "assets" context.
+      - name: Download the attested release payload
+        if: env.PUBLISH == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nightly-assets
+          path: ${{ runner.temp }}/assets
+
+      - name: Download the binaries (dry run)
+        if: env.PUBLISH != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: nightly-binary-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/assets
+
+      - name: Download the seeded extensions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-duckdb-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/duckdb
+
+      - name: Lay out the image assets
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/assets"
+          if [ "$PUBLISH" = true ]; then
+            sha256sum -c SHA256SUMS
+          else
+            jq -n --arg commit "$GITHUB_SHA" --arg describe "$DESCRIBE" \
+              --argjson order "$ORDER" --arg built_at "$BUILT_AT" \
+              '{commit:$commit, describe:$describe, order:$order, built_at:$built_at}' > nightly.json
+          fi
+          for arch in amd64 arm64; do
+            mkdir "duckdb-$arch"
+            tar -xf "$RUNNER_TEMP/duckdb/duckdb-extensions-$arch.tar" -C "duckdb-$arch"
+          done
+          {
+            echo --target=nightly
+            echo "--build-context=assets=$RUNNER_TEMP/assets"
+            echo "--build-arg=VERSION=$DESCRIBE"
+            echo --provenance=false
+            echo --sbom=false
+            echo "--label=org.opencontainers.image.revision=$GITHUB_SHA"
+            echo "--label=org.opencontainers.image.version=$DESCRIBE"
+            echo "--label=org.opencontainers.image.created=$BUILT_AT"
+            echo "--label=org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY"
+          } > "$RUNNER_TEMP/build-args"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build and check each platform
+        run: |
+          set -euo pipefail
+          mapfile -t args < "$RUNNER_TEMP/build-args"
+          for arch in amd64 arm64; do
+            docker buildx build "${args[@]}" --platform "linux/$arch" --load -t "arc-nightly:$arch" .
+            scripts/nightly-image/check.sh "arc-nightly:$arch" "$arch" "$RUNNER_TEMP/assets" "$GITHUB_SHA"
+          done
+
+      - name: Run the amd64 image as the platform does
+        run: scripts/nightly-image/smoke.sh arc-nightly:amd64 "$DESCRIBE"
+
+      - name: Log in to GHCR
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      # The same build, both platforms, from the builder's cache. What is
+      # checked is what the registry serves at the digest the push returned.
+      - name: Push and check the image
+        if: env.PUBLISH == 'true'
+        run: |
+          set -euo pipefail
+          mapfile -t args < "$RUNNER_TEMP/build-args"
+          docker buildx build "${args[@]}" --platform linux/amd64,linux/arm64 --push \
+            -t "$IMAGE:$NIGHTLY_TAG" --metadata-file "$RUNNER_TEMP/metadata.json" .
+          digest=$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/metadata.json")
+          if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::bad pushed digest '$digest'"
+            exit 1
+          fi
+          platforms=$(docker buildx imagetools inspect --raw "$IMAGE@$digest" |
+            jq -r '[.manifests[] | .platform.os + "/" + .platform.architecture] | sort | join(",")')
+          if [ "$platforms" != linux/amd64,linux/arm64 ]; then
+            echo "::error::$IMAGE@$digest holds [$platforms]"
+            exit 1
+          fi
+          tagged=$(docker buildx imagetools inspect "$IMAGE:$NIGHTLY_TAG" --format '{{json .Manifest}}' | jq -r .digest)
+          if [ "$tagged" != "$digest" ]; then
+            echo "::error::$IMAGE:$NIGHTLY_TAG is $tagged, pushed $digest"
+            exit 1
+          fi
+          for arch in amd64 arm64; do
+            scripts/nightly-image/check.sh "$IMAGE@$digest" "$arch" "$RUNNER_TEMP/assets" "$GITHUB_SHA"
+          done
+          echo "Image: \`$IMAGE:$NIGHTLY_TAG\` ($digest)" >> "$GITHUB_STEP_SUMMARY"
+
   publish:
     name: Publish the nightly prerelease
-    needs: [prepare, assemble-assets, attest]
+    needs: [prepare, assemble-assets, attest, image]
     if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -411,9 +600,43 @@ jobs:
             gh release delete "$tag" --repo "$REPOSITORY" --yes --cleanup-tag
           done
 
+  # Images go the way of their releases (#2087): keep the newest 14
+  # published nightlies' images. Never fails the run, the nightly is already
+  # out; problems are warnings in the summary (see the script).
+  prune-images:
+    name: Prune old nightly images
+    needs: [prepare, publish]
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPOSITORY: ${{ github.repository }}
+      NIGHTLY_TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - name: Check out the tested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prune
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          # The same newest-14 the publish job keeps, plus tonight's.
+          keep=$(gh api --method GET --paginate --slurp "repos/$REPOSITORY/releases" -F per_page=100 |
+            jq -r '[add[] | select((.draft | not) and (.tag_name | test("^nightly-[0-9]{8}(\\.[0-9]+)?$")))]
+              | sort_by([.tag_name[8:16], ((.tag_name | capture("\\.(?<n>[0-9]+)$").n) // "1" | tonumber)])
+              | reverse | .[:14][] | .tag_name')
+          scripts/nightly-image/prune.sh "$GITHUB_REPOSITORY_OWNER" arc "$NIGHTLY_TAG $keep"
+
   clean-failed-draft:
     name: Remove a failed draft
-    needs: [prepare, build-binaries, build-config-keys, assemble-assets, attest, publish]
+    needs: [prepare, build-binaries, build-config-keys, assemble-assets, attest, image, publish]
     if: >-
       always() && needs.prepare.outputs.publish == 'true' &&
       (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
