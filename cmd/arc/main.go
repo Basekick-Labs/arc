@@ -2977,6 +2977,7 @@ func main() {
 	}
 
 	// Initialize HTTP server
+	maxConns := resolveMaxConnections(cfg, log.Logger)
 	serverConfig := &api.ServerConfig{
 		Host:           cfg.Server.Host,
 		Port:           cfg.Server.Port,
@@ -2984,7 +2985,7 @@ func main() {
 		WriteTimeout:   time.Duration(cfg.Server.WriteTimeout) * time.Second,
 		IdleTimeout:    time.Duration(cfg.Server.IdleTimeout) * time.Second,
 		MaxPayloadSize: cfg.Server.MaxPayloadSize,
-		MaxConnections: cfg.Server.MaxConnections,
+		MaxConnections: maxConns,
 		TLSEnabled:     cfg.Server.TLSEnabled,
 		TLSCertFile:    cfg.Server.TLSCertFile,
 		TLSKeyFile:     cfg.Server.TLSKeyFile,

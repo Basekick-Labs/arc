@@ -26,10 +26,11 @@ tls_enabled = false
 # max_payload_size. ARC_SERVER_MAX_UNAUTHENTICATED_PAYLOAD_SIZE
 # max_unauthenticated_payload_size = "64KB"
 # Most HTTP API connections served at once (#2089). Over it, plain HTTP is
-# answered 503 and TLS is closed. 0 (default) keeps the previous limit of
-# 262144. Set it below the open-file limit to refuse a flood before file
-# descriptors run out. Idle keep-alive connections count; Flight SQL's port
-# does not. Not database.max_connections (the DuckDB pool).
+# answered 503 and TLS is closed. 0 (default) derives it at startup from the
+# open-file limit, leaving a reserve for Arc's own files: the startup log shows
+# the value and its source (#2093). Idle keep-alive connections, health probes
+# and cluster-internal requests count; Flight SQL, Raft and peer fetch do not. Not
+# database.max_connections (the DuckDB pool).
 # ARC_SERVER_MAX_CONNECTIONS
 # max_connections = 10000
 
