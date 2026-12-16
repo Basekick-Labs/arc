@@ -2,6 +2,18 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Fix: the cluster peer listener backs off instead of spinning when it cannot accept ([#2090](https://github.com/Basekick-Labs/arc/issues/2090))
+
+**Who is affected:** cluster deployments whose process runs out of file descriptors, for example under a connection flood or a low open-file limit. Clustering is an Enterprise feature.
+
+Until now, when Arc failed to accept a connection on the cluster peer port, it logged the error and retried at once. Out of file descriptors, that loop spun at full CPU and wrote one error line per attempt until descriptors came back. It now behaves as the HTTP listener has since [#2089](https://github.com/Basekick-Labs/arc/issues/2089):
+- **Out of descriptors or buffers:** Arc waits before retrying, starting at 5 ms and doubling up to 1 s. It logs one warning a minute with a `failed_accepts` count and the advice to raise the process's open-file limit.
+- **A connection that fails during accept:** for example, a peer that reset. Arc skips that connection without waiting; after 100 such failures in a row, it waits like any other error.
+- **Any other accept error:** Arc waits the same way and logs it at error level once a minute, with its own count. It does not stop accepting, because nothing would restart peer accepts while the node stays up.
+- **Shutdown:** shutting down wakes a waiting retry, so shutdown is not delayed.
+- **Hardening:** if the peer listener is ever closed while the node is still running, Arc logs that at error level and stops accepting on it, instead of spinning. Today only shutdown closes it.
+
+The Raft listener already had its own backoff and is unchanged.
 ## Upgrade note: `server.max_connections` defaults to a cap derived from the open-file limit ([#2093](https://github.com/Basekick-Labs/arc/issues/2093))
 
 **Who is affected:** deployments that leave `server.max_connections` unset and run under an open-file **hard** limit below about 350,000:

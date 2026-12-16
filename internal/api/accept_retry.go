@@ -2,22 +2,16 @@ package api
 
 import (
 	"context"
-	"errors"
 	"net"
 	"sync"
-	"syscall"
 	"time"
 
+	"github.com/basekick-labs/arc/internal/netutil"
 	"github.com/rs/zerolog"
 )
 
-// Backoff for an accept that failed because the process or the system is out
-// of a resource: the schedule net/http's Server.Serve uses.
-const (
-	acceptRetryMinDelay = 5 * time.Millisecond
-	acceptRetryMaxDelay = time.Second
-	acceptRetryLogEvery = time.Minute
-)
+// How often a listener that keeps failing to accept warns.
+const acceptRetryLogEvery = time.Minute
 
 // retryListener keeps a server listening when the process runs out of file
 // descriptors (#2089). fasthttp's accept loop treats every accept error other
@@ -40,9 +34,7 @@ type retryListener struct {
 	sleep func(d time.Duration, done <-chan struct{}) bool
 	now   func() time.Time
 
-	mu      sync.Mutex
-	lastLog time.Time
-	failed  int // failed accepts since the last warning
+	warn netutil.LogLimiter // the exhaustion warning, with failed accepts since the last
 }
 
 func newRetryListener(ln net.Listener, logger zerolog.Logger) *retryListener {
@@ -50,48 +42,10 @@ func newRetryListener(ln net.Listener, logger zerolog.Logger) *retryListener {
 		Listener: ln,
 		logger:   logger,
 		done:     make(chan struct{}),
-		sleep:    sleepOrDone,
+		sleep:    netutil.SleepOrDone,
 		now:      time.Now,
+		warn:     netutil.LogLimiter{Every: acceptRetryLogEvery},
 	}
-}
-
-// sleepOrDone sleeps for d and reports true, or reports false as soon as done
-// is closed.
-func sleepOrDone(d time.Duration, done <-chan struct{}) bool {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-t.C:
-		return true
-	case <-done:
-		return false
-	}
-}
-
-// isAcceptConnError reports whether an accept error belongs to the one
-// connection being accepted, not to the listener: a peer that reset or a
-// network error the kernel reports at accept. Linux's accept(2) says to treat
-// these like EAGAIN; net/http retries ECONNRESET too. Go's runtime already
-// retries EINTR, EAGAIN and ECONNABORTED itself.
-func isAcceptConnError(err error) bool {
-	for _, errno := range []syscall.Errno{
-		syscall.ECONNRESET, syscall.EPROTO, syscall.ENOPROTOOPT, syscall.EHOSTDOWN,
-		syscall.EHOSTUNREACH, syscall.EOPNOTSUPP, syscall.ENETUNREACH, syscall.ENETDOWN,
-	} {
-		if errors.Is(err, errno) {
-			return true
-		}
-	}
-	return false
-}
-
-// isAcceptExhaustion reports whether an accept error means the process or the
-// system is out of a resource that closing connections gives back.
-func isAcceptExhaustion(err error) bool {
-	return errors.Is(err, syscall.EMFILE) ||
-		errors.Is(err, syscall.ENFILE) ||
-		errors.Is(err, syscall.ENOBUFS) ||
-		errors.Is(err, syscall.ENOMEM)
 }
 
 // Accept returns the next connection, waiting out resource exhaustion.
@@ -102,21 +56,14 @@ func (l *retryListener) Accept() (net.Conn, error) {
 		if err == nil {
 			return c, nil
 		}
-		if isAcceptConnError(err) {
+		if netutil.IsAcceptConnError(err) {
 			// That connection is gone; the next one is not affected.
 			continue
 		}
-		if !isAcceptExhaustion(err) {
+		if !netutil.IsAcceptExhaustion(err) {
 			return nil, err
 		}
-		if delay == 0 {
-			delay = acceptRetryMinDelay
-		} else {
-			delay *= 2
-		}
-		if delay > acceptRetryMaxDelay {
-			delay = acceptRetryMaxDelay
-		}
+		delay = netutil.NextAcceptDelay(delay)
 		l.logExhaustion(err)
 		if !l.sleep(delay, l.done) {
 			return nil, net.ErrClosed
@@ -127,17 +74,10 @@ func (l *retryListener) Accept() (net.Conn, error) {
 // logExhaustion warns at most once a minute, with the number of failed
 // accepts since the previous warning, this one included.
 func (l *retryListener) logExhaustion(err error) {
-	l.mu.Lock()
-	l.failed++
-	now := l.now()
-	if !l.lastLog.IsZero() && now.Sub(l.lastLog) < acceptRetryLogEvery {
-		l.mu.Unlock()
+	failed, ok := l.warn.Note(l.now())
+	if !ok {
 		return
 	}
-	failed := l.failed
-	l.lastLog = now
-	l.failed = 0
-	l.mu.Unlock()
 
 	l.logger.Warn().
 		Err(err).
