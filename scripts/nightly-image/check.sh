@@ -26,8 +26,13 @@ cmp -s "$work/arc" "$assets/arc-linux-$arch" || fail "/app/arc differs from arc-
 docker cp --quiet "$cid:/app/nightly.json" "$work/nightly.json"
 cmp -s "$work/nightly.json" "$assets/nightly.json" || fail "/app/nightly.json differs from the release's"
 
-mode=$(docker cp --quiet "$cid:/app/arc" - | tar -tvf - | awk '{print $1, $2}')
-[ "$mode" = "-rwxr-xr-x 1000/1000" ] || fail "/app/arc is '$mode', expected -rwxr-xr-x 1000/1000"
+# Python's tarfile, not tar -tv: GNU tar and bsdtar print owners differently.
+mode=$(docker cp --quiet "$cid:/app/arc" - | python3 -c '
+import sys, tarfile
+m = tarfile.open(fileobj=sys.stdin.buffer, mode="r|").next()
+sys.stdin.buffer.read()  # drain, or docker cp dies of SIGPIPE under pipefail
+print("%o %d:%d" % (m.mode & 0o7777, m.uid, m.gid))')
+[ "$mode" = "755 1000:1000" ] || fail "/app/arc is mode/owner '$mode', expected 755 1000:1000"
 
 n=$(docker cp --quiet "$cid:/home/arc/.duckdb" - | tar -tf - | grep -c "/linux_$arch/.*\.duckdb_extension$" || true)
 [ "$n" -gt 0 ] || fail "no linux_$arch DuckDB extensions in /home/arc/.duckdb"
