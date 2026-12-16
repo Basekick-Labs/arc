@@ -126,9 +126,16 @@ func TestUnauthBodyLimitOffInstallsNothing(t *testing.T) {
 	if after := reflect.ValueOf(srv.app.Server().ErrorHandler).Pointer(); after != before {
 		t.Fatal("ErrorHandler replaced with the key off")
 	}
-	// A fresh Fiber app's handler is the same function: NewServer adds none.
-	if fresh := reflect.ValueOf(fiber.New().Server().ErrorHandler).Pointer(); fresh != before {
-		t.Fatal("NewServer's ErrorHandler is not Fiber's")
+	// The unchanged handler is not the gate's: a body over the gate's limit
+	// with a Content-Length within max_payload_size, which the gate would
+	// answer 401, gets Fiber's 413. (NewServer wraps Fiber's handler for
+	// idle connections since #2094, so a pointer comparison with a fresh
+	// Fiber app no longer applies.)
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.SetContentLength(gateLimit * 4)
+	srv.app.Server().ErrorHandler(ctx, fasthttp.ErrBodyTooLarge)
+	if got := ctx.Response.StatusCode(); got != fiber.StatusRequestEntityTooLarge {
+		t.Fatalf("key off: an over-limit body answered %d, want 413", got)
 	}
 }
 
