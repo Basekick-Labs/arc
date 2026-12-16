@@ -2,6 +2,20 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Fix: running out of file descriptors no longer stops the API server, and `server.max_connections` caps HTTP connections ([#2089](https://github.com/Basekick-Labs/arc/issues/2089))
+
+**Who is affected:** any deployment that can receive more connections than its open-file limit allows.
+
+Arc used to exit in that case. Once the process ran out of file descriptors, accepting the next connection failed with "too many open files", the HTTP server stopped serving, and Arc logged `Failed to start server` at fatal level and exited.
+
+Now:
+- **When accepting fails for lack of descriptors or buffers** (EMFILE, ENFILE, ENOBUFS, ENOMEM), Arc waits and retries, starting at 5 ms and doubling to 1 s, the schedule `net/http` uses. It serves again as soon as connections close. It logs a warning at most once a minute, with the count of failed accepts. This covers the HTTP API in plain HTTP, TLS and FIPS builds, and the Flight SQL server's internal bridge.
+- **New `server.max_connections`** (`ARC_SERVER_MAX_CONNECTIONS`) sets the most connections the HTTP API serves at once. Over it, a plain-HTTP connection is answered `503 Service Unavailable` and closed. A TLS connection is closed without a response. Arc logs a warning at most once a minute while it refuses connections.
+  - **Default:** `0`, which keeps the previous limit of 262,144.
+  - **Sizing:** to refuse a flood before descriptors run out, set it below the process's open-file limit, leaving room for Arc's own files (Parquet, the WAL, SQLite, DuckDB).
+  - **What counts:** idle keep-alive connections count for as long as they stay open (`server.idle_timeout`, 120 s by default). Health probes and cluster-internal requests use this same listener, so they are refused too when it is full. Flight SQL's port is not counted.
+  - **Not to be confused with** `database.max_connections`, the DuckDB connection pool.
+
 ## Internal: listener hooks so tests hold their ports from reservation to serving ([#2071](https://github.com/Basekick-Labs/arc/issues/2071))
 
 No behaviour change. The Raft transport takes an optional listen function (`raft.NodeConfig.ListenFunc`, and `security.NewPlainTCPStreamLayerWith` / `NewTLSStreamLayerWith`), and the pprof starter binds through a package variable. Production leaves both at their defaults (`net.Listen`, or `tls.Listen` for a TLS Raft transport).

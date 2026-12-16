@@ -306,7 +306,10 @@ func (s *FlightSQLServer) Listen() error {
 			return fmt.Errorf("listen for Flight SQL on %s: %w", addr, err)
 		}
 	}
-	s.bridgeLn = bridgeLn
+	// Behind a retryListener like the API's (#2089): out of descriptors, the
+	// bridge would otherwise stop accepting until a restart. Stored wrapped,
+	// so Shutdown's Close also wakes an accept waiting out exhaustion.
+	s.bridgeLn = newRetryListener(bridgeLn, s.logger)
 	s.service.baseURL = "http://" + bridgeLn.Addr().String()
 	s.flightLn = newFlightSQLConnTracker(ln)
 	s.flight.InitListener(s.flightLn)

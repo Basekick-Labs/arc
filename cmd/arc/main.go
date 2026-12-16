@@ -2984,6 +2984,7 @@ func main() {
 		WriteTimeout:   time.Duration(cfg.Server.WriteTimeout) * time.Second,
 		IdleTimeout:    time.Duration(cfg.Server.IdleTimeout) * time.Second,
 		MaxPayloadSize: cfg.Server.MaxPayloadSize,
+		MaxConnections: cfg.Server.MaxConnections,
 		TLSEnabled:     cfg.Server.TLSEnabled,
 		TLSCertFile:    cfg.Server.TLSCertFile,
 		TLSKeyFile:     cfg.Server.TLSKeyFile,
