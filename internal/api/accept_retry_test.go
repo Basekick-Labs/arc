@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/basekick-labs/arc/internal/netutil"
 	"github.com/gofiber/fiber/v2"
 	"github.com/rs/zerolog"
 )
@@ -135,24 +136,6 @@ func TestRetryListenerReturnsOtherErrors(t *testing.T) {
 	}
 }
 
-func TestRetryListenerExhaustionErrnos(t *testing.T) {
-	for _, errno := range []syscall.Errno{syscall.EMFILE, syscall.ENFILE, syscall.ENOBUFS, syscall.ENOMEM} {
-		if !isAcceptExhaustion(acceptErr(errno)) {
-			t.Errorf("%v is not treated as exhaustion", errno)
-		}
-	}
-	for _, errno := range []syscall.Errno{syscall.EINVAL, syscall.EBADF, syscall.ECONNRESET} {
-		if isAcceptExhaustion(acceptErr(errno)) {
-			t.Errorf("%v is treated as exhaustion", errno)
-		}
-	}
-	for _, errno := range []syscall.Errno{syscall.ECONNRESET, syscall.EPROTO, syscall.ENETDOWN, syscall.EHOSTUNREACH} {
-		if !isAcceptConnError(acceptErr(errno)) || isAcceptConnError(acceptErr(syscall.EMFILE)) {
-			t.Errorf("%v is not a per-connection accept error", errno)
-		}
-	}
-}
-
 // A per-connection accept error (a peer that reset before accept) is skipped
 // at once: no backoff, no warning, and the next connection is accepted.
 func TestRetryListenerSkipsPerConnectionErrors(t *testing.T) {
@@ -250,7 +233,7 @@ func TestRetryListenerWarnsAtMostOnceAMinute(t *testing.T) {
 func TestFiberKeepsServingThroughAcceptExhaustion(t *testing.T) {
 	inner := newScripted(t)
 	l := newRetryListener(inner, zerolog.Nop())
-	l.sleep = func(d time.Duration, done <-chan struct{}) bool { return sleepOrDone(time.Millisecond, done) }
+	l.sleep = func(d time.Duration, done <-chan struct{}) bool { return netutil.SleepOrDone(time.Millisecond, done) }
 
 	app := fiber.New(fiber.Config{DisableStartupMessage: true})
 	app.Get("/ping", func(c *fiber.Ctx) error { return c.SendString("pong") })
