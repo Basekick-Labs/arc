@@ -2,6 +2,24 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Upgrade note: `server.max_connections` defaults to a cap derived from the open-file limit ([#2093](https://github.com/Basekick-Labs/arc/issues/2093))
+
+**Who is affected:** deployments that leave `server.max_connections` unset and run under an open-file **hard** limit below about 350,000:
+- **deb, rpm and Arch packages:** the shipped systemd unit sets `LimitNOFILE=65535`, so the cap goes from 262,144 to **49,152**.
+- **Hosts or containers with a low hard limit**, for example `--ulimit nofile=1024:1024`: about 768, less with a large DuckDB pool.
+- **Unchanged in practice:** stock Docker and Kubernetes (a hard limit of about one million), and systemd's own default (hard 524,288). The derived cap reaches the old 262,144 there.
+
+Before, `0` meant fasthttp's limit of 262,144, far above a typical open-file limit, so a connection flood still exhausted descriptors and Arc's own file opens failed with it. Now `0` makes Arc compute a cap at startup:
+- **Limit:** the open-file limit as the process runs with it. Go raises the soft limit to the hard limit at startup, so the hard limit is what counts.
+- **Reserve** for Arc's own files: a quarter of the limit, and at least 256 plus 8 per `database.max_connections` (DuckDB's open files grow with concurrent queries).
+- **Cap:** the limit minus the reserve, but at least a quarter of the limit, and never above 262,144.
+- **Startup log:** shows the cap, its source, the limit and the reserve. Arc also warns when the open-file limit is below 4,096.
+
+**Action to consider on upgrade:**
+- **A node that serves many concurrent clients** (or many idle keep-alive connections, which hold a slot for `server.idle_timeout`) under a low hard limit may now answer `503` where it used to serve. Raise the open-file limit, or set `server.max_connections` explicitly. An explicit value is used as set; Arc warns when it leaves fewer than 256 descriptors for its own files.
+- **Health probes and cluster-internal requests share the cap.** While it is full they are refused too, and a liveness probe can restart the pod. That is no worse than the descriptor exhaustion it prevents (probes then hung), but size the limit for your keep-alive load.
+- **Flight SQL connections are not counted:** its listener has no cap, and its connections use the reserve. A Flight SQL flood can still exhaust descriptors.
+
 ## Upgrade note: with `server.host` unset, the API also accepts IPv6 connections ([#2091](https://github.com/Basekick-Labs/arc/issues/2091))
 
 **Who is affected:**
@@ -29,10 +47,10 @@ Arc used to exit in that case. Once the process ran out of file descriptors, acc
 Now:
 - **When accepting fails for lack of descriptors or buffers** (EMFILE, ENFILE, ENOBUFS, ENOMEM), Arc waits and retries, starting at 5 ms and doubling to 1 s, the schedule `net/http` uses. It accepts again as soon as connections close. It logs a warning at most once a minute, with the count of failed accepts. This covers the HTTP API in plain HTTP, TLS and FIPS builds, and the Flight SQL server's internal bridge.
   - **Accept errors that belong to one connection** (a peer that reset, ECONNRESET, EPROTO and the other network errors Linux documents for `accept`) are skipped at once. They used to stop the server too.
-  - **Arc stays up, but it is not healthy while descriptors are exhausted.** Its own file opens fail as well: a flush that cannot create its Parquet file drops the rows it holds, unless the WAL has a copy. Health probes wait in the accept queue instead of being refused, so a supervisor that relied on Arc exiting no longer gets that signal; a liveness probe with a timeout still catches it. Setting `server.max_connections` below the open-file limit is what keeps descriptors free for Arc's own files.
+  - **Arc stays up, but it is not healthy while descriptors are exhausted.** Its own file opens fail as well: a flush that cannot create its Parquet file drops the rows it holds, unless the WAL has a copy. Health probes wait in the accept queue instead of being refused, so a supervisor that relied on Arc exiting no longer gets that signal; a liveness probe with a timeout still catches it. A cap below the open-file limit is what keeps descriptors free for Arc's own files; by default Arc now derives one (#2093, below).
 - **New `server.max_connections`** (`ARC_SERVER_MAX_CONNECTIONS`) sets the most connections the HTTP API serves at once. Over it, a plain-HTTP connection is answered `503 Service Unavailable` and closed. A TLS connection is closed without a response. Arc logs a warning at most once a minute while it refuses connections.
-  - **Default:** `0`, which keeps the previous limit of 262,144.
-  - **Sizing:** to refuse a flood before descriptors run out, set it below the process's open-file limit, leaving room for Arc's own files (Parquet, the WAL, SQLite, DuckDB).
+  - **Default:** `0`, which derives the cap from the open-file limit at startup ([#2093](https://github.com/Basekick-Labs/arc/issues/2093), upgrade note above). Where there is no limit to read (Windows), it is 262,144.
+  - **Sizing an explicit value:** keep it below the process's open-file limit, leaving room for Arc's own files (Parquet, the WAL, SQLite, DuckDB); Arc warns at startup when it leaves fewer than 256.
   - **What counts:** every open connection counts. An idle keep-alive connection holds its slot for up to `server.idle_timeout` (120 s by default); one that never sends a request, for up to `server.read_timeout` (30 s by default). Health probes and cluster-internal requests use this same listener, so they are refused too when it is full. Flight SQL's port is not counted.
   - **Not to be confused with** `database.max_connections`, the DuckDB connection pool.
 

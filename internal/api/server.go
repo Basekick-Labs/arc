@@ -126,7 +126,9 @@ type ServerConfig struct {
 	MaxPayloadSize int64 // Maximum request payload size in bytes
 	// MaxConnections caps the connections served at once (fasthttp's
 	// Concurrency); over it a plain-HTTP connection is answered 503 and
-	// closed, a TLS one closed. 0 is fasthttp's default, 262144 (#2089).
+	// closed, a TLS one closed (#2089). 0 is fasthttp's default, 262144;
+	// cmd/arc passes server.max_connections or, when that is 0, a cap
+	// derived from the open-file limit (DeriveMaxConnections, #2093).
 	MaxConnections int
 	// NOTE: there is deliberately no ShutdownTimeout here. Shutdown takes its
 	// budget as a parameter (see Server.Shutdown); a struct field was set by
@@ -1279,8 +1281,9 @@ func appConfig(config *ServerConfig, logger zerolog.Logger) fiber.Config {
 		// The network every API listener binds (#2091): Fiber's default
 		// is "tcp4", IPv4 only.
 		Network: ListenNetwork(host),
-		// server.max_connections (#2089). Fiber maps 0 to fasthttp's
-		// default of 256*1024.
+		// server.max_connections (#2089), or derived from the open-file
+		// limit by cmd/arc (#2093). Fiber maps 0 to fasthttp's default of
+		// 256*1024.
 		Concurrency:           config.MaxConnections,
 		BodyLimit:             int(config.MaxPayloadSize),
 		DisableStartupMessage: true,

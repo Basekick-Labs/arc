@@ -106,10 +106,10 @@ type ServerConfig struct {
 	// MaxConnections is server.max_connections: the most connections the
 	// HTTP server serves at once (fasthttp's Server.Concurrency). Over it,
 	// a plain-HTTP connection is answered 503 and closed, a TLS one closed.
-	// 0 (the default) is
-	// fasthttp's own limit, 262144. Set it below the process's open-file
-	// limit, leaving room for Arc's own files, so a connection flood is
-	// refused before descriptors run out (#2089).
+	// 0 (the default) derives the cap from the open-file limit at startup,
+	// leaving a reserve for Arc's own files (api.DeriveMaxConnections, #2093);
+	// where there is no limit to read, it is fasthttp's 262144. Explicit
+	// values are used as set (#2089).
 	MaxConnections int
 	// TLS Configuration
 	TLSEnabled  bool   // Enable HTTPS/TLS
@@ -2804,7 +2804,7 @@ func setDefaults(v *viper.Viper) {
 	// Max payload size default - 1GB
 	v.SetDefault("server.max_payload_size", DefaultMaxPayloadSize)
 	v.SetDefault("server.max_unauthenticated_payload_size", "0") // off (#2031)
-	v.SetDefault("server.max_connections", 0)                    // 0 = fasthttp's 262144 (#2089)
+	v.SetDefault("server.max_connections", 0)                    // 0 = derived from the open-file limit (#2093)
 	// TLS defaults - disabled by default for backward compatibility
 	v.SetDefault("server.tls_enabled", false)
 	v.SetDefault("server.tls_cert_file", "")
@@ -4024,7 +4024,7 @@ func parseMaxConnections(s string) (int, error) {
 	}
 	n, err := strconv.Atoi(s)
 	if err != nil || n < 0 {
-		return 0, fmt.Errorf("invalid server.max_connections value %q: must be a whole number >= 0 (0 = fasthttp's default of 262144)", s)
+		return 0, fmt.Errorf("invalid server.max_connections value %q: must be a whole number >= 0 (0 = derived from the open-file limit)", s)
 	}
 	return n, nil
 }
