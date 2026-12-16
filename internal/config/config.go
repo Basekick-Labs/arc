@@ -103,6 +103,14 @@ type ServerConfig struct {
 	// before authentication, as before the key existed. Applied only with
 	// auth enabled (cmd/arc/main.go).
 	MaxUnauthenticatedPayloadSize int64
+	// MaxConnections is server.max_connections: the most connections the
+	// HTTP server serves at once (fasthttp's Server.Concurrency). Over it,
+	// a plain-HTTP connection is answered 503 and closed, a TLS one closed.
+	// 0 (the default) is
+	// fasthttp's own limit, 262144. Set it below the process's open-file
+	// limit, leaving room for Arc's own files, so a connection flood is
+	// refused before descriptors run out (#2089).
+	MaxConnections int
 	// TLS Configuration
 	TLSEnabled  bool   // Enable HTTPS/TLS
 	TLSCertFile string // Path to TLS certificate file (PEM format)
@@ -1411,6 +1419,10 @@ func Load() (*Config, error) {
 		}
 		maxPayloadSize, _ = ParseSize(DefaultMaxPayloadSize)
 	}
+	maxConnections, err := parseMaxConnections(v.GetString("server.max_connections"))
+	if err != nil {
+		return nil, err
+	}
 	maxUnauthPayloadSize, unauthPayloadWarning, err := parseMaxUnauthenticatedPayloadSize(v.GetString("server.max_unauthenticated_payload_size"), maxPayloadSize)
 	if err != nil {
 		return nil, err
@@ -1528,6 +1540,7 @@ func Load() (*Config, error) {
 			StorageCredentialsFailReady:   v.GetBool("server.storage_credentials_fail_ready"),
 			MaxPayloadSize:                maxPayloadSize,
 			MaxUnauthenticatedPayloadSize: maxUnauthPayloadSize,
+			MaxConnections:                maxConnections,
 			TLSEnabled:                    v.GetBool("server.tls_enabled"),
 			TLSCertFile:                   v.GetString("server.tls_cert_file"),
 			TLSKeyFile:                    v.GetString("server.tls_key_file"),
@@ -2793,6 +2806,7 @@ func setDefaults(v *viper.Viper) {
 	// Max payload size default - 1GB
 	v.SetDefault("server.max_payload_size", DefaultMaxPayloadSize)
 	v.SetDefault("server.max_unauthenticated_payload_size", "0") // off (#2031)
+	v.SetDefault("server.max_connections", 0)                    // 0 = fasthttp's 262144 (#2089)
 	// TLS defaults - disabled by default for backward compatibility
 	v.SetDefault("server.tls_enabled", false)
 	v.SetDefault("server.tls_cert_file", "")
@@ -4000,6 +4014,21 @@ func parseSizeOrAuto(key, s string) (n int64, auto bool, err error) {
 		return 0, false, fmt.Errorf("invalid %s value %q: must be at least 1MB, \"auto\", or 0 for off", key, s)
 	}
 	return n, false, nil
+}
+
+// parseMaxConnections reads server.max_connections (#2089) strictly: it is a
+// safety limit, so a value that is not a whole number >= 0 ("10k", "1e3", a
+// typo) is refused rather than read as 0, which would mean no cap.
+func parseMaxConnections(s string) (int, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("invalid server.max_connections value %q: must be a whole number >= 0 (0 = fasthttp's default of 262144)", s)
+	}
+	return n, nil
 }
 
 // parseMaxUnauthenticatedPayloadSize reads server.max_unauthenticated_payload_size

@@ -20,6 +20,13 @@ tls_enabled = false
 # its body is read. Off by default ("0"). Needs auth enabled; must be below
 # max_payload_size. ARC_SERVER_MAX_UNAUTHENTICATED_PAYLOAD_SIZE
 # max_unauthenticated_payload_size = "64KB"
+# Most HTTP API connections served at once (#2089). Over it, plain HTTP is
+# answered 503 and TLS is closed. 0 (default) keeps the previous limit of
+# 262144. Set it below the open-file limit to refuse a flood before file
+# descriptors run out. Idle keep-alive connections count; Flight SQL's port
+# does not. Not database.max_connections (the DuckDB pool).
+# ARC_SERVER_MAX_CONNECTIONS
+# max_connections = 10000
 
 # Optional Arrow Flight SQL listener (disabled by default)
 [flight_sql]

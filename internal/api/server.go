@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -123,6 +124,10 @@ type ServerConfig struct {
 	WriteTimeout   time.Duration
 	IdleTimeout    time.Duration
 	MaxPayloadSize int64 // Maximum request payload size in bytes
+	// MaxConnections caps the connections served at once (fasthttp's
+	// Concurrency); over it a plain-HTTP connection is answered 503 and
+	// closed, a TLS one closed. 0 is fasthttp's default, 262144 (#2089).
+	MaxConnections int
 	// NOTE: there is deliberately no ShutdownTimeout here. Shutdown takes its
 	// budget as a parameter (see Server.Shutdown); a struct field was set by
 	// callers and never read, which made server.shutdown_timeout look wired
@@ -893,6 +898,8 @@ func (s *Server) Start() error {
 		Str("protocol", protocol).
 		Msg("Starting Arc server")
 
+	go s.warnRejectedConnections(s.QueryLifetime(), time.Minute)
+
 	// Start server in goroutine
 	go func() {
 		var err error
@@ -907,18 +914,27 @@ func (s *Server) Start() error {
 				// we cannot influence). fips.HardenTLSConfig pins FIPS-approved
 				// versions/cipher-suites/curves — the only way to control the
 				// public API's negotiated suites for an auditor-defensible FIPS
-				// posture. The default build keeps Fiber's ListenTLS unchanged
-				// so standard-build TLS behavior is untouched.
+				// posture. The default build keeps Fiber's ListenTLS
+				// configuration (standardTLSListener) so standard-build TLS
+				// behavior is untouched.
 				var ln net.Listener
 				ln, err = s.hardenedTLSListener(addr)
 				if err == nil {
 					err = s.app.Listener(ln)
 				}
 			} else {
-				err = s.app.ListenTLS(addr, s.tlsCert, s.tlsKey)
+				var ln net.Listener
+				ln, err = s.standardTLSListener(addr)
+				if err == nil {
+					err = s.app.Listener(ln)
+				}
 			}
 		} else {
-			err = s.app.Listen(addr)
+			var ln net.Listener
+			ln, err = s.listen(s.app.Config().Network, addr)
+			if err == nil {
+				err = s.app.Listener(ln)
+			}
 		}
 
 		if err != nil {
@@ -954,6 +970,50 @@ func (s *Server) hardenedTLSListener(addr string) (net.Listener, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listen on %s: %w", addr, err)
 	}
+	return tls.NewListener(newRetryListener(ln, s.logger), tlsCfg), nil
+}
+
+// Arc builds the API listener itself, instead of calling Fiber's Listen or
+// ListenTLS, so that it can sit behind a retryListener: out of file
+// descriptors, fasthttp would otherwise stop accepting for good and Arc exit
+// (#2089). Fiber's Listener serves it as Listen and ListenTLS would: the same
+// hooks, and a TLS listener is recognised as TLS.
+
+// listen binds addr on network, Fiber's configured network ("tcp4" by
+// default), behind a retryListener. The error wording is Fiber's.
+func (s *Server) listen(network, addr string) (net.Listener, error) {
+	ln, err := net.Listen(network, addr)
+	if err != nil {
+		return nil, fmt.Errorf("failed to listen: %w", err)
+	}
+	return newRetryListener(ln, s.logger), nil
+}
+
+// standardTLSListener is the listener Fiber's ListenTLS builds (Fiber
+// v2.52 ListenTLSWithCertificate: TLS 1.2 minimum, its TLSHandler for
+// ClientHelloInfo), over a retryListener. The TLS listener stays outermost
+// so Fiber still sees a TLS listener. It is a copy: when Fiber is upgraded,
+// compare it with ListenTLSWithCertificate, or the standard build's TLS
+// drifts from Fiber's.
+func (s *Server) standardTLSListener(addr string) (net.Listener, error) {
+	if s.tlsCert == "" || s.tlsKey == "" {
+		return nil, errors.New("tls: provide a valid cert or key path")
+	}
+	cert, err := tls.LoadX509KeyPair(s.tlsCert, s.tlsKey)
+	if err != nil {
+		return nil, fmt.Errorf("tls: cannot load TLS key pair from certFile=%q and keyFile=%q: %w", s.tlsCert, s.tlsKey, err)
+	}
+	tlsHandler := &fiber.TLSHandler{}
+	tlsCfg := &tls.Config{
+		MinVersion:     tls.VersionTLS12,
+		Certificates:   []tls.Certificate{cert},
+		GetCertificate: tlsHandler.GetClientInfo,
+	}
+	ln, err := s.listen(s.app.Config().Network, addr)
+	if err != nil {
+		return nil, err
+	}
+	s.app.SetTLSHandler(tlsHandler)
 	return tls.NewListener(ln, tlsCfg), nil
 }
 
@@ -1184,10 +1244,13 @@ func requestLogger(logger zerolog.Logger) fiber.Handler {
 // as received and is forwarded as is).
 func appConfig(config *ServerConfig, logger zerolog.Logger) fiber.Config {
 	return fiber.Config{
-		AppName:               "Arc Time-Series Database",
-		ReadTimeout:           config.ReadTimeout,
-		WriteTimeout:          config.WriteTimeout,
-		IdleTimeout:           config.IdleTimeout,
+		AppName:      "Arc Time-Series Database",
+		ReadTimeout:  config.ReadTimeout,
+		WriteTimeout: config.WriteTimeout,
+		IdleTimeout:  config.IdleTimeout,
+		// server.max_connections (#2089). Fiber maps 0 to fasthttp's
+		// default of 256*1024.
+		Concurrency:           config.MaxConnections,
 		BodyLimit:             int(config.MaxPayloadSize),
 		DisableStartupMessage: true,
 		ErrorHandler:          customErrorHandler(logger),
