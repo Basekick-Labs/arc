@@ -104,8 +104,9 @@ type ServerConfig struct {
 	// auth enabled (cmd/arc/main.go).
 	MaxUnauthenticatedPayloadSize int64
 	// MaxConnections is server.max_connections: the most connections the
-	// HTTP server serves at once (fasthttp's Server.Concurrency). A
-	// connection over it is answered 503 and closed. 0 (the default) is
+	// HTTP server serves at once (fasthttp's Server.Concurrency). Over it,
+	// a plain-HTTP connection is answered 503 and closed, a TLS one closed.
+	// 0 (the default) is
 	// fasthttp's own limit, 262144. Set it below the process's open-file
 	// limit, leaving room for Arc's own files, so a connection flood is
 	// refused before descriptors run out (#2089).
@@ -1418,6 +1419,10 @@ func Load() (*Config, error) {
 		}
 		maxPayloadSize, _ = ParseSize(DefaultMaxPayloadSize)
 	}
+	maxConnections, err := parseMaxConnections(v.GetString("server.max_connections"))
+	if err != nil {
+		return nil, err
+	}
 	maxUnauthPayloadSize, unauthPayloadWarning, err := parseMaxUnauthenticatedPayloadSize(v.GetString("server.max_unauthenticated_payload_size"), maxPayloadSize)
 	if err != nil {
 		return nil, err
@@ -1535,7 +1540,7 @@ func Load() (*Config, error) {
 			StorageCredentialsFailReady:   v.GetBool("server.storage_credentials_fail_ready"),
 			MaxPayloadSize:                maxPayloadSize,
 			MaxUnauthenticatedPayloadSize: maxUnauthPayloadSize,
-			MaxConnections:                v.GetInt("server.max_connections"),
+			MaxConnections:                maxConnections,
 			TLSEnabled:                    v.GetBool("server.tls_enabled"),
 			TLSCertFile:                   v.GetString("server.tls_cert_file"),
 			TLSKeyFile:                    v.GetString("server.tls_key_file"),
@@ -2007,9 +2012,6 @@ func Load() (*Config, error) {
 	}
 	if cfg.WAL.AckTimeoutSeconds < 0 {
 		return nil, fmt.Errorf("wal.ack_timeout_seconds must be 0 (no bound) or positive, got %d", cfg.WAL.AckTimeoutSeconds)
-	}
-	if cfg.Server.MaxConnections < 0 {
-		return nil, fmt.Errorf("invalid server.max_connections value: %d (must be >= 0; 0 = fasthttp's default of 262144)", cfg.Server.MaxConnections)
 	}
 	if cfg.WAL.DiskMinFreeMB < 0 {
 		return nil, fmt.Errorf("invalid wal.disk_min_free_mb value: %d (must be >= 0; 0 = max(512, 2 x wal.max_size_mb))", cfg.WAL.DiskMinFreeMB)
@@ -4012,6 +4014,21 @@ func parseSizeOrAuto(key, s string) (n int64, auto bool, err error) {
 		return 0, false, fmt.Errorf("invalid %s value %q: must be at least 1MB, \"auto\", or 0 for off", key, s)
 	}
 	return n, false, nil
+}
+
+// parseMaxConnections reads server.max_connections (#2089) strictly: it is a
+// safety limit, so a value that is not a whole number >= 0 ("10k", "1e3", a
+// typo) is refused rather than read as 0, which would mean no cap.
+func parseMaxConnections(s string) (int, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("invalid server.max_connections value %q: must be a whole number >= 0 (0 = fasthttp's default of 262144)", s)
+	}
+	return n, nil
 }
 
 // parseMaxUnauthenticatedPayloadSize reads server.max_unauthenticated_payload_size

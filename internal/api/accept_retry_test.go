@@ -141,10 +141,41 @@ func TestRetryListenerExhaustionErrnos(t *testing.T) {
 			t.Errorf("%v is not treated as exhaustion", errno)
 		}
 	}
-	for _, errno := range []syscall.Errno{syscall.EINVAL, syscall.EBADF, syscall.ECONNABORTED} {
+	for _, errno := range []syscall.Errno{syscall.EINVAL, syscall.EBADF, syscall.ECONNRESET} {
 		if isAcceptExhaustion(acceptErr(errno)) {
 			t.Errorf("%v is treated as exhaustion", errno)
 		}
+	}
+	for _, errno := range []syscall.Errno{syscall.ECONNRESET, syscall.EPROTO, syscall.ENETDOWN, syscall.EHOSTUNREACH} {
+		if !isAcceptConnError(acceptErr(errno)) || isAcceptConnError(acceptErr(syscall.EMFILE)) {
+			t.Errorf("%v is not a per-connection accept error", errno)
+		}
+	}
+}
+
+// A per-connection accept error (a peer that reset before accept) is skipped
+// at once: no backoff, no warning, and the next connection is accepted.
+func TestRetryListenerSkipsPerConnectionErrors(t *testing.T) {
+	inner := newScripted(t, acceptErr(syscall.ECONNRESET), acceptErr(syscall.EPROTO))
+	var buf bytes.Buffer
+	l := newRetryListener(inner, zerolog.New(&buf))
+	l.sleep = func(time.Duration, <-chan struct{}) bool {
+		t.Error("slept on a per-connection error")
+		return true
+	}
+	go func() {
+		if c, err := net.Dial("tcp4", inner.Addr().String()); err == nil {
+			defer c.Close()
+			time.Sleep(time.Second)
+		}
+	}()
+	c, err := l.Accept()
+	if err != nil {
+		t.Fatalf("Accept returned %v, want the next connection", err)
+	}
+	c.Close()
+	if buf.Len() != 0 {
+		t.Errorf("warned on a per-connection error: %s", buf.String())
 	}
 }
 
@@ -203,7 +234,10 @@ func TestRetryListenerWarnsAtMostOnceAMinute(t *testing.T) {
 	if len(lines) != 2 {
 		t.Fatalf("%d warnings after a minute, want 2:\n%s", len(lines), buf.String())
 	}
-	if !strings.Contains(lines[1], `"failed_accepts_since_last_warning":5`) {
+	if !strings.Contains(lines[0], `"failed_accepts":1`) {
+		t.Errorf("first warning does not count its own failure: %s", lines[0])
+	}
+	if !strings.Contains(lines[1], `"failed_accepts":6`) {
 		t.Errorf("second warning lacks the suppressed count: %s", lines[1])
 	}
 	if !strings.Contains(lines[0], "server.max_connections") {

@@ -40,9 +40,9 @@ type retryListener struct {
 	sleep func(d time.Duration, done <-chan struct{}) bool
 	now   func() time.Time
 
-	mu         sync.Mutex
-	lastLog    time.Time
-	suppressed int
+	mu      sync.Mutex
+	lastLog time.Time
+	failed  int // failed accepts since the last warning
 }
 
 func newRetryListener(ln net.Listener, logger zerolog.Logger) *retryListener {
@@ -68,6 +68,23 @@ func sleepOrDone(d time.Duration, done <-chan struct{}) bool {
 	}
 }
 
+// isAcceptConnError reports whether an accept error belongs to the one
+// connection being accepted, not to the listener: a peer that reset or a
+// network error the kernel reports at accept. Linux's accept(2) says to treat
+// these like EAGAIN; net/http retries ECONNRESET too. Go's runtime already
+// retries EINTR, EAGAIN and ECONNABORTED itself.
+func isAcceptConnError(err error) bool {
+	for _, errno := range []syscall.Errno{
+		syscall.ECONNRESET, syscall.EPROTO, syscall.ENOPROTOOPT, syscall.EHOSTDOWN,
+		syscall.EHOSTUNREACH, syscall.EOPNOTSUPP, syscall.ENETUNREACH, syscall.ENETDOWN,
+	} {
+		if errors.Is(err, errno) {
+			return true
+		}
+	}
+	return false
+}
+
 // isAcceptExhaustion reports whether an accept error means the process or the
 // system is out of a resource that closing connections gives back.
 func isAcceptExhaustion(err error) bool {
@@ -84,6 +101,10 @@ func (l *retryListener) Accept() (net.Conn, error) {
 		c, err := l.Listener.Accept()
 		if err == nil {
 			return c, nil
+		}
+		if isAcceptConnError(err) {
+			// That connection is gone; the next one is not affected.
+			continue
 		}
 		if !isAcceptExhaustion(err) {
 			return nil, err
@@ -103,25 +124,25 @@ func (l *retryListener) Accept() (net.Conn, error) {
 	}
 }
 
-// logExhaustion warns at most once a minute, with the count of failed
-// accepts since the last warning.
+// logExhaustion warns at most once a minute, with the number of failed
+// accepts since the previous warning, this one included.
 func (l *retryListener) logExhaustion(err error) {
 	l.mu.Lock()
+	l.failed++
 	now := l.now()
 	if !l.lastLog.IsZero() && now.Sub(l.lastLog) < acceptRetryLogEvery {
-		l.suppressed++
 		l.mu.Unlock()
 		return
 	}
-	suppressed := l.suppressed
+	failed := l.failed
 	l.lastLog = now
-	l.suppressed = 0
+	l.failed = 0
 	l.mu.Unlock()
 
 	l.logger.Warn().
 		Err(err).
 		Str("addr", l.Addr().String()).
-		Int("failed_accepts_since_last_warning", suppressed).
+		Int("failed_accepts", failed).
 		Msg("Cannot accept connections: out of file descriptors or buffers. Retrying. " +
 			"Raise the process's open-file limit, or set server.max_connections below it")
 }
@@ -137,7 +158,8 @@ func (l *retryListener) Close() error {
 // server refused connections over its concurrency limit
 // (server.max_connections): plain HTTP is answered 503, TLS is closed. Fiber
 // silences fasthttp's own logger, so without this a cap being hit would leave
-// no trace (#2089). It returns when ctx ends.
+// no trace (#2089). The first warning comes up to one interval after the
+// refusals start. It returns when ctx ends.
 func (s *Server) warnRejectedConnections(ctx context.Context, every time.Duration) {
 	t := time.NewTicker(every)
 	defer t.Stop()

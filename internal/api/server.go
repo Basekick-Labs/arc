@@ -125,8 +125,8 @@ type ServerConfig struct {
 	IdleTimeout    time.Duration
 	MaxPayloadSize int64 // Maximum request payload size in bytes
 	// MaxConnections caps the connections served at once (fasthttp's
-	// Concurrency); over it a connection is answered 503 and closed. 0 is
-	// fasthttp's default, 262144 (#2089).
+	// Concurrency); over it a plain-HTTP connection is answered 503 and
+	// closed, a TLS one closed. 0 is fasthttp's default, 262144 (#2089).
 	MaxConnections int
 	// NOTE: there is deliberately no ShutdownTimeout here. Shutdown takes its
 	// budget as a parameter (see Server.Shutdown); a struct field was set by
@@ -992,7 +992,9 @@ func (s *Server) listen(network, addr string) (net.Listener, error) {
 // standardTLSListener is the listener Fiber's ListenTLS builds (Fiber
 // v2.52 ListenTLSWithCertificate: TLS 1.2 minimum, its TLSHandler for
 // ClientHelloInfo), over a retryListener. The TLS listener stays outermost
-// so Fiber still sees a TLS listener.
+// so Fiber still sees a TLS listener. It is a copy: when Fiber is upgraded,
+// compare it with ListenTLSWithCertificate, or the standard build's TLS
+// drifts from Fiber's.
 func (s *Server) standardTLSListener(addr string) (net.Listener, error) {
 	if s.tlsCert == "" || s.tlsKey == "" {
 		return nil, errors.New("tls: provide a valid cert or key path")

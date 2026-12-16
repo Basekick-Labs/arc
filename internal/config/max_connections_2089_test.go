@@ -6,7 +6,8 @@ import (
 )
 
 // server.max_connections (#2089): 0 by default (fasthttp's limit), read from
-// the environment or arc.toml, and a negative value refused.
+// the environment or arc.toml; anything but a whole number >= 0 is refused,
+// never read as 0 (no cap).
 func TestLoad_ServerMaxConnections2089(t *testing.T) {
 	for _, tc := range []struct {
 		name, env, toml string
@@ -17,6 +18,11 @@ func TestLoad_ServerMaxConnections2089(t *testing.T) {
 		{name: "env", env: "1000", want: 1000},
 		{name: "arc.toml", toml: "[server]\nmax_connections = 64000\n", want: 64000},
 		{name: "negative", env: "-1", err: true},
+		{name: "suffix", env: "10k", err: true},
+		{name: "exponent", env: "1e3", err: true},
+		{name: "garbage", env: "abc", err: true},
+		{name: "overflow", env: "99999999999999999999", err: true},
+		{name: "garbage in arc.toml", toml: "[server]\nmax_connections = \"lots\"\n", err: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Chdir(t.TempDir())
@@ -31,7 +37,7 @@ func TestLoad_ServerMaxConnections2089(t *testing.T) {
 			cfg, err := Load()
 			if tc.err {
 				if err == nil {
-					t.Fatalf("Load accepted server.max_connections=%s", tc.env)
+					t.Fatalf("Load accepted server.max_connections=%q%q", tc.env, tc.toml)
 				}
 				return
 			}
