@@ -2,6 +2,24 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Upgrade note: with `server.host` unset, the API also accepts IPv6 connections ([#2091](https://github.com/Basekick-Labs/arc/issues/2091))
+
+**Who is affected:**
+- deployments that leave `server.host` unset (the default) or set it to `"::"`, on a host with IPv6: they now also accept IPv6;
+- deployments with `server.host = "0.0.0.0"` that serve Flight SQL, or run a FIPS build with TLS: those listeners narrow to IPv4 (below).
+
+The log and the documentation said an unset `server.host` binds a dual-stack wildcard, but the API bound IPv4 only, so IPv6 clients could not connect. Arc now binds what they say: every address, IPv4 and IPv6, or IPv4 alone where the host has no IPv6. The startup log now also names the address bound: `[::]:8000` is the dual-stack wildcard (IPv4 only on a host whose IPv6 is disabled), `0.0.0.0:8000` is IPv4 only.
+
+**Action to consider on upgrade:**
+- **Firewalls.** A host whose firewall filters only IPv4 (for example iptables without ip6tables) now exposes the API on its global IPv6 addresses. Authentication is still required (`auth.enabled` defaults to on). Filter IPv6 too, or keep the API on IPv4 with `server.host = "0.0.0.0"`.
+- **Port shared with an IPv6 listener.** On Linux, if another process already holds the API port on an IPv6 address (`[::1]:8000`, or `[::]:8000` IPv6-only), Arc now fails to start with "address already in use", where it used to bind IPv4 beside it. Move one of the two to another port, or set `server.host = "0.0.0.0"`.
+
+Also changed:
+- **An IPv6 address in `server.host` now works.** Before, an address like `"::1"` stopped Arc at startup ("no suitable address found"), except in FIPS builds with TLS.
+- **Flight SQL follows the same rule for `0.0.0.0`.** It binds `server.host` too, and with `"0.0.0.0"` it used to listen on IPv6 as well. Now it is IPv4-only, as documented.
+- **FIPS builds with TLS and `server.host = "0.0.0.0"`** narrow from IPv4 and IPv6 to IPv4 only, matching the standard build and the documentation. A cluster whose nodes reach this node's API over IPv6 needs `server.host` unset or `"::"`.
+- **Spellings of the wildcard.** `"0.0.0.0"` and `"::ffff:0.0.0.0"` are IPv4-only; `"::"` and `"0:0:0:0:0:0:0:0"` are dual-stack. In a cluster, every spelling now counts as a wildcard when peers work out where to reach a node's API (before, only `"0.0.0.0"` and `"::"` did, and a node bound to another spelling forwarded writes to itself). A hostname that resolves to `0.0.0.0` is not recognised and binds both families.
+
 ## Fix: running out of file descriptors no longer stops the API server, and `server.max_connections` caps HTTP connections ([#2089](https://github.com/Basekick-Labs/arc/issues/2089))
 
 **Who is affected:** any deployment that can receive more connections than its open-file limit allows.

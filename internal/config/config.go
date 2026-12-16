@@ -2790,12 +2790,10 @@ func checkDeleteAfterSync(cfg *Config) error {
 func setDefaults(v *viper.Viper) {
 	// Server defaults.
 	//
-	// server.host default is empty (not "0.0.0.0") so the listener
-	// invocation builds ":<port>" via net.JoinHostPort and preserves
-	// today's dual-stack wildcard behavior on Linux (IPv4 + IPv6
-	// via IPv4-mapped addresses). Explicit "0.0.0.0" forces
-	// IPv4-only and would silently break IPv6 clients on upgrade —
-	// see internal/api/server.go.
+	// server.host default is empty (not "0.0.0.0"): the listeners bind
+	// ":<port>" on network "tcp", the dual-stack wildcard (IPv4 and IPv6
+	// where the host has IPv6, #2091). Explicit "0.0.0.0" is IPv4-only —
+	// see api.ListenNetwork.
 	v.SetDefault("server.host", "")
 	v.SetDefault("server.port", 8000)
 	v.SetDefault("server.read_timeout", 30)
