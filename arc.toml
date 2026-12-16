@@ -7,6 +7,11 @@
 # -----------------------------------------------------------------------------
 [server]
 port = 8000
+# Bind address of the API and the Flight SQL listener. Unset (or "::"): every
+# address, IPv4 and IPv6 where the host has IPv6. "0.0.0.0": IPv4 only. A
+# specific address ("127.0.0.1", "::1", "192.0.2.10") binds that one.
+# ARC_SERVER_HOST
+# host = "0.0.0.0"
 
 # TLS/HTTPS (disabled by default)
 tls_enabled = false

@@ -113,11 +113,11 @@ type Server struct {
 
 // ServerConfig holds server configuration
 type ServerConfig struct {
-	// Host is the bind address. Empty preserves the historical
-	// dual-stack wildcard (":<port>" on Linux binds both IPv4 and
-	// IPv6 via IPv4-mapped addresses). Set to a specific address
-	// (e.g. "127.0.0.1", "::1", "192.0.2.10") to restrict the bind.
-	// Explicit "0.0.0.0" forces IPv4-only.
+	// Host is the bind address. Empty (or "::") is the dual-stack
+	// wildcard: IPv4 and IPv6 where the host has IPv6, IPv4 alone where
+	// it has none (#2091). Set a specific address (e.g. "127.0.0.1",
+	// "::1", "192.0.2.10") to restrict the bind. An explicit IPv4
+	// wildcard ("0.0.0.0") is IPv4-only. See ListenNetwork.
 	Host           string
 	Port           int
 	ReadTimeout    time.Duration
@@ -165,8 +165,8 @@ func DefaultServerConfig() *ServerConfig {
 //
 // Behavior:
 //
-//   - host="" preserves the historical wildcard (":<port>") so existing
-//     deployments keep dual-stack binding on Linux on upgrade.
+//   - host="" is the wildcard (":<port>"), dual-stack when bound on
+//     ListenNetwork's "tcp" (#2091).
 //   - net.JoinHostPort adds IPv6 brackets when needed; surrounding
 //     brackets in user input are stripped first so we never produce
 //     an invalid double-bracketed address like "[[::1]]:8000".
@@ -181,6 +181,21 @@ func ListenAddr(host string, port int) (string, string) {
 		host = host[1 : len(host)-1]
 	}
 	return host, net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+// ListenNetwork is the network a listener on host binds (#2091): "tcp4" for
+// an IPv4 unspecified address ("0.0.0.0", "::ffff:0.0.0.0"), which is the
+// explicit IPv4-only wildcard, and "tcp" for everything else. On "tcp" the
+// empty host and "::" bind both families where the host has IPv6 (Go sets
+// IPV6_V6ONLY=0), and IPv4 alone where it has none; an IPv6 literal binds,
+// which "tcp4" refuses; an IPv4 literal or a hostname binds as on "tcp4"
+// (a hostname that resolves to 0.0.0.0 is not recognised and binds both
+// families). host is as ListenAddr returns it, without brackets.
+func ListenNetwork(host string) string {
+	if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() && ip.To4() != nil {
+		return "tcp4"
+	}
+	return "tcp"
 }
 
 // NewServer creates a new HTTP server with Fiber
@@ -875,19 +890,19 @@ func (s *Server) Start() error {
 
 	// Wildcard variants read differently in logs so an operator
 	// debugging "why can't IPv6 clients connect" can see at a
-	// glance which wildcard is in effect. The "::" case binds
-	// platform-default (dual-stack on modern Linux with
-	// bindv6only=0, v6-only on systems where IPV6_V6ONLY is
-	// set) — don't overclaim the family. Other values are
-	// logged verbatim.
+	// glance which wildcard is in effect (ListenNetwork). A kernel
+	// without IPv6 binds the wildcard on IPv4 alone, so the address
+	// actually bound is logged too, once the listener exists
+	// ("[::]:8000" or "0.0.0.0:8000"). Other values are logged
+	// verbatim.
 	var loggedHost string
-	switch host {
-	case "":
-		loggedHost = "* (wildcard, dual-stack)"
-	case "0.0.0.0":
-		loggedHost = "0.0.0.0 (wildcard, IPv4-only)"
-	case "::":
-		loggedHost = ":: (wildcard, platform default)"
+	switch {
+	case host == "":
+		loggedHost = "* (wildcard, dual-stack where IPv6 is available)"
+	case ListenNetwork(host) == "tcp4":
+		loggedHost = host + " (wildcard, IPv4-only)"
+	case host == "::":
+		loggedHost = ":: (wildcard, dual-stack where IPv6 is available)"
 	default:
 		loggedHost = host
 	}
@@ -920,12 +935,14 @@ func (s *Server) Start() error {
 				var ln net.Listener
 				ln, err = s.hardenedTLSListener(addr)
 				if err == nil {
+					s.logBound(ln)
 					err = s.app.Listener(ln)
 				}
 			} else {
 				var ln net.Listener
 				ln, err = s.standardTLSListener(addr)
 				if err == nil {
+					s.logBound(ln)
 					err = s.app.Listener(ln)
 				}
 			}
@@ -933,6 +950,7 @@ func (s *Server) Start() error {
 			var ln net.Listener
 			ln, err = s.listen(s.app.Config().Network, addr)
 			if err == nil {
+				s.logBound(ln)
 				err = s.app.Listener(ln)
 			}
 		}
@@ -943,6 +961,12 @@ func (s *Server) Start() error {
 	}()
 
 	return nil
+}
+
+// logBound logs the address the API listener actually bound: "[::]:8000"
+// for a dual-stack wildcard, "0.0.0.0:8000" for IPv4 alone (#2091).
+func (s *Server) logBound(ln net.Listener) {
+	s.logger.Info().Str("address", ln.Addr().String()).Str("network", s.app.Config().Network).Msg("Arc API listening")
 }
 
 // hardenedTLSListener loads the server keypair and returns a TLS net.Listener
@@ -966,7 +990,7 @@ func (s *Server) hardenedTLSListener(addr string) (net.Listener, error) {
 		Certificates: []tls.Certificate{cert},
 		NextProtos:   []string{"http/1.1"},
 	})
-	ln, err := net.Listen("tcp", addr)
+	ln, err := net.Listen(s.app.Config().Network, addr)
 	if err != nil {
 		return nil, fmt.Errorf("listen on %s: %w", addr, err)
 	}
@@ -979,8 +1003,9 @@ func (s *Server) hardenedTLSListener(addr string) (net.Listener, error) {
 // (#2089). Fiber's Listener serves it as Listen and ListenTLS would: the same
 // hooks, and a TLS listener is recognised as TLS.
 
-// listen binds addr on network, Fiber's configured network ("tcp4" by
-// default), behind a retryListener. The error wording is Fiber's.
+// listen binds addr on network, Fiber's configured network
+// (ListenNetwork of server.host, #2091), behind a retryListener. The error
+// wording is Fiber's.
 func (s *Server) listen(network, addr string) (net.Listener, error) {
 	ln, err := net.Listen(network, addr)
 	if err != nil {
@@ -1243,11 +1268,15 @@ func requestLogger(logger zerolog.Logger) fiber.Handler {
 // (#1070: with multipart pre-parsing off, an upload stays in the request body
 // as received and is forwarded as is).
 func appConfig(config *ServerConfig, logger zerolog.Logger) fiber.Config {
+	host, _ := ListenAddr(config.Host, config.Port)
 	return fiber.Config{
 		AppName:      "Arc Time-Series Database",
 		ReadTimeout:  config.ReadTimeout,
 		WriteTimeout: config.WriteTimeout,
 		IdleTimeout:  config.IdleTimeout,
+		// The network every API listener binds (#2091): Fiber's default
+		// is "tcp4", IPv4 only.
+		Network: ListenNetwork(host),
 		// server.max_connections (#2089). Fiber maps 0 to fasthttp's
 		// default of 256*1024.
 		Concurrency:           config.MaxConnections,

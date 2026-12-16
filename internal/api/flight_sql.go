@@ -300,8 +300,10 @@ func (s *FlightSQLServer) Listen() error {
 	ln := s.prebound
 	s.prebound = nil
 	if ln == nil {
-		_, addr := ListenAddr(s.config.Host, s.config.Port)
-		if ln, err = net.Listen("tcp", addr); err != nil {
+		host, addr := ListenAddr(s.config.Host, s.config.Port)
+		// The API's network for the same server.host (#2091): "0.0.0.0" is
+		// IPv4-only for both listeners.
+		if ln, err = net.Listen(ListenNetwork(host), addr); err != nil {
 			_ = bridgeLn.Close()
 			return fmt.Errorf("listen for Flight SQL on %s: %w", addr, err)
 		}
