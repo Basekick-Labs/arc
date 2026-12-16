@@ -49,10 +49,10 @@ RUN if [ "$FIPS" = "1" ]; then \
 # platform-specific.
 RUN go run -tags=duckdb_arrow ./scripts/duckdbseed
 
-# Production stage
-FROM debian:bookworm-slim
-
-ARG VERSION
+# Runtime base shared by the release image (the last stage, built by default)
+# and the nightly image (#2087), so one runtime fits both: the same packages,
+# user arc (uid 1000), /app and /app/data.
+FROM debian:bookworm-slim AS runtime
 
 # Install runtime dependencies
 RUN apt-get update && apt-get install -y \
@@ -66,6 +66,43 @@ RUN useradd -m -u 1000 arc && \
     chown -R arc:arc /app
 
 WORKDIR /app
+
+# Nightly image (#2087): built only with --target nightly by
+# .github/workflows/nightly-release.yml, never by a plain build. It compiles
+# nothing. The named build context "assets" holds that night's release assets,
+# so /app/arc is the published arc-linux-<arch> byte for byte (artifacts arrive
+# without the executable bit, hence --chmod), plus nightly.json and the DuckDB
+# extensions the workflow seeded natively for each arch. The context must not
+# be named "nightly": a COPY --from names the stage before a context, and that
+# is a cycle.
+#
+# The Basekick platform runs /app/arc from this image as uid 1000 with
+# HOME=/home/arc and reads /app/nightly.json: tell it before changing the path,
+# the user, the libc or those files.
+FROM runtime AS nightly
+
+ARG TARGETARCH
+ARG VERSION
+
+COPY --from=assets --chown=arc:arc --chmod=0755 arc-linux-${TARGETARCH} ./arc
+COPY --chown=arc:arc arc.toml .
+COPY --from=assets --chown=arc:arc duckdb-${TARGETARCH}/.duckdb /home/arc/.duckdb
+COPY --from=assets --chown=arc:arc nightly.json ./nightly.json
+
+RUN echo "${VERSION}" > VERSION && chown arc:arc VERSION
+
+USER arc
+VOLUME ["/app/data"]
+EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
+    CMD curl -f http://localhost:8000/health || exit 1
+ENTRYPOINT ["./arc"]
+
+# Production stage: the release image. Keep it the LAST stage, so every plain
+# build (release-build.yml, the Makefile, compose smoke files) builds it.
+FROM runtime AS release
+
+ARG VERSION
 
 # Copy binary from builder
 COPY --from=builder --chown=arc:arc /build/arc .
