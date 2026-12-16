@@ -216,6 +216,9 @@ func TestAPIHostPort(t *testing.T) {
 		{"bad-address", "w2:9100", "bad-address"},
 		{":8000", "bad-address", ":8000"},
 		{":8000", ":9100", ":8000"},
+		// Every spelling of an unspecified address is a wildcard (#2091).
+		{"[::ffff:0.0.0.0]:8000", "10.0.0.5:9100", "10.0.0.5:8000"},
+		{"[0:0:0:0:0:0:0:0]:8000", "10.0.0.5:9100", "10.0.0.5:8000"},
 	} {
 		n := NewNode("w", "w", RoleWriter, "c")
 		n.SetAddresses(c.coord, c.api)

@@ -188,9 +188,10 @@ func ListenAddr(host string, port int) (string, string) {
 // explicit IPv4-only wildcard, and "tcp" for everything else. On "tcp" the
 // empty host and "::" bind both families where the host has IPv6 (Go sets
 // IPV6_V6ONLY=0), and IPv4 alone where it has none; an IPv6 literal binds,
-// which "tcp4" refuses; an IPv4 literal or a hostname binds as on "tcp4"
-// (a hostname that resolves to 0.0.0.0 is not recognised and binds both
-// families). host is as ListenAddr returns it, without brackets.
+// which "tcp4" refuses; an IPv4 literal binds as on "tcp4"; a hostname binds
+// its IPv4 address as on "tcp4", or its IPv6 one when it has no IPv4 (which
+// "tcp4" refused). A hostname that resolves to 0.0.0.0 is not recognised and
+// binds both families. host is as ListenAddr returns it, without brackets.
 func ListenNetwork(host string) string {
 	if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() && ip.To4() != nil {
 		return "tcp4"
@@ -890,19 +891,18 @@ func (s *Server) Start() error {
 
 	// Wildcard variants read differently in logs so an operator
 	// debugging "why can't IPv6 clients connect" can see at a
-	// glance which wildcard is in effect (ListenNetwork). A kernel
-	// without IPv6 binds the wildcard on IPv4 alone, so the address
-	// actually bound is logged too, once the listener exists
-	// ("[::]:8000" or "0.0.0.0:8000"). Other values are logged
-	// verbatim.
+	// glance which wildcard is in effect (ListenNetwork). The address
+	// actually bound is logged too, once the listener exists (logBound).
+	// Other values are logged verbatim.
 	var loggedHost string
+	ip := net.ParseIP(host)
 	switch {
 	case host == "":
 		loggedHost = "* (wildcard, dual-stack where IPv6 is available)"
 	case ListenNetwork(host) == "tcp4":
 		loggedHost = host + " (wildcard, IPv4-only)"
-	case host == "::":
-		loggedHost = ":: (wildcard, dual-stack where IPv6 is available)"
+	case ip != nil && ip.IsUnspecified():
+		loggedHost = host + " (wildcard, dual-stack where IPv6 is available)"
 	default:
 		loggedHost = host
 	}
@@ -963,8 +963,10 @@ func (s *Server) Start() error {
 	return nil
 }
 
-// logBound logs the address the API listener actually bound: "[::]:8000"
-// for a dual-stack wildcard, "0.0.0.0:8000" for IPv4 alone (#2091).
+// logBound logs the address the API listener actually bound (#2091):
+// "[::]:8000" is the dual-stack wildcard, which serves IPv4 alone on a host
+// whose IPv6 is disabled; "0.0.0.0:8000" is IPv4 only (an IPv4 wildcard host,
+// or a kernel with no IPv6 at all).
 func (s *Server) logBound(ln net.Listener) {
 	s.logger.Info().Str("address", ln.Addr().String()).Str("network", s.app.Config().Network).Msg("Arc API listening")
 }

@@ -483,13 +483,21 @@ func (r *Router) forwardWriteOnce(ctx context.Context, client *http.Client, node
 // The API port is preserved; explicit API hosts are left unchanged.
 func APIHostPort(node *Node) string {
 	host, port, err := net.SplitHostPort(node.APIAddress)
-	if err != nil || (host != "" && host != "0.0.0.0" && host != "::") {
+	// Every spelling of an unspecified address is a wildcard bind:
+	// "::ffff:0.0.0.0" and "0:0:0:0:0:0:0:0" too, not only "0.0.0.0" and
+	// "::" (#2091). Dialing one reaches the dialer itself.
+	if err != nil || (host != "" && !isUnspecifiedIP(host)) {
 		return node.APIAddress
 	}
 	if ch, _, err := net.SplitHostPort(node.Address); err == nil && ch != "" {
 		return net.JoinHostPort(ch, port)
 	}
 	return node.APIAddress
+}
+
+func isUnspecifiedIP(host string) bool {
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsUnspecified()
 }
 
 // IngestFencedResponseHeader is the header a writer sets on a 503 that
