@@ -145,7 +145,7 @@ func (l *retryListener) logExhaustion(err error) {
 		Int("failed_accepts", failed).
 		Msg("Cannot accept connections: out of file descriptors or buffers. Retrying. " +
 			"Raise the process's open-file limit, or lower server.max_connections; " +
-			"Flight SQL connections and Arc's own files are not capped by it")
+			"Flight SQL, Raft and peer-fetch connections and Arc's own files are not capped by it")
 }
 
 // Close stops any accept that is waiting out exhaustion, then closes the

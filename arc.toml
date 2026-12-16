@@ -29,7 +29,7 @@ tls_enabled = false
 # answered 503 and TLS is closed. 0 (default) derives it at startup from the
 # open-file limit, leaving a reserve for Arc's own files: the startup log shows
 # the value and its source (#2093). Idle keep-alive connections, health probes
-# and cluster-internal requests count; Flight SQL's port does not. Not
+# and cluster-internal requests count; Flight SQL, Raft and peer fetch do not. Not
 # database.max_connections (the DuckDB pool).
 # ARC_SERVER_MAX_CONNECTIONS
 # max_connections = 10000
