@@ -128,6 +128,22 @@ func TestIdleTLSConnectionIsNotAnError(t *testing.T) {
 	if n := errorLines(buf.String()); n != 0 {
 		t.Fatalf("idle TLS connections logged %d Error lines:\n%s", n, buf.String())
 	}
+	// A client that refuses the certificate is a configuration problem: it
+	// keeps its Error line and is not counted (the alert it sends is a
+	// net.Error too).
+	if _, err := tls.Dial("tcp", addr, &tls.Config{ServerName: "arc.invalid"}); err == nil {
+		t.Fatal("a verifying client accepted the test certificate")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for errorLines(buf.String()) < 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("a refused certificate logged no Error line:\n%s", buf.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := s.idleResets.Load() + s.idleTimeouts.Load(); got != 2 {
+		t.Fatalf("a refused certificate was counted as idle: %d counted, want 2", got)
+	}
 }
 
 // The warner reports the delta once per interval, nothing when it is zero.
@@ -153,11 +169,22 @@ func TestWarnIdleConnections(t *testing.T) {
 	if !strings.Contains(buf.String(), `"reset":2`) {
 		t.Fatalf("warning lacks the reset count: %s", buf.String())
 	}
+	// No second warning while nothing new happens.
+	time.Sleep(150 * time.Millisecond)
 	if n := strings.Count(buf.String(), "without sending a request"); n != 1 {
-		time.Sleep(100 * time.Millisecond)
-		if n = strings.Count(buf.String(), "without sending a request"); n != 1 {
-			t.Fatalf("warned %d times for one burst", n)
+		t.Fatalf("warned %d times for one burst", n)
+	}
+	// A second burst reports only its own delta.
+	s.idleTimeouts.Add(7)
+	deadline = time.Now().Add(2 * time.Second)
+	for !strings.Contains(buf.String(), `"timed_out":7`) {
+		if time.Now().After(deadline) {
+			t.Fatalf("second burst not reported as its own delta: %s", buf.String())
 		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !strings.Contains(buf.String(), `"reset":0`) {
+		t.Fatalf("second warning carried the first burst's resets: %s", buf.String())
 	}
 }
 

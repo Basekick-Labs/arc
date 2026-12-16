@@ -8,10 +8,11 @@
 
 Arc logged one error-level `Request error` line per such connection: status 408 when it was closed after `server.read_timeout`, 502 when the client reset it. One #2089 test run produced 362 of them.
 
-A connection that never sent a byte is now logged at debug. Arc counts these connections and logs one warning a minute with how many `timed_out` and how many were `reset`.
-- **What still logs at error:** a request that was under way when it timed out (partial headers, a body that stalled), and every other request error.
+A connection that never sent a request and then timed out, or was reset by the client, is now logged at debug. Arc counts these connections and logs one warning a minute with how many `timed_out` and how many were `reset`.
+- **What still logs at error:** a request that was under way when it timed out (partial headers, a body that stalled), and every other error, including a failed TLS handshake such as a client refusing Arc's certificate.
 - **What clients see is unchanged:** they get the same response as before.
-- **TLS:** this applies to TLS too, including a client that completes the handshake and then sends nothing, and one that never handshakes.
+- **TLS:** this applies to TLS too: a client that completes the handshake and then sends nothing, and one that never starts the handshake, count as idle.
+
 ## Fix: the cluster peer listener backs off instead of spinning when it cannot accept ([#2090](https://github.com/Basekick-Labs/arc/issues/2090))
 
 **Who is affected:** cluster deployments whose process runs out of file descriptors, for example under a connection flood or a low open-file limit. Clustering is an Enterprise feature.

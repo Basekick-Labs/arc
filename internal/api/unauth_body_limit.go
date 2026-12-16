@@ -39,7 +39,8 @@ import (
 // and does not try to match public ones.
 //
 // With the key at 0 nothing here is installed: HeaderReceived and the
-// server's ErrorHandler stay as Fiber set them.
+// server's ErrorHandler stay as NewServer set them (Fiber's, wrapped for idle
+// connections, idle_conn.go).
 
 // ForwardIdentityPeeker checks a forwarded request's signed identity without
 // recording its nonce (*cluster.Coordinator.PeekForwardIdentity).

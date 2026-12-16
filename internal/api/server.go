@@ -1174,7 +1174,7 @@ func customErrorHandler(logger zerolog.Logger) fiber.ErrorHandler {
 		// A connection that closed without sending a request (#2094):
 		// counted, and reported once a minute by warnIdleConnections.
 		if isIdleConnError(c) {
-			logger.Debug().Err(err).Int("status", code).
+			logger.Debug().Err(err).Int("status", code).Str("remote", c.IP()).
 				Msg("Connection closed without sending a request")
 		} else {
 			logger.Error().

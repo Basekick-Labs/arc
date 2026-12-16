@@ -107,7 +107,7 @@ func one(t *testing.T, rs []*fasthttp.Response) *fasthttp.Response {
 }
 
 // With the key off nothing is installed: fasthttp's hook is nil and the
-// server's ErrorHandler is still Fiber's, the same function as on main.
+// server's ErrorHandler is still the one NewServer set.
 func TestUnauthBodyLimitOffInstallsNothing(t *testing.T) {
 	srv := NewServer(&ServerConfig{MaxPayloadSize: gateMaxPayload}, zerolog.Nop())
 	before := reflect.ValueOf(srv.app.Server().ErrorHandler).Pointer()
