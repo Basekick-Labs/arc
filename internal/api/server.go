@@ -32,6 +32,8 @@ import (
 
 // Server represents the HTTP API server
 type Server struct {
+	// Connections closed without sending a request (#2094, idle_conn.go).
+	idleCounters
 	app            *fiber.App
 	logger         zerolog.Logger
 	host           string
@@ -259,7 +261,7 @@ func NewServer(config *ServerConfig, logger zerolog.Logger) *Server {
 	// ListenTLS and Listener all serve on.
 	app.Server().ConnState = conns.connState
 
-	return &Server{
+	s := &Server{
 		queryLifetime:  queryLifetime,
 		cancelQueries:  cancelQueries,
 		conns:          conns,
@@ -272,6 +274,10 @@ func NewServer(config *ServerConfig, logger zerolog.Logger) *Server {
 		tlsCert:        config.TLSCertFile,
 		tlsKey:         config.TLSKeyFile,
 	}
+	// Before any other wrapper (unauth_body_limit.go wraps outside it):
+	// every network error reaches it.
+	app.Server().ErrorHandler = s.idleConnErrorHandler(app.Server().ErrorHandler)
+	return s
 }
 
 // RegisterRoutes registers all API routes
@@ -916,6 +922,7 @@ func (s *Server) Start() error {
 		Msg("Starting Arc server")
 
 	go s.warnRejectedConnections(s.QueryLifetime(), time.Minute)
+	go s.warnIdleConnections(s.QueryLifetime(), time.Minute)
 
 	// Start server in goroutine
 	go func() {
@@ -1164,12 +1171,19 @@ func customErrorHandler(logger zerolog.Logger) fiber.ErrorHandler {
 			code = e.Code
 		}
 
-		logger.Error().
-			Err(err).
-			Int("status", code).
-			Str("method", c.Method()).
-			Str("path", c.Path()).
-			Msg("Request error")
+		// A connection that closed without sending a request (#2094):
+		// counted, and reported once a minute by warnIdleConnections.
+		if isIdleConnError(c) {
+			logger.Debug().Err(err).Int("status", code).Str("remote", c.IP()).
+				Msg("Connection closed without sending a request")
+		} else {
+			logger.Error().
+				Err(err).
+				Int("status", code).
+				Str("method", c.Method()).
+				Str("path", c.Path()).
+				Msg("Request error")
+		}
 
 		return c.Status(code).JSON(fiber.Map{
 			"error": err.Error(),
