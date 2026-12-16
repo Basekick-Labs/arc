@@ -20,7 +20,7 @@ func TestResolveMaxConnectionsLogs(t *testing.T) {
 		want       int
 		has, lacks []string
 	}{
-		{"derived", 0, 65535, false, 49152, []string{`"source":"derived from the open-file limit"`, `"reserve":16383`, `"max_connections":49152`}, []string{`"level":"warn"`, "flight_sql"}},
+		{"derived", 0, 65535, false, 49152, []string{`"source":"derived from the open-file limit"`, `"reserve":16383`, `"rule":"cap = min(262144`, `"max_connections":49152`}, []string{`"level":"warn"`, "flight_sql"}},
 		{"derived, low limit", 0, 1024, false, 768, []string{`"max_connections":768`, "open-file limit is low"}, nil},
 		{"explicit with headroom", 10000, 65535, false, 10000, []string{`"source":"server.max_connections"`}, []string{`"level":"warn"`}},
 		{"explicit near the limit", 65400, 65535, false, 65400, []string{"leaves fewer than 256 descriptors"}, nil},

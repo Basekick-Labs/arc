@@ -31,7 +31,8 @@ func resolveMaxConnectionsWith(cfg *config.Config, logger zerolog.Logger, limit 
 		ev = ev.Uint64("open_file_limit", limit)
 	}
 	if d.Source == api.MaxConnectionsSourceDerived {
-		ev = ev.Uint64("reserve", d.Reserve)
+		ev = ev.Uint64("reserve", d.Reserve).
+			Str("rule", "cap = min(262144, max(limit - reserve, limit/4)), reserve = max(limit/4, 256 + 8*database.max_connections)")
 	}
 	if cfg.FlightSQL.Enabled {
 		ev = ev.Str("flight_sql", "not counted: its connections use the reserve")
