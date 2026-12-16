@@ -353,3 +353,56 @@ func TestCoordinatorAcceptLoopEndsQuietlyOnStop(t *testing.T) {
 		t.Fatalf("Stop logged %q", lines)
 	}
 }
+
+// The skip count starts over after a wait and after a successful accept, so
+// only a run past the cap waits.
+func TestPeerAcceptSkipCountResets(t *testing.T) {
+	connErrs := func(n int) []error {
+		out := make([]error, n)
+		for i := range out {
+			out[i] = peerAcceptErr(syscall.ECONNRESET)
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name   string
+		script []error
+		waits  int
+	}{
+		// Without the reset after a wait: 100 waits.
+		{"200 in a row", connErrs(2 * maxPeerConnErrorSkips), 1},
+		// Without the reset after a success: 1 wait.
+		{"2, a success, then 100", append(append(connErrs(2), nil), connErrs(maxPeerConnErrorSkips)...), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln := newScriptedPeer(t, tc.script...)
+			stop := make(chan struct{})
+			defer close(stop)
+			_, _, handled, slept, mu, _ := startLoop(t, ln, stop)
+			conns := 1
+			for _, e := range tc.script {
+				if e == nil {
+					conns++
+				}
+			}
+			for i := 0; i < conns; i++ {
+				c, err := net.Dial("tcp", ln.Addr().String())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer c.Close()
+				select {
+				case hc := <-handled:
+					hc.Close()
+				case <-time.After(5 * time.Second):
+					t.Fatalf("connection %d not handled", i+1)
+				}
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(*slept) != tc.waits {
+				t.Fatalf("waited %d times, want %d", len(*slept), tc.waits)
+			}
+		})
+	}
+}

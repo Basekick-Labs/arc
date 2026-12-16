@@ -14,8 +14,11 @@ import (
 const peerAcceptLogEvery = time.Minute
 
 // maxPeerConnErrorSkips is how many per-connection accept errors in a row are
-// skipped without waiting before the loop backs off: each consumes one
-// pending connection, so a run this long means something is wrong.
+// skipped without waiting; the next one backs off, and the count starts over
+// after that wait or a successful accept. Each consumes one pending
+// connection, so a run this long more likely means a listener-level error
+// that only looks per-connection (EOPNOTSUPP); a genuine flood of them still
+// drains at about maxPeerConnErrorSkips per wait.
 const maxPeerConnErrorSkips = 100
 
 // peerAcceptLoop accepts connections on the cluster peer listener (#2090).
