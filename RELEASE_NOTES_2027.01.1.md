@@ -2,6 +2,17 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Feature: native OTLP/HTTP metrics ingestion ([#1382](https://github.com/Basekick-Labs/arc/issues/1382))
+
+Arc accepts OpenTelemetry metrics at `POST /v1/metrics` in protobuf or JSON,
+with optional gzip compression. Gauges, sums, histograms, exponential
+histograms and summaries use the same measurements and `value`, `time` and
+attribute columns as arc-opentelemetry-exporter. Resource, scope and
+data-point attributes are retained; points Arc cannot store are reported via
+OTLP partial success. See the [Collector integration guide](docs/integrations/opentelemetry-metrics.md).
+
+Contributed by [@efegokdemir](https://github.com/efegokdemir) in [#2040](https://github.com/Basekick-Labs/arc/pull/2040).
+
 ## Fix: a connection that closes without sending a request is no longer logged as an error ([#2094](https://github.com/Basekick-Labs/arc/issues/2094))
 
 **Who is affected:** deployments whose clients or infrastructure open connections and send nothing. Examples are client pools that keep spare connections, TCP health checks, port scans, and the connection flood behind [#2089](https://github.com/Basekick-Labs/arc/issues/2089).
