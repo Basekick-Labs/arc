@@ -149,7 +149,7 @@ func (r *freshOnRig) query(t *testing.T, path, sql, db string, fresh bool) (fres
 	if db != "" {
 		req.Header.Set("x-arc-database", db)
 	}
-	resp, err := r.app.Test(req, -1)
+	resp, err := r.app.Test(req, freshTestMs)
 	require.NoError(t, err)
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
@@ -168,6 +168,19 @@ func (r *freshOnRig) count(t *testing.T, path, sql, db string, fresh bool) (int6
 	require.Len(t, resp.Data, 1, a.body)
 	return resp.Data[0][0], a
 }
+
+// freshTestTimeout bounds every request and the shutdown in the fresh-flush
+// tests (#2072): a failed assertion that leaves a request blocked otherwise
+// hangs the whole package until go test's own timeout, which hides which test
+// failed and costs the run. It is above freshFlushBudget (30 s), so a slow
+// flush is reported by the server's own 504 timeout answer rather than by the
+// generic "test: timeout error". A request takes a few seconds even under
+// -race. (A timed-out request's handler keeps running in fiber's goroutine;
+// the first failure reported is the real one.)
+const freshTestTimeout = 60 * time.Second
+
+// freshTestMs is freshTestTimeout for fiber's App.Test, which takes ms.
+const freshTestMs = int(freshTestTimeout / time.Millisecond)
 
 // A row acknowledged before a fresh query is in its answer: a measurement
 // never flushed before, after a plain query warmed the caches, in hours
@@ -554,7 +567,15 @@ func TestFreshFlush_OneDisconnectCountedOnce(t *testing.T) {
 				t.Cleanup(func() { freshAfterWaitHook = nil })
 			}
 			go func() { _ = r.app.Listener(ln) }() // after the swaps: the go statement orders them
-			t.Cleanup(func() { _ = r.app.Shutdown() })
+			t.Cleanup(func() {
+				if err := r.app.ShutdownWithTimeout(freshTestTimeout); err != nil {
+					t.Errorf("server shutdown did not finish within %s: %v", freshTestTimeout, err)
+				}
+			})
+			// Registered after the shutdown, so it runs first: a failure before
+			// the test closed the connection would otherwise leave the query
+			// running and the shutdown waiting for it.
+			t.Cleanup(func() { _ = conn.Close() })
 
 			before := queryMetricInt(t, "query_client_disconnects_sql_json_total")
 			// Long enough to be cancelled by the disconnect, not to finish.
@@ -676,7 +697,7 @@ func TestFreshFlush_EmittedRefsCheckedBeforeTheWait(t *testing.T) {
 	req := httptest.NewRequest("POST", "/api/v1/query", strings.NewReader(`{"sql":"SELECT * FROM db1.cpu"}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(FreshnessHeader, "flush")
-	resp, err := app.Test(req, -1)
+	resp, err := app.Test(req, freshTestMs)
 	require.NoError(t, err)
 	body, _ := io.ReadAll(resp.Body)
 	require.Equal(t, http.StatusForbidden, resp.StatusCode, string(body))

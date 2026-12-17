@@ -7,6 +7,11 @@
 # -----------------------------------------------------------------------------
 [server]
 port = 8000
+# Bind address of the API and the Flight SQL listener. Unset (or "::"): every
+# address, IPv4 and IPv6 where the host has IPv6. "0.0.0.0": IPv4 only. A
+# specific address ("127.0.0.1", "::1", "192.0.2.10") binds that one.
+# ARC_SERVER_HOST
+# host = "0.0.0.0"
 
 # TLS/HTTPS (disabled by default)
 tls_enabled = false
@@ -20,6 +25,14 @@ tls_enabled = false
 # its body is read. Off by default ("0"). Needs auth enabled; must be below
 # max_payload_size. ARC_SERVER_MAX_UNAUTHENTICATED_PAYLOAD_SIZE
 # max_unauthenticated_payload_size = "64KB"
+# Most HTTP API connections served at once (#2089). Over it, plain HTTP is
+# answered 503 and TLS is closed. 0 (default) derives it at startup from the
+# open-file limit, leaving a reserve for Arc's own files: the startup log shows
+# the value and its source (#2093). Idle keep-alive connections, health probes
+# and cluster-internal requests count; Flight SQL, Raft and peer fetch do not. Not
+# database.max_connections (the DuckDB pool).
+# ARC_SERVER_MAX_CONNECTIONS
+# max_connections = 10000
 
 # Optional Arrow Flight SQL listener (disabled by default)
 [flight_sql]
@@ -96,6 +109,16 @@ backend = "local"           # "local", "s3", "azure" or "gcs"
 # shape that boots today and will not boot after the upgrade. An empty value is
 # refused as itself.
 local_path = "./data/arc"
+
+# At startup, every node that writes checks that the store takes a write,
+# serves it back and deletes it (a small object under _arc_write_check/), and
+# refuses to start when it does not: a bucket whose SSE-KMS key Arc may not
+# use, a policy that denies writes, a read-only volume (#2079). The cold tier
+# gets the same check; a failure there turns migration to cold off instead.
+# false skips the check, for a deliberately read-only node or a store that
+# must not see a probe object. It also skips the startup checks of backup
+# targets and the edge-sync relay bucket (#2080), which only log a failure.
+startup_write_check = true
 
 # S3/MinIO (when backend = "s3")
 #
@@ -610,6 +633,7 @@ enabled = false
 # s3_bucket = "arc-relay"
 # s3_prefix = "fleet-a/"
 # s3_ca_cert_file = ""        # a private CA: a PEM bundle this side trusts (#2051); restart after changing it
+# startup_write_check = true  # probe <spoke_id>/_arc_write_check/ at startup (#2080)
 #
 # [edge_sync.import.relay]
 # enabled = false
@@ -620,6 +644,7 @@ enabled = false
 # s3_bucket = "arc-relay"
 # s3_prefix = "fleet-a/"
 # s3_ca_cert_file = ""        # may differ from the spoke's: each host trusts its own
+# startup_write_check = true  # probe _arc_write_check/ at the relay root (under s3_prefix) at startup (#2080)
 #
 # allowed_dirs (in both [edge_sync.import] and [edge_sync.spoke.bundle]) is a
 # TOML array, or a comma-separated string; a path may contain spaces, and a
@@ -878,6 +903,7 @@ local_path = "./data/backups"           # Directory for local backups; see the r
 # s3_use_ssl = true                      # only for an endpoint written without http:// or https://
 # s3_path_style = false                  # true for MinIO/SeaweedFS
 # s3_ca_cert_file = ""                   # a private CA: a PEM bundle this target trusts (#2051); restart after changing it
+# startup_write_check = true             # probe it at startup (#2080); false for a WORM/Object-Lock bucket
 # s3_access_key = ""                     # prefer ARC_BACKUP_TARGETS_AUDIT_S3_ACCESS_KEY
 # s3_secret_key = ""                     # prefer ARC_BACKUP_TARGETS_AUDIT_S3_SECRET_KEY
 #

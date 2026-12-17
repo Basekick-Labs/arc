@@ -22,6 +22,7 @@ func startPreVoteNode(t *testing.T, id, addr, dir string, bootstrap, preVoteOff 
 		SharedSecret:       "test-cluster-secret-32-bytes-long!",
 		DataDir:            dir,
 		BindAddr:           addr,
+		ListenFunc:         raftListenFunc,
 		AdvertiseAddr:      addr,
 		Bootstrap:          bootstrap,
 		ElectionTimeout:    1 * time.Second,

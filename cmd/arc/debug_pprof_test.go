@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -9,23 +10,17 @@ import (
 	"time"
 
 	"github.com/basekick-labs/arc/internal/shutdown"
+	"github.com/basekick-labs/arc/internal/testnet"
 	"github.com/rs/zerolog"
 )
 
-// pickFreeLocalPort asks the kernel for an ephemeral port on 127.0.0.1
-// and returns it as a "127.0.0.1:NNNN" string. Two-step ask-then-close
-// gives the kernel a few microseconds to reuse the port; we accept the
-// tiny race window because the alternative (hard-coding a port) makes
-// the test flake on shared CI hosts.
-func pickFreeLocalPort(t *testing.T) string {
+// swapDebugPprofListen replaces debugPprofListen for the test. Safe because
+// these tests set environment variables and so never run in parallel.
+func swapDebugPprofListen(t *testing.T, fn func(network, address string) (net.Listener, error)) {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("kernel could not allocate a free port: %v", err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	return addr
+	orig := debugPprofListen
+	debugPprofListen = fn
+	t.Cleanup(func() { debugPprofListen = orig })
 }
 
 // TestStartDebugPprofIfEnabled_NoopWhenDisabled asserts the security
@@ -34,19 +29,21 @@ func pickFreeLocalPort(t *testing.T) string {
 // cannot reach pprof in principle.
 func TestStartDebugPprofIfEnabled_NoopWhenDisabled(t *testing.T) {
 	t.Setenv(debugPprofEnvVar, "")
-	addr := pickFreeLocalPort(t)
-	t.Setenv(debugPprofAddrEnvVar, addr)
+	t.Setenv(debugPprofAddrEnvVar, "127.0.0.1:6060")
+	// Nothing must bind: the listen seam records any attempt. (A dial to a
+	// released free port proved nothing once a parallel test could bind it,
+	// #2071.)
+	binds := 0
+	swapDebugPprofListen(t, func(network, address string) (net.Listener, error) {
+		binds++
+		return nil, errors.New("pprof must not bind while disabled")
+	})
 
 	coord := shutdown.New(5*time.Second, zerolog.Nop())
 	startDebugPprofIfEnabled(coord, zerolog.Nop())
 
-	// If a listener were running, this Dial would succeed. We give it a
-	// short timeout so the test isn't slowed by the inevitable connection
-	// refused on a free port.
-	c, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
-	if err == nil {
-		_ = c.Close()
-		t.Errorf("listener accepted a connection on %s but ARC_DEBUG_PPROF is unset; pprof must be a true no-op when disabled", addr)
+	if binds != 0 {
+		t.Errorf("pprof tried to bind %d time(s) with ARC_DEBUG_PPROF unset; it must be a true no-op when disabled", binds)
 	}
 }
 
@@ -56,9 +53,17 @@ func TestStartDebugPprofIfEnabled_NoopWhenDisabled(t *testing.T) {
 // uses a private *http.ServeMux, so it must not respond to arbitrary
 // URLs).
 func TestStartDebugPprofIfEnabled_BindsAndServes(t *testing.T) {
-	addr := pickFreeLocalPort(t)
+	// Held from here to serving: not a released free port bound again (#2071).
+	r := testnet.Reserve(t)
+	addr := r.Addr()
 	t.Setenv(debugPprofEnvVar, "1")
 	t.Setenv(debugPprofAddrEnvVar, addr)
+	swapDebugPprofListen(t, func(network, address string) (net.Listener, error) {
+		if address != addr {
+			t.Errorf("pprof bound %s, configured %s", address, addr)
+		}
+		return r.Listener()
+	})
 
 	coord := shutdown.New(5*time.Second, zerolog.Nop())
 	startDebugPprofIfEnabled(coord, zerolog.Nop())

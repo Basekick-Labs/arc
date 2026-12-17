@@ -103,6 +103,14 @@ type ServerConfig struct {
 	// before authentication, as before the key existed. Applied only with
 	// auth enabled (cmd/arc/main.go).
 	MaxUnauthenticatedPayloadSize int64
+	// MaxConnections is server.max_connections: the most connections the
+	// HTTP server serves at once (fasthttp's Server.Concurrency). Over it,
+	// a plain-HTTP connection is answered 503 and closed, a TLS one closed.
+	// 0 (the default) derives the cap from the open-file limit at startup,
+	// leaving a reserve for Arc's own files (api.DeriveMaxConnections, #2093);
+	// where there is no limit to read, it is fasthttp's 262144. Explicit
+	// values are used as set (#2089).
+	MaxConnections int
 	// TLS Configuration
 	TLSEnabled  bool   // Enable HTTPS/TLS
 	TLSCertFile string // Path to TLS certificate file (PEM format)
@@ -171,6 +179,11 @@ type StorageConfig struct {
 	// roots the store's S3 clients and DuckDB's S3 queries trust. Absolute
 	// after Load; "" when unset or when the primary is not S3.
 	S3CACertFile string
+	// StartupWriteCheck is storage.startup_write_check (#2079, default true):
+	// write, read back and delete a probe object at startup, on the primary
+	// store and the cold tier, so a store Arc cannot write to is found at
+	// boot rather than at the first flush.
+	StartupWriteCheck bool
 	// Azure Blob Storage configuration
 	AzureConnectionString   string // Connection string (simplest auth method)
 	AzureAccountName        string // Storage account name
@@ -1406,6 +1419,10 @@ func Load() (*Config, error) {
 		}
 		maxPayloadSize, _ = ParseSize(DefaultMaxPayloadSize)
 	}
+	maxConnections, err := parseMaxConnections(v.GetString("server.max_connections"))
+	if err != nil {
+		return nil, err
+	}
 	maxUnauthPayloadSize, unauthPayloadWarning, err := parseMaxUnauthenticatedPayloadSize(v.GetString("server.max_unauthenticated_payload_size"), maxPayloadSize)
 	if err != nil {
 		return nil, err
@@ -1523,6 +1540,7 @@ func Load() (*Config, error) {
 			StorageCredentialsFailReady:   v.GetBool("server.storage_credentials_fail_ready"),
 			MaxPayloadSize:                maxPayloadSize,
 			MaxUnauthenticatedPayloadSize: maxUnauthPayloadSize,
+			MaxConnections:                maxConnections,
 			TLSEnabled:                    v.GetBool("server.tls_enabled"),
 			TLSCertFile:                   v.GetString("server.tls_cert_file"),
 			TLSKeyFile:                    v.GetString("server.tls_key_file"),
@@ -1559,7 +1577,8 @@ func Load() (*Config, error) {
 			S3PathStyle: v.GetBool("storage.s3_path_style"),
 			S3Prefix:    v.GetString("storage.s3_prefix"),
 			// Validated and made absolute by resolveS3CACertFiles.
-			S3CACertFile: v.GetString("storage.s3_ca_cert_file"),
+			S3CACertFile:      v.GetString("storage.s3_ca_cert_file"),
+			StartupWriteCheck: v.GetBool("storage.startup_write_check"),
 			// Azure Blob Storage
 			AzureConnectionString:   v.GetString("storage.azure_connection_string"),
 			AzureAccountName:        v.GetString("storage.azure_account_name"),
@@ -2771,12 +2790,10 @@ func checkDeleteAfterSync(cfg *Config) error {
 func setDefaults(v *viper.Viper) {
 	// Server defaults.
 	//
-	// server.host default is empty (not "0.0.0.0") so the listener
-	// invocation builds ":<port>" via net.JoinHostPort and preserves
-	// today's dual-stack wildcard behavior on Linux (IPv4 + IPv6
-	// via IPv4-mapped addresses). Explicit "0.0.0.0" forces
-	// IPv4-only and would silently break IPv6 clients on upgrade —
-	// see internal/api/server.go.
+	// server.host default is empty (not "0.0.0.0"): the listeners bind
+	// ":<port>" on network "tcp", the dual-stack wildcard (IPv4 and IPv6
+	// where the host has IPv6, #2091). Explicit "0.0.0.0" is IPv4-only —
+	// see api.ListenNetwork.
 	v.SetDefault("server.host", "")
 	v.SetDefault("server.port", 8000)
 	v.SetDefault("server.read_timeout", 30)
@@ -2787,6 +2804,7 @@ func setDefaults(v *viper.Viper) {
 	// Max payload size default - 1GB
 	v.SetDefault("server.max_payload_size", DefaultMaxPayloadSize)
 	v.SetDefault("server.max_unauthenticated_payload_size", "0") // off (#2031)
+	v.SetDefault("server.max_connections", 0)                    // 0 = derived from the open-file limit (#2093)
 	// TLS defaults - disabled by default for backward compatibility
 	v.SetDefault("server.tls_enabled", false)
 	v.SetDefault("server.tls_cert_file", "")
@@ -2834,6 +2852,12 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("storage.s3_access_key", "") // Empty = AWS_ACCESS_KEY_ID, then the AWS credential chain
 	v.SetDefault("storage.s3_secret_key", "")
 	v.SetDefault("storage.s3_use_ssl", true)
+	// #2079: at startup, write, read back and delete a small object under
+	// _arc_write_check/ on every node that writes, and refuse to start when
+	// the store will not take it (a missing SSE-KMS key permission, a policy
+	// that denies writes, a read-only volume). false skips it, for stores
+	// that must not see a probe object or deliberately read-only nodes.
+	v.SetDefault("storage.startup_write_check", true)
 	v.SetDefault("storage.s3_path_style", false) // Use virtual-hosted style by default (set true for MinIO)
 	v.SetDefault("storage.s3_prefix", "")        // Bucket root by default (#1109)
 	v.SetDefault("storage.s3_ca_cert_file", "")  // Default trust store (#2045)
@@ -3988,6 +4012,21 @@ func parseSizeOrAuto(key, s string) (n int64, auto bool, err error) {
 		return 0, false, fmt.Errorf("invalid %s value %q: must be at least 1MB, \"auto\", or 0 for off", key, s)
 	}
 	return n, false, nil
+}
+
+// parseMaxConnections reads server.max_connections (#2089) strictly: it is a
+// safety limit, so a value that is not a whole number >= 0 ("10k", "1e3", a
+// typo) is refused rather than read as 0, which would mean no cap.
+func parseMaxConnections(s string) (int, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("invalid server.max_connections value %q: must be a whole number >= 0 (0 = derived from the open-file limit)", s)
+	}
+	return n, nil
 }
 
 // parseMaxUnauthenticatedPayloadSize reads server.max_unauthenticated_payload_size

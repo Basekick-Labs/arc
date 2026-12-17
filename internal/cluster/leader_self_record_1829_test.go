@@ -19,6 +19,7 @@ func newUnstartedRaftNode(t *testing.T, id, bindAddr, dir string) *raft.Node {
 		SharedSecret:       "test-cluster-secret-32-bytes-long!",
 		DataDir:            dir,
 		BindAddr:           bindAddr,
+		ListenFunc:         raftListenFunc,
 		AdvertiseAddr:      bindAddr,
 		Bootstrap:          true,
 		ElectionTimeout:    1 * time.Second,

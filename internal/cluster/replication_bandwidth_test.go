@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/basekick-labs/arc/internal/cluster/filereplication"
+	"github.com/basekick-labs/arc/internal/testnet"
 )
 
 // cluster.replication_pull_bytes_per_second caps the puller only (#397). The
@@ -12,7 +13,7 @@ import (
 // origin ends every body at replication_serve_timeout_ms, so a capped one could
 // never deliver an output above serve timeout x cap.
 func TestCoordinatorFetcherIsNotBandwidthCapped(t *testing.T) {
-	c, _ := newShutdownRig(t, allocFreePort(t), 1000)
+	c, _ := newShutdownRig(t, testnet.RefusedAddr, 1000)
 	c.mu.Lock()
 	c.puller.Stop()
 	c.puller = nil

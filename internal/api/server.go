@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -31,6 +32,8 @@ import (
 
 // Server represents the HTTP API server
 type Server struct {
+	// Connections closed without sending a request (#2094, idle_conn.go).
+	idleCounters
 	app            *fiber.App
 	logger         zerolog.Logger
 	host           string
@@ -112,17 +115,23 @@ type Server struct {
 
 // ServerConfig holds server configuration
 type ServerConfig struct {
-	// Host is the bind address. Empty preserves the historical
-	// dual-stack wildcard (":<port>" on Linux binds both IPv4 and
-	// IPv6 via IPv4-mapped addresses). Set to a specific address
-	// (e.g. "127.0.0.1", "::1", "192.0.2.10") to restrict the bind.
-	// Explicit "0.0.0.0" forces IPv4-only.
+	// Host is the bind address. Empty (or "::") is the dual-stack
+	// wildcard: IPv4 and IPv6 where the host has IPv6, IPv4 alone where
+	// it has none (#2091). Set a specific address (e.g. "127.0.0.1",
+	// "::1", "192.0.2.10") to restrict the bind. An explicit IPv4
+	// wildcard ("0.0.0.0") is IPv4-only. See ListenNetwork.
 	Host           string
 	Port           int
 	ReadTimeout    time.Duration
 	WriteTimeout   time.Duration
 	IdleTimeout    time.Duration
 	MaxPayloadSize int64 // Maximum request payload size in bytes
+	// MaxConnections caps the connections served at once (fasthttp's
+	// Concurrency); over it a plain-HTTP connection is answered 503 and
+	// closed, a TLS one closed (#2089). 0 is fasthttp's default, 262144;
+	// cmd/arc passes server.max_connections or, when that is 0, a cap
+	// derived from the open-file limit (DeriveMaxConnections, #2093).
+	MaxConnections int
 	// NOTE: there is deliberately no ShutdownTimeout here. Shutdown takes its
 	// budget as a parameter (see Server.Shutdown); a struct field was set by
 	// callers and never read, which made server.shutdown_timeout look wired
@@ -160,8 +169,8 @@ func DefaultServerConfig() *ServerConfig {
 //
 // Behavior:
 //
-//   - host="" preserves the historical wildcard (":<port>") so existing
-//     deployments keep dual-stack binding on Linux on upgrade.
+//   - host="" is the wildcard (":<port>"), dual-stack when bound on
+//     ListenNetwork's "tcp" (#2091).
 //   - net.JoinHostPort adds IPv6 brackets when needed; surrounding
 //     brackets in user input are stripped first so we never produce
 //     an invalid double-bracketed address like "[[::1]]:8000".
@@ -176,6 +185,22 @@ func ListenAddr(host string, port int) (string, string) {
 		host = host[1 : len(host)-1]
 	}
 	return host, net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+// ListenNetwork is the network a listener on host binds (#2091): "tcp4" for
+// an IPv4 unspecified address ("0.0.0.0", "::ffff:0.0.0.0"), which is the
+// explicit IPv4-only wildcard, and "tcp" for everything else. On "tcp" the
+// empty host and "::" bind both families where the host has IPv6 (Go sets
+// IPV6_V6ONLY=0), and IPv4 alone where it has none; an IPv6 literal binds,
+// which "tcp4" refuses; an IPv4 literal binds as on "tcp4"; a hostname binds
+// its IPv4 address as on "tcp4", or its IPv6 one when it has no IPv4 (which
+// "tcp4" refused). A hostname that resolves to 0.0.0.0 is not recognised and
+// binds both families. host is as ListenAddr returns it, without brackets.
+func ListenNetwork(host string) string {
+	if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() && ip.To4() != nil {
+		return "tcp4"
+	}
+	return "tcp"
 }
 
 // NewServer creates a new HTTP server with Fiber
@@ -236,7 +261,7 @@ func NewServer(config *ServerConfig, logger zerolog.Logger) *Server {
 	// ListenTLS and Listener all serve on.
 	app.Server().ConnState = conns.connState
 
-	return &Server{
+	s := &Server{
 		queryLifetime:  queryLifetime,
 		cancelQueries:  cancelQueries,
 		conns:          conns,
@@ -249,6 +274,10 @@ func NewServer(config *ServerConfig, logger zerolog.Logger) *Server {
 		tlsCert:        config.TLSCertFile,
 		tlsKey:         config.TLSKeyFile,
 	}
+	// Before any other wrapper (unauth_body_limit.go wraps outside it):
+	// every network error reaches it.
+	app.Server().ErrorHandler = s.idleConnErrorHandler(app.Server().ErrorHandler)
+	return s
 }
 
 // RegisterRoutes registers all API routes
@@ -870,19 +899,18 @@ func (s *Server) Start() error {
 
 	// Wildcard variants read differently in logs so an operator
 	// debugging "why can't IPv6 clients connect" can see at a
-	// glance which wildcard is in effect. The "::" case binds
-	// platform-default (dual-stack on modern Linux with
-	// bindv6only=0, v6-only on systems where IPV6_V6ONLY is
-	// set) — don't overclaim the family. Other values are
-	// logged verbatim.
+	// glance which wildcard is in effect (ListenNetwork). The address
+	// actually bound is logged too, once the listener exists (logBound).
+	// Other values are logged verbatim.
 	var loggedHost string
-	switch host {
-	case "":
-		loggedHost = "* (wildcard, dual-stack)"
-	case "0.0.0.0":
-		loggedHost = "0.0.0.0 (wildcard, IPv4-only)"
-	case "::":
-		loggedHost = ":: (wildcard, platform default)"
+	ip := net.ParseIP(host)
+	switch {
+	case host == "":
+		loggedHost = "* (wildcard, dual-stack where IPv6 is available)"
+	case ListenNetwork(host) == "tcp4":
+		loggedHost = host + " (wildcard, IPv4-only)"
+	case ip != nil && ip.IsUnspecified():
+		loggedHost = host + " (wildcard, dual-stack where IPv6 is available)"
 	default:
 		loggedHost = host
 	}
@@ -892,6 +920,9 @@ func (s *Server) Start() error {
 		Bool("tls_enabled", s.tlsEnabled).
 		Str("protocol", protocol).
 		Msg("Starting Arc server")
+
+	go s.warnRejectedConnections(s.QueryLifetime(), time.Minute)
+	go s.warnIdleConnections(s.QueryLifetime(), time.Minute)
 
 	// Start server in goroutine
 	go func() {
@@ -907,18 +938,30 @@ func (s *Server) Start() error {
 				// we cannot influence). fips.HardenTLSConfig pins FIPS-approved
 				// versions/cipher-suites/curves — the only way to control the
 				// public API's negotiated suites for an auditor-defensible FIPS
-				// posture. The default build keeps Fiber's ListenTLS unchanged
-				// so standard-build TLS behavior is untouched.
+				// posture. The default build keeps Fiber's ListenTLS
+				// configuration (standardTLSListener) so standard-build TLS
+				// behavior is untouched.
 				var ln net.Listener
 				ln, err = s.hardenedTLSListener(addr)
 				if err == nil {
+					s.logBound(ln)
 					err = s.app.Listener(ln)
 				}
 			} else {
-				err = s.app.ListenTLS(addr, s.tlsCert, s.tlsKey)
+				var ln net.Listener
+				ln, err = s.standardTLSListener(addr)
+				if err == nil {
+					s.logBound(ln)
+					err = s.app.Listener(ln)
+				}
 			}
 		} else {
-			err = s.app.Listen(addr)
+			var ln net.Listener
+			ln, err = s.listen(s.app.Config().Network, addr)
+			if err == nil {
+				s.logBound(ln)
+				err = s.app.Listener(ln)
+			}
 		}
 
 		if err != nil {
@@ -927,6 +970,14 @@ func (s *Server) Start() error {
 	}()
 
 	return nil
+}
+
+// logBound logs the address the API listener actually bound (#2091):
+// "[::]:8000" is the dual-stack wildcard, which serves IPv4 alone on a host
+// whose IPv6 is disabled; "0.0.0.0:8000" is IPv4 only (an IPv4 wildcard host,
+// or a kernel with no IPv6 at all).
+func (s *Server) logBound(ln net.Listener) {
+	s.logger.Info().Str("address", ln.Addr().String()).Str("network", s.app.Config().Network).Msg("Arc API listening")
 }
 
 // hardenedTLSListener loads the server keypair and returns a TLS net.Listener
@@ -950,10 +1001,55 @@ func (s *Server) hardenedTLSListener(addr string) (net.Listener, error) {
 		Certificates: []tls.Certificate{cert},
 		NextProtos:   []string{"http/1.1"},
 	})
-	ln, err := net.Listen("tcp", addr)
+	ln, err := net.Listen(s.app.Config().Network, addr)
 	if err != nil {
 		return nil, fmt.Errorf("listen on %s: %w", addr, err)
 	}
+	return tls.NewListener(newRetryListener(ln, s.logger), tlsCfg), nil
+}
+
+// Arc builds the API listener itself, instead of calling Fiber's Listen or
+// ListenTLS, so that it can sit behind a retryListener: out of file
+// descriptors, fasthttp would otherwise stop accepting for good and Arc exit
+// (#2089). Fiber's Listener serves it as Listen and ListenTLS would: the same
+// hooks, and a TLS listener is recognised as TLS.
+
+// listen binds addr on network, Fiber's configured network
+// (ListenNetwork of server.host, #2091), behind a retryListener. The error
+// wording is Fiber's.
+func (s *Server) listen(network, addr string) (net.Listener, error) {
+	ln, err := net.Listen(network, addr)
+	if err != nil {
+		return nil, fmt.Errorf("failed to listen: %w", err)
+	}
+	return newRetryListener(ln, s.logger), nil
+}
+
+// standardTLSListener is the listener Fiber's ListenTLS builds (Fiber
+// v2.52 ListenTLSWithCertificate: TLS 1.2 minimum, its TLSHandler for
+// ClientHelloInfo), over a retryListener. The TLS listener stays outermost
+// so Fiber still sees a TLS listener. It is a copy: when Fiber is upgraded,
+// compare it with ListenTLSWithCertificate, or the standard build's TLS
+// drifts from Fiber's.
+func (s *Server) standardTLSListener(addr string) (net.Listener, error) {
+	if s.tlsCert == "" || s.tlsKey == "" {
+		return nil, errors.New("tls: provide a valid cert or key path")
+	}
+	cert, err := tls.LoadX509KeyPair(s.tlsCert, s.tlsKey)
+	if err != nil {
+		return nil, fmt.Errorf("tls: cannot load TLS key pair from certFile=%q and keyFile=%q: %w", s.tlsCert, s.tlsKey, err)
+	}
+	tlsHandler := &fiber.TLSHandler{}
+	tlsCfg := &tls.Config{
+		MinVersion:     tls.VersionTLS12,
+		Certificates:   []tls.Certificate{cert},
+		GetCertificate: tlsHandler.GetClientInfo,
+	}
+	ln, err := s.listen(s.app.Config().Network, addr)
+	if err != nil {
+		return nil, err
+	}
+	s.app.SetTLSHandler(tlsHandler)
 	return tls.NewListener(ln, tlsCfg), nil
 }
 
@@ -1075,12 +1171,19 @@ func customErrorHandler(logger zerolog.Logger) fiber.ErrorHandler {
 			code = e.Code
 		}
 
-		logger.Error().
-			Err(err).
-			Int("status", code).
-			Str("method", c.Method()).
-			Str("path", c.Path()).
-			Msg("Request error")
+		// A connection that closed without sending a request (#2094):
+		// counted, and reported once a minute by warnIdleConnections.
+		if isIdleConnError(c) {
+			logger.Debug().Err(err).Int("status", code).Str("remote", c.IP()).
+				Msg("Connection closed without sending a request")
+		} else {
+			logger.Error().
+				Err(err).
+				Int("status", code).
+				Str("method", c.Method()).
+				Str("path", c.Path()).
+				Msg("Request error")
+		}
 
 		return c.Status(code).JSON(fiber.Map{
 			"error": err.Error(),
@@ -1183,11 +1286,19 @@ func requestLogger(logger zerolog.Logger) fiber.Handler {
 // (#1070: with multipart pre-parsing off, an upload stays in the request body
 // as received and is forwarded as is).
 func appConfig(config *ServerConfig, logger zerolog.Logger) fiber.Config {
+	host, _ := ListenAddr(config.Host, config.Port)
 	return fiber.Config{
-		AppName:               "Arc Time-Series Database",
-		ReadTimeout:           config.ReadTimeout,
-		WriteTimeout:          config.WriteTimeout,
-		IdleTimeout:           config.IdleTimeout,
+		AppName:      "Arc Time-Series Database",
+		ReadTimeout:  config.ReadTimeout,
+		WriteTimeout: config.WriteTimeout,
+		IdleTimeout:  config.IdleTimeout,
+		// The network every API listener binds (#2091): Fiber's default
+		// is "tcp4", IPv4 only.
+		Network: ListenNetwork(host),
+		// server.max_connections (#2089), or derived from the open-file
+		// limit by cmd/arc (#2093). Fiber maps 0 to fasthttp's default of
+		// 256*1024.
+		Concurrency:           config.MaxConnections,
 		BodyLimit:             int(config.MaxPayloadSize),
 		DisableStartupMessage: true,
 		ErrorHandler:          customErrorHandler(logger),

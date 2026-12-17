@@ -51,6 +51,11 @@ const debugPprofWriteTimeout = 10 * time.Minute
 // fight the listener.
 const debugPprofIdleTimeout = 60 * time.Second
 
+// debugPprofListen binds the pprof listener. Production never changes it; a
+// test swaps it to hand over a port it holds, or to see that nothing binds
+// (#2071).
+var debugPprofListen = net.Listen
+
 // startDebugPprofIfEnabled starts an opt-in pprof HTTP server on a separate
 // listener when ARC_DEBUG_PPROF is truthy. The listener is bound to
 // localhost by default and is NEVER attached to the public Fiber app —
@@ -115,7 +120,7 @@ func startDebugPprofIfEnabled(coord *shutdown.Coordinator, logger zerolog.Logger
 
 	// Bind the listener up-front so a port conflict surfaces as a startup
 	// error rather than a goroutine that silently fails behind a log line.
-	ln, err := net.Listen("tcp", addr)
+	ln, err := debugPprofListen("tcp", addr)
 	if err != nil {
 		logger.Error().Err(err).Str("addr", addr).Msg(debugPprofEnvVar + "=1 but failed to bind pprof listener; continuing without pprof")
 		return

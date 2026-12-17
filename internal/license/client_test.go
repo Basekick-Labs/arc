@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/basekick-labs/arc/internal/testnet"
 	"github.com/rs/zerolog"
 )
 
@@ -133,13 +134,15 @@ func TestRuntimeTransientVerdictsPreserveLicenseAndCache(t *testing.T) {
 				}
 			}))
 			defer ts.Close()
-			c := newTestClient(t, ts.URL, t.TempDir())
+			url := ts.URL
+			if body == "refused" {
+				// Not ts closed: a parallel test could bind its port (#2071).
+				url = "http://" + testnet.RefusedAddr
+			}
+			c := newTestClient(t, url, t.TempDir())
 			before := seedRuntimeLicense(t, c)
 			if body == "timeout" {
 				c.httpClient.Timeout = 20 * time.Millisecond
-			}
-			if body == "refused" {
-				ts.Close()
 			}
 			_, err := c.ActivateOrVerify(context.Background())
 			if err == nil || FailureClassOf(err) != ClassTransient {
@@ -254,7 +257,8 @@ func TestRuntimeBootRejectionCannotResurrectCache(t *testing.T) {
 		t.Fatalf("want definitive boot rejection: %v", err)
 	}
 	ts.Close()
-	restarted := newTestClient(t, ts.URL, c.cacheDir)
+	// A down server: RefusedAddr, not the closed ts.URL (#2071).
+	restarted := newTestClient(t, "http://"+testnet.RefusedAddr, c.cacheDir)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
 	defer cancel()
 	if _, _, err := restarted.ActivateOrVerifyResilient(ctx); err == nil {

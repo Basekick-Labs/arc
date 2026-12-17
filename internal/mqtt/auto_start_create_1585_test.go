@@ -3,21 +3,17 @@ package mqtt
 import (
 	"context"
 	"fmt"
-	"net"
 	"testing"
+
+	"github.com/basekick-labs/arc/internal/testnet"
 )
 
 // closedBrokerURL returns a broker address nothing listens on, so a connect
-// fails at once with connection refused.
+// fails at once with connection refused. Not a released :0 port, which a
+// parallel test could bind meanwhile (#2071).
 func closedBrokerURL(t *testing.T) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen: %v", err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	return fmt.Sprintf("tcp://%s", addr)
+	return fmt.Sprintf("tcp://%s", testnet.RefusedAddr)
 }
 
 func createReq(name, broker string, autoStart bool) *CreateSubscriptionRequest {

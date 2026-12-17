@@ -97,6 +97,12 @@ type BackupTargetConfig struct {
 	// is for primary storage). Absolute after Load; "" when unset or the
 	// target is not s3/minio.
 	S3CACertFile string
+	// StartupWriteCheck is <target>.startup_write_check (#2080): probe the
+	// target at startup (write, read back, delete under _arc_write_check/).
+	// Default true; false for a WORM or retention-locked bucket, where each
+	// probe would stay locked. storage.startup_write_check=false turns every
+	// startup probe off whatever this says.
+	StartupWriteCheck bool
 
 	AzureContainer          string
 	AzurePrefix             string
@@ -281,7 +287,8 @@ func setObjectTargetDefaults(v *viper.Viper, k string) {
 	v.SetDefault(k+"s3_use_ssl", true)
 	v.SetDefault(k+"s3_path_style", false)
 	v.SetDefault(k+"s3_prefix", "")
-	v.SetDefault(k+"s3_ca_cert_file", "") // default trust store (#2051)
+	v.SetDefault(k+"s3_ca_cert_file", "")       // default trust store (#2051)
+	v.SetDefault(k+"startup_write_check", true) // probe the destination at startup (#2080)
 	v.SetDefault(k+"azure_container", "")
 	v.SetDefault(k+"azure_prefix", "")
 	v.SetDefault(k+"azure_connection_string", "")
@@ -313,6 +320,7 @@ func readObjectTarget(v *viper.Viper, name, k string) BackupTargetConfig {
 		S3PathStyle:             v.GetBool(k + "s3_path_style"),
 		S3Prefix:                get("s3_prefix"),
 		S3CACertFile:            get("s3_ca_cert_file"),
+		StartupWriteCheck:       v.GetBool(k + "startup_write_check"),
 		AzureContainer:          get("azure_container"),
 		AzurePrefix:             get("azure_prefix"),
 		AzureConnectionString:   get("azure_connection_string"),

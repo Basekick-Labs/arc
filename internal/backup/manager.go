@@ -129,8 +129,15 @@ type Manager struct {
 	coldSource ColdSource
 
 	logger zerolog.Logger
-	mu     sync.Mutex // serializes backup/restore operations
-	active atomic.Pointer[Progress]
+
+	// Write checks of the destinations (#2080): the last result per target
+	// name ("" is backup.local_path when no targets are configured) and the
+	// checks in flight, one per target at a time. See write_check.go.
+	wcMu       sync.Mutex
+	wcLast     map[string]TargetWriteCheck
+	wcInflight map[string]bool
+	mu         sync.Mutex // serializes backup/restore operations
+	active     atomic.Pointer[Progress]
 }
 
 // ManagerConfig holds configuration for creating a backup manager.

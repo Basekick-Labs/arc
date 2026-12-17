@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/basekick-labs/arc/internal/cluster/raft"
+	"github.com/basekick-labs/arc/internal/testnet"
 	hraft "github.com/hashicorp/raft"
 )
 
@@ -57,7 +58,7 @@ func openGateWhenRaftIsShuttingDown(raftNode *raft.Node, gate chan struct{}) {
 }
 
 func TestStop_ReturnsWhileAnFSMCallbackTakesTheCoordinatorLock(t *testing.T) {
-	c, raftNode := newShutdownRig(t, allocFreePort(t), 1000) // peer port closed: pulls fail fast
+	c, raftNode := newShutdownRig(t, testnet.RefusedAddr, 1000) // peer port closed: pulls fail fast
 	gate := make(chan struct{})
 	result := make(chan bool, 1)
 	entered := gateWriterPromotedCallback(c, gate, result)
@@ -96,7 +97,7 @@ func TestStop_ReturnsWhileAnFSMCallbackTakesTheCoordinatorLock(t *testing.T) {
 // A second Stop during the join returns at once without closing stopCh
 // twice, a Start during the join is refused, and both Stops complete.
 func TestStop_IsIdempotentAndRefusesStartDuringTheJoin(t *testing.T) {
-	c, raftNode := newShutdownRig(t, allocFreePort(t), 1000)
+	c, raftNode := newShutdownRig(t, testnet.RefusedAddr, 1000)
 	gate := make(chan struct{})
 	result := make(chan bool, 1)
 	entered := gateWriterPromotedCallback(c, gate, result)

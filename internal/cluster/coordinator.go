@@ -2170,22 +2170,9 @@ func (c *Coordinator) handleJoinResponse(msg *protocol.Message, seedAddr string,
 	}
 }
 
-// acceptLoop accepts incoming peer connections.
+// acceptLoop accepts peer connections until Stop (peer_accept.go, #2090).
 func (c *Coordinator) acceptLoop() {
-	for {
-		conn, err := c.listener.Accept()
-		if err != nil {
-			select {
-			case <-c.stopCh:
-				return
-			default:
-				c.logger.Error().Err(err).Msg("Failed to accept peer connection")
-				continue
-			}
-		}
-
-		go c.handlePeerConnection(conn)
-	}
+	newPeerAcceptLoop(c.listener, c.stopCh, c.handlePeerConnection, c.logger).run()
 }
 
 // handlePeerConnection handles an incoming peer connection.

@@ -162,4 +162,7 @@ type SchedulerStatus struct {
 	// the primary writer: its cycles sync tier metadata but never migrate.
 	// Operators asking "why is this node not migrating" read this field.
 	RoleGated bool `json:"role_gated"`
+	// ColdWritesBlocked is why migration to cold is off on this node (the
+	// cold store failed the startup write check, #2079), or "".
+	ColdWritesBlocked string `json:"cold_writes_blocked,omitempty"`
 }

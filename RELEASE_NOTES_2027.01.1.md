@@ -13,6 +13,139 @@ OTLP partial success. See the [Collector integration guide](docs/integrations/op
 
 Contributed by [@efegokdemir](https://github.com/efegokdemir) in [#2040](https://github.com/Basekick-Labs/arc/pull/2040).
 
+## Fix: a connection that closes without sending a request is no longer logged as an error ([#2094](https://github.com/Basekick-Labs/arc/issues/2094))
+
+**Who is affected:** deployments whose clients or infrastructure open connections and send nothing. Examples are client pools that keep spare connections, TCP health checks, port scans, and the connection flood behind [#2089](https://github.com/Basekick-Labs/arc/issues/2089).
+
+Arc logged one error-level `Request error` line per such connection: status 408 when it was closed after `server.read_timeout`, 502 when the client reset it. One #2089 test run produced 362 of them.
+
+A connection that never sent a request and then timed out, or was reset by the client, is now logged at debug. Arc counts these connections and logs one warning a minute with how many `timed_out` and how many were `reset`.
+- **What still logs at error:** a request that was under way when it timed out (partial headers, a body that stalled), and every other error, including a failed TLS handshake such as a client refusing Arc's certificate.
+- **What clients see is unchanged:** they get the same response as before.
+- **TLS:** this applies to TLS too: a client that completes the handshake and then sends nothing, and one that never starts the handshake, count as idle.
+
+## Fix: the cluster peer listener backs off instead of spinning when it cannot accept ([#2090](https://github.com/Basekick-Labs/arc/issues/2090))
+
+**Who is affected:** cluster deployments whose process runs out of file descriptors, for example under a connection flood or a low open-file limit. Clustering is an Enterprise feature.
+
+Until now, when Arc failed to accept a connection on the cluster peer port, it logged the error and retried at once. Out of file descriptors, that loop spun at full CPU and wrote one error line per attempt until descriptors came back. It now backs off the way the HTTP listener has since [#2089](https://github.com/Basekick-Labs/arc/issues/2089), with two differences (the cap on skipped connection errors, and unknown errors waiting instead of stopping):
+- **Out of descriptors or buffers:** Arc waits before retrying, starting at 5 ms and doubling up to 1 s. It logs one warning a minute with a `failed_accepts` count and the advice to raise the process's open-file limit.
+- **A connection that fails during accept:** for example, a peer that reset. Arc skips that connection without waiting. If 100 in a row are skipped, the next one waits and is logged like any other error.
+- **Any other accept error:** Arc waits the same way and logs it at error level once a minute, with its own count. It does not stop accepting, because nothing would restart peer accepts while the node stays up.
+- **Shutdown:** shutting down wakes a waiting retry, so shutdown is not delayed.
+- **Hardening:** if the peer listener is ever closed while the node is still running, Arc logs that at error level and stops accepting on it, instead of spinning. Today only shutdown closes it.
+
+The Raft listener already had its own backoff and is unchanged.
+## Upgrade note: `server.max_connections` defaults to a cap derived from the open-file limit ([#2093](https://github.com/Basekick-Labs/arc/issues/2093))
+
+**Who is affected:** deployments that leave `server.max_connections` unset and run under an open-file **hard** limit below about 350,000:
+- **deb, rpm and Arch packages:** the shipped systemd unit sets `LimitNOFILE=65535`, so the cap goes from 262,144 to **49,152**.
+- **Hosts or containers with a low hard limit**, for example `--ulimit nofile=1024:1024`: from 736 (a 2-core host) down to 256 (32 cores or more), since the reserve grows with the DuckDB pool.
+- **Local runs on macOS:** the limit is `kern.maxfilesperproc` (for example 138,240, giving 103,680).
+- **Unchanged in practice:** a hard limit of 524,288 or more, which covers systemd's default and the usual Docker and Kubernetes defaults. The derived cap reaches the old 262,144 there.
+
+Before, `0` meant fasthttp's limit of 262,144, far above a typical open-file limit, so a connection flood still exhausted descriptors and Arc's own file opens failed with it. Now `0` makes Arc compute a cap at startup:
+- **Limit:** the open-file limit as the process runs with it. Go raises the soft limit to just under the hard limit at startup, so the hard limit is what counts.
+- **Reserve** for Arc's own files: a quarter of the limit, and at least 256 plus 8 per `database.max_connections` (DuckDB's open files grow with concurrent queries; an unlimited pool counts as 64).
+- **Cap:** the limit minus the reserve, but at least a quarter of the limit, and never above 262,144.
+- **Startup log:** shows the cap, its source, the limit, the reserve and the rule. Arc also warns when the hard open-file limit is below 4,096.
+
+**Action to consider on upgrade:**
+- **A node that serves many concurrent clients** (or many idle keep-alive connections, which hold a slot for `server.idle_timeout`) under a low hard limit may now answer `503` where it used to serve. Raise the open-file limit, or set `server.max_connections` explicitly. An explicit value is used as set; Arc warns when it leaves fewer than the reserve's floor (256 plus 8 per `database.max_connections`) for its own files.
+- **Health probes and cluster-internal requests share the cap.** While it is full they are refused too, and a liveness probe can restart the pod. That is no worse than the descriptor exhaustion it prevents (probes then hung), but size the limit for your keep-alive load.
+- **Flight SQL, Raft and cluster peer-fetch connections are not counted:** those listeners have no cap, and their connections use the reserve. A Flight SQL flood can still exhaust descriptors.
+
+## Upgrade note: with `server.host` unset, the API also accepts IPv6 connections ([#2091](https://github.com/Basekick-Labs/arc/issues/2091))
+
+**Who is affected:**
+- deployments that leave `server.host` unset (the default) or set it to `"::"`, on a host with IPv6: they now also accept IPv6;
+- deployments with `server.host = "0.0.0.0"` that serve Flight SQL, or run a FIPS build with TLS: those listeners narrow to IPv4 (below).
+
+The log and the documentation said an unset `server.host` binds a dual-stack wildcard, but the API bound IPv4 only, so IPv6 clients could not connect. Arc now binds what they say: every address, IPv4 and IPv6, or IPv4 alone where the host has no IPv6. The startup log now also names the address bound: `[::]:8000` is the dual-stack wildcard (IPv4 only on a host whose IPv6 is disabled), `0.0.0.0:8000` is IPv4 only.
+
+**Action to consider on upgrade:**
+- **Firewalls.** A host whose firewall filters only IPv4 (for example iptables without ip6tables) now exposes the API on its global IPv6 addresses. Authentication is still required (`auth.enabled` defaults to on). Filter IPv6 too, or keep the API on IPv4 with `server.host = "0.0.0.0"`.
+- **Port shared with an IPv6 listener.** On Linux, if another process already holds the API port on an IPv6 address (`[::1]:8000`, or `[::]:8000` IPv6-only), Arc now fails to start with "address already in use", where it used to bind IPv4 beside it. Move one of the two to another port, or set `server.host = "0.0.0.0"`.
+
+Also changed:
+- **An IPv6 address in `server.host` now works.** Before, an address like `"::1"` stopped Arc at startup ("no suitable address found"), except in FIPS builds with TLS.
+- **Flight SQL follows the same rule for `0.0.0.0`.** It binds `server.host` too, and with `"0.0.0.0"` it used to listen on IPv6 as well. Now it is IPv4-only, as documented.
+- **FIPS builds with TLS and `server.host = "0.0.0.0"`** narrow from IPv4 and IPv6 to IPv4 only, matching the standard build and the documentation. A cluster whose nodes reach this node's API over IPv6 needs `server.host` unset or `"::"`.
+- **Spellings of the wildcard.** `"0.0.0.0"` and `"::ffff:0.0.0.0"` are IPv4-only; `"::"` and `"0:0:0:0:0:0:0:0"` are dual-stack. In a cluster, every spelling now counts as a wildcard when peers work out where to reach a node's API (before, only `"0.0.0.0"` and `"::"` did, and a node bound to another spelling forwarded writes to itself). A hostname that resolves to `0.0.0.0` is not recognised and binds both families.
+
+## Fix: running out of file descriptors no longer stops the API server, and `server.max_connections` caps HTTP connections ([#2089](https://github.com/Basekick-Labs/arc/issues/2089))
+
+**Who is affected:** any deployment that can receive more connections than its open-file limit allows.
+
+Arc used to exit in that case. Once the process ran out of file descriptors, accepting the next connection failed with "too many open files", the HTTP server stopped serving, and Arc logged `Failed to start server` at fatal level and exited.
+
+Now:
+- **When accepting fails for lack of descriptors or buffers** (EMFILE, ENFILE, ENOBUFS, ENOMEM), Arc waits and retries, starting at 5 ms and doubling to 1 s, the schedule `net/http` uses. It accepts again as soon as connections close. It logs a warning at most once a minute, with the count of failed accepts. This covers the HTTP API in plain HTTP, TLS and FIPS builds, and the Flight SQL server's internal bridge.
+  - **Accept errors that belong to one connection** (a peer that reset, ECONNRESET, EPROTO and the other network errors Linux documents for `accept`) are skipped at once. They used to stop the server too.
+  - **Arc stays up, but it is not healthy while descriptors are exhausted.** Its own file opens fail as well: a flush that cannot create its Parquet file drops the rows it holds, unless the WAL has a copy. Health probes wait in the accept queue instead of being refused, so a supervisor that relied on Arc exiting no longer gets that signal; a liveness probe with a timeout still catches it. A cap below the open-file limit is what keeps descriptors free for Arc's own files; by default Arc now derives one (#2093, below).
+- **New `server.max_connections`** (`ARC_SERVER_MAX_CONNECTIONS`) sets the most connections the HTTP API serves at once. Over it, a plain-HTTP connection is answered `503 Service Unavailable` and closed. A TLS connection is closed without a response. Arc logs a warning at most once a minute while it refuses connections.
+  - **Default:** `0`, which derives the cap from the open-file limit at startup ([#2093](https://github.com/Basekick-Labs/arc/issues/2093), upgrade note above). Where the limit cannot be read (a platform other than Linux or macOS), it is 262,144.
+  - **Sizing an explicit value:** keep it below the process's open-file limit, leaving room for Arc's own files (Parquet, the WAL, SQLite, DuckDB); Arc warns at startup when it leaves fewer than 256 plus 8 per `database.max_connections`.
+  - **What counts:** every open connection counts. An idle keep-alive connection holds its slot for up to `server.idle_timeout` (120 s by default); one that never sends a request, for up to `server.read_timeout` (30 s by default). Health probes and cluster-internal requests use this same listener, so they are refused too when it is full. Flight SQL's port is not counted.
+  - **Not to be confused with** `database.max_connections`, the DuckDB connection pool.
+
+## Internal: listener hooks so tests hold their ports from reservation to serving ([#2071](https://github.com/Basekick-Labs/arc/issues/2071))
+
+No behaviour change. The Raft transport takes an optional listen function (`raft.NodeConfig.ListenFunc`, and `security.NewPlainTCPStreamLayerWith` / `NewTLSStreamLayerWith`), and the pprof starter binds through a package variable. Production leaves both at their defaults (`net.Listen`, or `tls.Listen` for a TLS Raft transport).
+
+Tests now hand over a port they hold instead of releasing it and binding it again, which let a parallel test take it (`bind: address already in use` in CI). A test that restarts a node on the same address still binds it again after the first node stops. A test that needs a peer that is down uses `127.0.0.1:1`, which refuses at once, instead of a released port.
+
+## New: backup destinations and the edge-sync relay bucket get a write check ([#2080](https://github.com/Basekick-Labs/arc/issues/2080))
+
+**Who is affected:** deployments with a backup target, or an edge-sync relay bucket, that Arc can reach but not write to or read back from. The usual case is a bucket encrypted by default with SSE-KMS whose key Arc's principal may not use. It also covers a policy that denies writes, and an unwritable local backup directory.
+
+Such a target used to be found by the first backup or relay pass.
+
+**The check:** the same one the primary store and the cold tier got in [#2079](https://github.com/Basekick-Labs/arc/issues/2079). Arc writes a small object under `_arc_write_check/`, reads it back and deletes it, and names the missing `kms:` action on an SSE-KMS denial.
+- **Which destinations:**
+  - every backup target, or `backup.local_path` when none is configured;
+  - each enabled relay side.
+- **When and where:** in the background, at startup, so a slow or unreachable bucket does not hold up the boot. On a cluster, only writers check; readers and compactors run neither backups nor scheduled relay passes.
+- **A failure does not refuse to start or block backups.** It is logged at Error (Warn when it is only transient), and the backups or relay passes fail with the same error until it is fixed.
+- **`GET /api/v1/backup/targets`** lists each backup destination with its last check: `ok`, `failed` (with the class and the KMS hint, never the store's own error text), `skipped`, `running` or `not_run`.
+- **`POST /api/v1/backup/targets/check`** re-checks every destination now, or one with `?target=<name>`. It runs without a restart, and alongside a backup. Both routes are admin-only.
+  - A destination whose startup check is still running is reported as `running` rather than checked twice, so a call right after boot can answer `ok: false` for it.
+  - The call can take up to two minutes on a slow store, longer than many reverse proxies wait.
+- **Where the probe goes:**
+  - inside the target's own prefix;
+  - a spoke's under `<s3_prefix><spoke_id>/`, the only part of the relay bucket it writes;
+  - the hub's at the relay root (`<s3_prefix>`), which its poll skips.
+- **A policy scoped by key** must allow `s3:PutObject` and `s3:GetObject` on those `_arc_write_check/*` prefixes. Otherwise the check reports a failure for a destination whose backups or relay passes would work: grant them, or turn the check off for that destination. Without `s3:DeleteObject` and `s3:ListBucket` there, the check still passes and Arc only warns that it cannot clean up the probe objects.
+- **Opting out.** `startup_write_check = false` on a backup target or relay side (`ARC_BACKUP_TARGETS_<NAME>_STARTUP_WRITE_CHECK`, `ARC_EDGE_SYNC_SPOKE_RELAY_STARTUP_WRITE_CHECK`, `ARC_EDGE_SYNC_IMPORT_RELAY_STARTUP_WRITE_CHECK`) skips that destination at startup. This is for a WORM or Object-Lock bucket, where each probe would stay locked. `storage.startup_write_check = false` skips them all, and is the only switch for `backup.local_path`, which has no per-target key.
+- **Probe names now carry their write time,** and a cleanup leaves probes younger than ten minutes alone. Nodes that share a store no longer delete each other's probe mid-check; this applies to the primary store's check too.
+
+## Fix: a store Arc cannot write to, such as an SSE-KMS bucket without key permissions, is found at startup ([#2079](https://github.com/Basekick-Labs/arc/issues/2079))
+
+**Who is affected:** deployments whose credentials can reach the store but cannot write to it or read back from it. The case that prompted this is an S3 bucket encrypted by default with SSE-KMS, where Arc's IAM principal has `s3:*` but not `kms:GenerateDataKey` and `kms:Decrypt` on the bucket's key. It also covers a bucket policy that denies writes, GCS with CMEK, and a read-only local volume.
+
+Arc used to start healthy in these cases and acknowledge writes with 204. Every flush then failed with 403, and the rows were lost unless the WAL was on. Queries failed with an HTTP 403 that named neither KMS nor what to grant.
+
+Now:
+- **At startup,** every node that writes checks the primary store: Arc writes a small object under `_arc_write_check/`, reads it back and deletes it, and refuses to start when the write or the read fails. The log names the step that failed and, for an SSE-KMS denial, the missing `kms:` action and what to grant.
+  - Transient errors (timeouts, 5xx, throttling) are retried a few times first.
+  - A missing bucket is refused at once.
+  - A full local volume, and a delete the store refuses (WORM, Object Lock, retention), only log a warning.
+  - Cluster readers on a shared object store skip the check, because they never write there.
+  - An IAM or bucket policy scoped by key must allow `s3:PutObject` and `s3:GetObject` on `_arc_write_check/*` under the bucket's prefix (or at the bucket root without one). `s3:DeleteObject` there, and `s3:ListBucket` on that prefix, let Arc clean up probe objects; without them it only logs a warning.
+- **The cold tier gets the same check.**
+  - When the cold store refuses (a permission error, a missing bucket), Arc starts anyway: migration to cold and reconciliation are off on that node until a restart, and files stay hot.
+  - Arc logs an Error naming what to grant, the tiering status reports the block (`cold_writes_blocked`), and a manual migration to cold or a reconciliation answers 503.
+  - A cold store that is only unreachable at boot (timeouts, 5xx) does not block anything: as before, cycles fail until it answers.
+- **S3 errors** that are an SSE-KMS denial now say which `kms:` action is missing, on writes, multipart uploads, copies and reads.
+- **A query on S3 or GCS** that the object store refuses with HTTP 403 ends with a hint: check Arc's credentials, the bucket policy and, if the bucket uses SSE-KMS, `kms:Decrypt` on its key. An Azure query error does not carry the hint, because DuckDB reports it differently.
+- `storage.startup_write_check` (default `true`) turns the check off, and with it the backup and relay destination checks ([#2080](https://github.com/Basekick-Labs/arc/issues/2080), above).
+
+## Upgrade note: Arc refuses to start when its primary store will not take a write ([#2079](https://github.com/Basekick-Labs/arc/issues/2079))
+
+- **Credentials that cannot write.** A node that writes, and whose credentials cannot write to or read back from the primary store, now fails at startup instead of starting and losing writes. That includes a standalone node deliberately given read-only credentials. Set `storage.startup_write_check = false` for such a node.
+- **A bucket that does not exist** is now refused at startup by stores that do not create a bucket on first write. A store that does create one (SeaweedFS) still creates it, now during the check.
+- **External Iceberg readers** of an SSE-KMS bucket also need `kms:Decrypt` on its key.
+
 ## Security: Go 1.26.12 and golang.org/x/net 0.64 ([#2073](https://github.com/Basekick-Labs/arc/issues/2073))
 
 Arc builds with Go 1.26.12 and golang.org/x/net 0.64.0. Together they fix

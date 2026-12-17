@@ -107,6 +107,9 @@ type FlightSQLServer struct {
 	// it to a parallel test in between. Production never sets it. Until
 	// Listen adopts it, closing it is the caller's job.
 	prebound net.Listener
+	// listenTCP binds the Flight SQL port when prebound is unset: net.Listen
+	// when nil. Tests only, to see the network chosen (#2091).
+	listenTCP func(network, address string) (net.Listener, error)
 	// bridgeConns follows the bridge's connections, so the drain knows
 	// which still carry a request (see drainBridge).
 	bridgeConns *flightSQLBridgeConns
@@ -300,13 +303,22 @@ func (s *FlightSQLServer) Listen() error {
 	ln := s.prebound
 	s.prebound = nil
 	if ln == nil {
-		_, addr := ListenAddr(s.config.Host, s.config.Port)
-		if ln, err = net.Listen("tcp", addr); err != nil {
+		host, addr := ListenAddr(s.config.Host, s.config.Port)
+		listen := s.listenTCP
+		if listen == nil {
+			listen = net.Listen
+		}
+		// The API's network for the same server.host (#2091): "0.0.0.0" is
+		// IPv4-only for both listeners.
+		if ln, err = listen(ListenNetwork(host), addr); err != nil {
 			_ = bridgeLn.Close()
 			return fmt.Errorf("listen for Flight SQL on %s: %w", addr, err)
 		}
 	}
-	s.bridgeLn = bridgeLn
+	// Behind a retryListener like the API's (#2089): out of descriptors, the
+	// bridge would otherwise stop accepting until a restart. Stored wrapped,
+	// so Shutdown's Close also wakes an accept waiting out exhaustion.
+	s.bridgeLn = newRetryListener(bridgeLn, s.logger)
 	s.service.baseURL = "http://" + bridgeLn.Addr().String()
 	s.flightLn = newFlightSQLConnTracker(ln)
 	s.flight.InitListener(s.flightLn)

@@ -7,7 +7,6 @@ package cluster
 import (
 	"context"
 	"errors"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,6 +16,7 @@ import (
 
 	"github.com/basekick-labs/arc/internal/cluster/raft"
 	"github.com/basekick-labs/arc/internal/metrics"
+	"github.com/basekick-labs/arc/internal/testnet"
 	"github.com/rs/zerolog"
 )
 
@@ -56,9 +56,7 @@ func TestForwardWriteToIsSentOnce(t *testing.T) {
 	}
 
 	// Nothing listening: not reached, nothing written.
-	l, _ := net.Listen("tcp", "127.0.0.1:0")
-	dead := l.Addr().String()
-	_ = l.Close()
+	dead := testnet.RefusedAddr // not a released :0 port (#2071)
 	_, err = r.ForwardWriteTo(context.Background(), writerNode("w", dead), writeReq(t))
 	if !errors.Is(err, ErrWriteForwardUnavailable) {
 		t.Fatalf("refused connection: %v, want ErrWriteForwardUnavailable", err)
@@ -218,6 +216,9 @@ func TestAPIHostPort(t *testing.T) {
 		{"bad-address", "w2:9100", "bad-address"},
 		{":8000", "bad-address", ":8000"},
 		{":8000", ":9100", ":8000"},
+		// Every spelling of an unspecified address is a wildcard (#2091).
+		{"[::ffff:0.0.0.0]:8000", "10.0.0.5:9100", "10.0.0.5:8000"},
+		{"[0:0:0:0:0:0:0:0]:8000", "10.0.0.5:9100", "10.0.0.5:8000"},
 	} {
 		n := NewNode("w", "w", RoleWriter, "c")
 		n.SetAddresses(c.coord, c.api)

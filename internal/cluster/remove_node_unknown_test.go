@@ -7,6 +7,7 @@ import (
 
 	"github.com/basekick-labs/arc/internal/cluster/raft"
 	"github.com/basekick-labs/arc/internal/config"
+	"github.com/basekick-labs/arc/internal/testnet"
 	"github.com/rs/zerolog"
 )
 
@@ -103,7 +104,7 @@ func TestRemoveRegistryOnlyMember(t *testing.T) {
 // its quorum.
 func TestRemoveRaftOnlyMember(t *testing.T) {
 	c := removeRig(t)
-	if err := c.raftNode.AddNonvoter("raft-only", allocFreePort(t), 5*time.Second); err != nil {
+	if err := c.raftNode.AddNonvoter("raft-only", testnet.RefusedAddr, 5*time.Second); err != nil {
 		t.Fatalf("AddNonvoter: %v", err)
 	}
 	if !configHas(t, c, "raft-only") {
