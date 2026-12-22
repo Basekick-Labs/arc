@@ -15,7 +15,7 @@ Acknowledged rows still came back through WAL replay, but every stop was unclean
 
 The final report is now the last step of the shutdown, after the buffer flush, the WAL and the database closes, so it can no longer take their time.
 - **Time limit:** it takes at most half of what is left of the budget, and never more than 5 s.
-- **Out of time:** when no time is left it is not sent and the shutdown still succeeds. The client installations it would have carried are not reported (they are held in memory only).
+- **Out of time:** when less than 0.1 s is left it is not sent and the shutdown still succeeds. The client installations it would have carried are not reported (they are held in memory only).
 - **Other reports:** the periodic reports are unchanged.
 
 ## Fix: a connection that closes without sending a request is no longer logged as an error ([#2094](https://github.com/Basekick-Labs/arc/issues/2094))

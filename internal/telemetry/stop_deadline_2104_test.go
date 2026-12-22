@@ -83,6 +83,20 @@ func TestStop_ExpiredContextSendsNothing_2104(t *testing.T) {
 	}
 }
 
+// With almost no time left (half of it under finalBeaconMin) the beacon is
+// not attempted: it could not complete and would only log a failed send.
+func TestStop_AlmostSpentContextSendsNothing_2104(t *testing.T) {
+	srv, hits := hangingEndpoint(t)
+	c := newPendingCollector(t, srv.URL)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	c.Stop(ctx)
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("no beacon below finalBeaconMin, got %d requests", n)
+	}
+}
+
 // The initial beacon goes out as soon as Start runs; a stop right after,
 // with no egress, must abort it rather than wait on it.
 func TestStop_AbortsInFlightInitialBeacon_2104(t *testing.T) {
