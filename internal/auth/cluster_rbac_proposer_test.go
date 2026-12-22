@@ -693,25 +693,20 @@ func TestProposer_CreateRole_ConcurrentIdenticalDistinctIDs(t *testing.T) {
 // or row-not-found error from CreateRole) if anyone reintroduces a
 // non-UTC time.Time write on either side.
 //
-// Mechanism: force time.Local to a non-UTC zone for the duration of
-// the test. This affects what time.Now() returns on the OSS path, what
-// time.Unix(0, ...) returns by default, and how the SQLite driver
-// text-encodes any non-UTC time.Time that slips through. The
+// Mechanism: run in a child process whose local zone is non-UTC
+// (runInNonUTCProcess, #2108). That decides what time.Now() returns on
+// the OSS path, what time.Unix(0, ...) returns by default, and how the
+// SQLite driver text-encodes any non-UTC time.Time that slips through. The
 // `nextProposerTimestamp()` UTC fix and the cluster_rbac_apply.go .UTC()
 // fixes both have to hold up under this — drop either, this test
 // breaks.
 func TestProposer_CreateRole_NonUTCRoundTrip(t *testing.T) {
-	loc, err := time.LoadLocation("America/Argentina/Buenos_Aires")
-	if err != nil {
-		t.Skipf("test requires tzdata for America/Argentina/Buenos_Aires; skipping (env may be Alpine without tzdata): %v", err)
+	// Not by assigning time.Local: the tests here run serially, but
+	// fasthttp's date goroutine reads time.Local concurrently once any
+	// test in the package has served a Fiber app (#2108).
+	if !runInNonUTCProcess(t) {
+		return
 	}
-	// Register cleanup BEFORE the mutation so even a panic in between
-	// can't leak the local-tz override into the rest of the package's
-	// tests. time.Local is a package-global; internal/auth tests do not
-	// use t.Parallel() (verified) so this serial mutation is safe.
-	originalLocal := time.Local
-	t.Cleanup(func() { time.Local = originalLocal })
-	time.Local = loc
 
 	rm, _ := newRBACTestManager(t)
 	ctx := context.Background()
@@ -757,18 +752,14 @@ func TestProposer_CreateRole_NonUTCRoundTrip(t *testing.T) {
 // API consumer that compares the value via `==` or expects UTC for
 // log correlation.
 //
-// This test forces time.Local to a non-UTC zone and asserts every
+// This test runs in a non-UTC local zone (runInNonUTCProcess) and asserts every
 // Create*'s returned `CreatedAt.Location()` is `time.UTC`. Drop the
 // `.UTC()` on any of the 7 OSS-path sites in rbac_manager.go and this
 // test fails. Issue #460.
 func TestOSS_RBACWrites_StampUTC(t *testing.T) {
-	loc, err := time.LoadLocation("America/Argentina/Buenos_Aires")
-	if err != nil {
-		t.Skipf("test requires tzdata; skipping: %v", err)
+	if !runInNonUTCProcess(t) {
+		return
 	}
-	originalLocal := time.Local
-	t.Cleanup(func() { time.Local = originalLocal })
-	time.Local = loc
 
 	rm, am := newRBACTestManagerOSS(t)
 	ctx := context.Background()
@@ -863,21 +854,17 @@ func TestOSS_RBACWrites_StampUTC(t *testing.T) {
 // and asserts the resulting SQLite row's text-encoded created_at
 // matches the expected UTC RFC3339-ish form.
 //
-// Mechanism: write a token via the FSM apply path under non-UTC
-// time.Local, then read the raw `created_at` column via a SELECT
+// Mechanism: write a token via the FSM apply path in a non-UTC local
+// zone (runInNonUTCProcess), then read the raw `created_at` column via a SELECT
 // that bypasses Go time.Time deserialisation (CAST to TEXT) so we
 // see exactly what SQLite stored.
 //
 // Drop the `.UTC()` on cluster_apply.go's time.Unix sites and this
 // test catches it. Issue #460.
 func TestApply_TokenCreate_NonUTC(t *testing.T) {
-	loc, err := time.LoadLocation("America/Argentina/Buenos_Aires")
-	if err != nil {
-		t.Skipf("test requires tzdata; skipping: %v", err)
+	if !runInNonUTCProcess(t) {
+		return
 	}
-	originalLocal := time.Local
-	t.Cleanup(func() { time.Local = originalLocal })
-	time.Local = loc
 
 	dbPath := filepath.Join(t.TempDir(), "tok-utc.db")
 	am, err := NewAuthManager(dbPath, 100*time.Millisecond, 100, zerolog.Nop())
