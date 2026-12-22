@@ -28,6 +28,17 @@ type ContextCloser interface {
 	CloseContext(ctx context.Context) error
 }
 
+// BestEffort marks a component whose step may be skipped without failing
+// the shutdown. Once the deadline has passed, the coordinator skips it with
+// an Info line and goes on, instead of logging "skipping remaining
+// components" and returning the deadline error, which main turns into exit
+// status 1. For a step no data depends on — the final telemetry beacon
+// (#2104) — so that registering it cannot turn a clean stop into a failed
+// one. Its Close or CloseContext must also return nil on its own failures.
+type BestEffort interface {
+	ShutdownBestEffort()
+}
+
 // ShutdownFunc is a function that performs cleanup during shutdown
 type ShutdownFunc func(ctx context.Context) error
 
@@ -227,6 +238,12 @@ func (c *Coordinator) Shutdown() error {
 		for _, comp := range components {
 			select {
 			case <-ctx.Done():
+				if _, ok := comp.component.(BestEffort); ok {
+					c.logger.Info().
+						Str("component", comp.name).
+						Msg("Shutdown budget spent, skipping best-effort component")
+					continue
+				}
 				c.logger.Warn().
 					Str("component", comp.name).
 					Msg("Shutdown timeout reached, skipping remaining components")
@@ -314,7 +331,7 @@ const (
 	// depend on, so a tick in flight never finds it gone (#854).
 	PriorityScheduler  = 45 // Stop cluster-gated schedulers
 	PriorityCompaction = 50 // Stop compaction and the cluster coordinator
-	PriorityTelemetry  = 60 // Send final telemetry
+	PriorityTelemetry  = 60 // License client (the final telemetry beacon is a best-effort component in cmd/arc, last of all: #2104)
 	PriorityAuth       = 70 // Auth manager
 	PriorityStorage    = 80 // Storage backends
 	PriorityDatabase   = 90 // Database connections last

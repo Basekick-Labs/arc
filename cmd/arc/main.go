@@ -2334,11 +2334,9 @@ func main() {
 			log.Warn().Err(err).Msg("Failed to initialize telemetry (continuing without it)")
 		} else {
 			// Started below, once the Iceberg export is decided, with the
-			// features this node runs (telemetryFeatures).
-			shutdownCoordinator.RegisterHook("telemetry", func(ctx context.Context) error {
-				telemetryCollector.Stop()
-				return nil
-			}, shutdown.PriorityTelemetry)
+			// features this node runs (telemetryFeatures). Stopped last of
+			// all, within what the shutdown budget leaves (#2104).
+			registerTelemetryShutdown(shutdownCoordinator, telemetryCollector)
 		}
 	} else {
 		log.Info().Msg("Telemetry is DISABLED (opt-out via ARC_TELEMETRY_ENABLED=false)")

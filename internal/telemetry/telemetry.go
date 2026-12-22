@@ -250,11 +250,15 @@ func (c *Collector) Start() {
 	go c.run()
 }
 
-// Stop stops the telemetry collector
-func (c *Collector) Stop() {
+// Stop stops the telemetry collector and sends the final beacon when
+// clients are pending, within ctx (#2104): the beacon gets at most half of
+// what is left of ctx, capped at finalBeaconMax, and is not sent at all
+// when ctx is already done. A stop with no egress therefore ends well
+// before ctx does, instead of running to its deadline.
+func (c *Collector) Stop(ctx context.Context) {
 	c.cancel()
-	c.wg.Wait()
-	c.flushClients(5 * time.Second)
+	c.wg.Wait() // prompt: run() sends on c.ctx, which cancel just ended
+	c.flushClients(ctx)
 	c.logger.Info().Msg("Telemetry collector stopped")
 }
 
