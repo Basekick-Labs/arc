@@ -259,15 +259,42 @@ func (c *Collector) RecordClient(kind, id, version, runtime, platform string) {
 	c.clients.record(kind, id, version, runtime, platform, time.Now())
 }
 
+// finalBeaconMax caps the final beacon at shutdown.
+const finalBeaconMax = 5 * time.Second
+
+// finalBeaconTimeout is how long the final beacon may take within ctx: half
+// of what is left of it, at most finalBeaconMax. Zero means no time is left.
+func finalBeaconTimeout(ctx context.Context) time.Duration {
+	if ctx.Err() != nil {
+		return 0
+	}
+	d := finalBeaconMax
+	if dl, ok := ctx.Deadline(); ok {
+		if half := time.Until(dl) / 2; half < d {
+			d = half
+		}
+	}
+	return max(d, 0)
+}
+
 // flushClients sends one last report at shutdown when clients are
 // waiting, so nodes restarted more often than the interval still report
-// the client installations they served. Best effort, bounded by timeout.
-func (c *Collector) flushClients(timeout time.Duration) {
+// the client installations they served. Best effort, bounded by ctx
+// (finalBeaconTimeout): with no time left it is not sent, and the
+// installations it would have carried are dropped, since the registry is
+// in memory only. It never ran on a deadline of its own before #2104, and
+// an unreachable endpoint then cost the whole shutdown budget.
+func (c *Collector) flushClients(ctx context.Context) {
 	if c == nil || c.clients == nil || !c.clients.pending() {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	d := finalBeaconTimeout(ctx)
+	if d <= 0 {
+		c.logger.Info().Msg("Final telemetry beacon not sent: no shutdown time left; pending client installations are dropped")
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, d)
 	defer cancel()
-	c.logger.Info().Msg("Sending final telemetry beacon (pending clients)")
+	c.logger.Info().Dur("timeout", d).Msg("Sending final telemetry beacon (pending clients)")
 	c.sendTelemetryCtx(ctx)
 }

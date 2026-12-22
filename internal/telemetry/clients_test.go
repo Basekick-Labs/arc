@@ -104,10 +104,10 @@ func TestClientRegistry_Bounded(t *testing.T) {
 func TestRecordClient_NilCollector(t *testing.T) {
 	var c *Collector
 	c.RecordClient(ClientKindArcli, goodID, "x", "", "") // must not panic
-	c.flushClients(time.Second)
+	c.flushClients(context.Background())
 	c = &Collector{}
 	c.RecordClient(ClientKindArcli, goodID, "x", "", "") // no registry: no-op
-	c.flushClients(time.Second)
+	c.flushClients(context.Background())
 	if info, w := c.clients.take(); info != nil || w != nil || c.clients.pending() {
 		t.Error("nil registry must be inert")
 	}
@@ -143,12 +143,12 @@ func TestSendTelemetry_WindowSemantics(t *testing.T) {
 		t.Errorf("empty window must omit clients: %s", got[2])
 	}
 	// Shutdown flush only when something is pending.
-	c.flushClients(time.Second)
+	c.flushClients(context.Background())
 	if len(got) != 3 {
 		t.Errorf("flush with nothing pending must not send (got %d)", len(got))
 	}
 	c.RecordClient(ClientKindArcli, goodID, "26.09.1", "", "")
-	c.flushClients(time.Second)
+	c.flushClients(context.Background())
 	if len(got) != 4 {
 		t.Errorf("flush with pending must send (got %d)", len(got))
 	}
@@ -301,7 +301,7 @@ func TestSendTelemetry_PythonSDK(t *testing.T) {
 		t.Error("a 200 must clear the SDK window")
 	}
 	c.RecordClient(ClientKindPythonSDK, sdkID, "0.2.0", "3.12.4", "linux/amd64")
-	c.flushClients(time.Second)
+	c.flushClients(context.Background())
 	if len(got) != 2 {
 		t.Errorf("an SDK-only pending window must flush at shutdown (got %d)", len(got))
 	}

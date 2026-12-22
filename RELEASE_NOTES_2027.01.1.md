@@ -2,6 +2,22 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Fix: a final telemetry beacon that cannot be sent no longer costs the shutdown its buffer flush ([#2104](https://github.com/Basekick-Labs/arc/issues/2104))
+
+**Who is affected:** nodes with telemetry on (the default) that cannot reach the telemetry endpoint (no egress, a firewall, an air-gapped network) and that served arcli or Python SDK clients since their last report.
+
+At shutdown, Arc sends one last telemetry report when such clients are pending. That report ran on a fixed 5 s timeout of its own and ignored the shutdown deadline. A report that could not get out hung for the whole 5 s. With `server.shutdown_timeout = 5`, that was the whole budget: the coordinator skipped every remaining step, and Arc exited with status 1. The skipped steps included:
+- the Arrow buffer flush, the WAL close and the `arc.db` and DuckDB closes;
+- the stops of the Iceberg export loop, retention and continuous queries;
+- the edge-sync database closes.
+
+Acknowledged rows still came back through WAL replay, but every stop was unclean. At the default 30 s, a slow HTTP drain could leave the report taking 5 s of the time held back for the buffer flush.
+
+The final report is now the last step of the shutdown, after the buffer flush, the WAL and the database closes, so it can no longer take their time.
+- **Time limit:** it takes at most half of what is left of the budget, and never more than 5 s.
+- **Out of time:** when no time is left it is not sent and the shutdown still succeeds. The client installations it would have carried are not reported (they are held in memory only).
+- **Other reports:** the periodic reports are unchanged.
+
 ## Fix: a connection that closes without sending a request is no longer logged as an error ([#2094](https://github.com/Basekick-Labs/arc/issues/2094))
 
 **Who is affected:** deployments whose clients or infrastructure open connections and send nothing. Examples are client pools that keep spare connections, TCP health checks, port scans, and the connection flood behind [#2089](https://github.com/Basekick-Labs/arc/issues/2089).
