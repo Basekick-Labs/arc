@@ -2,6 +2,27 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Fix: many clients sharing one token no longer stall for seconds after a start, or each time the token's cache entry expires ([#2104](https://github.com/Basekick-Labs/arc/issues/2104))
+
+**Who is affected:** deployments with authentication on (the default) where many concurrent connections present the same token. Examples are a pool of writers, Telegraf with many outputs, and an application's connection pool. The effect is largest on small nodes.
+
+Arc checks a token against its stored PBKDF2 hash (600 000 iterations) and then caches it for `auth.cache_ttl` (default 300 s). Until it is cached, every request presenting the token ran its own check. Each check also held the auth database's single connection for its whole run, so they ran one after another.
+
+Right after a start, 100 sessions sharing one token ran 100 checks back to back. On one CPU the first writes then took about 10 s, and clients with shorter timeouts gave up although their rows were stored. The same stall came back each time the cached entry expired under load. Reproduced at 1 CPU with 100 sessions:
+
+| | Slowest write after a start | Token checks |
+|---|---|---|
+| Before | 9.6 s | 100 |
+| After | 0.98 s, same as steady state | 1 |
+
+With `auth.cache_ttl = 5` and a write-only token, every 5 s burst stalled for 9–11 s before and stays under 1 s now.
+
+- **One check per token:** requests that present the same uncached token now wait for a single check and share its result.
+- **Connection released:** a check reads the token rows and releases the auth database before it computes the hash. Checks of different tokens, and everything else that uses the auth database, no longer queue behind it.
+- **Revoked tokens stay revoked:** a check that is under way when a token is revoked, rotated or deleted does not put the old row back in the cache. The same applies to the per-ID cache used for requests forwarded between cluster nodes.
+- **Unchanged:** the hash strength, `auth.cache_ttl` and which tokens are accepted. Many different tokens still cost one check each.
+- **Statistics:** `cache_misses` now counts checks, not requests. A new `cache_coalesced` counts requests that waited for another request's check.
+
 ## Fix: a final telemetry beacon that cannot be sent no longer costs the shutdown its buffer flush ([#2104](https://github.com/Basekick-Labs/arc/issues/2104))
 
 **Who is affected:** nodes with telemetry on (the default) that cannot reach the telemetry endpoint (no egress, a firewall, an air-gapped network) and that served arcli or Python SDK clients since their last report.

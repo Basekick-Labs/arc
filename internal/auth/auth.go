@@ -21,6 +21,7 @@ import (
 
 	"github.com/basekick-labs/arc/internal/metrics"
 	"github.com/rs/zerolog"
+	"golang.org/x/sync/singleflight"
 
 	_ "github.com/mattn/go-sqlite3"
 )
@@ -151,6 +152,29 @@ type AuthManager struct {
 	cacheHits      atomic.Int64
 	cacheMisses    atomic.Int64
 	cacheEvictions atomic.Int64
+	// cacheCoalesced counts requests that joined another request's lookup of
+	// the same token instead of running their own (verifyFlight, #2104).
+	cacheCoalesced atomic.Int64
+
+	// cacheGen counts InvalidateCache calls. It is bumped under cacheMu
+	// before the maps are cleared; a lookup notes it before reading the
+	// database and stores its result only if it is unchanged, so a lookup
+	// that read a row before a revoke, rotate or delete cannot put the old
+	// row back in either cache after InvalidateCache (#2104). It is also
+	// part of verifyFlight's key, so a request arriving after an
+	// invalidation never joins a lookup that started before it.
+	cacheGen atomic.Uint64
+
+	// verifyFlight coalesces concurrent VerifyToken misses for one token
+	// into one lookup: one SQLite read and one PBKDF2 verification (600 000
+	// iterations) instead of one per request. Without it, 100 sessions
+	// presenting the same token to a freshly started node — or at the
+	// moment its cache entry expires — each ran their own (#2104).
+	verifyFlight singleflight.Group
+
+	// verifyHashFn, when set, replaces verifyTokenHash in VerifyToken's
+	// lookup. A test seam; nil in production.
+	verifyHashFn func(token, hash string) bool
 
 	// shutdown is closed by Close to stop every background goroutine this
 	// manager owns: the cache janitor (cleanupLoop) and the last_used_at
@@ -1022,9 +1046,56 @@ func (am *AuthManager) VerifyToken(token string) *TokenInfo {
 		}
 	}
 
-	am.cacheMisses.Add(1)
-	metrics.Get().IncAuthCacheMiss()
+	// A miss: one lookup per token at a time (#2104). Requests that miss
+	// while a lookup of the same token is under way wait for it and share
+	// its result, and only the lookup counts as a miss.
+	gen := am.cacheGen.Load()
+	led := false
+	v, _, _ := am.verifyFlight.Do(key+"#"+strconv.FormatUint(gen, 10), func() (any, error) {
+		led = true
+		// A lookup that finished between this request's cache read and
+		// its Do has already cached the token: no second PBKDF2.
+		am.cacheMu.RLock()
+		entry, cached := am.cache[key]
+		am.cacheMu.RUnlock()
+		if cached && now.Before(entry.expiresAt) && (entry.info.ExpiresAt == nil || !now.After(*entry.info.ExpiresAt)) {
+			am.cacheHits.Add(1)
+			metrics.Get().IncAuthCacheHit()
+			return entry.info, nil
+		}
+		am.cacheMisses.Add(1)
+		metrics.Get().IncAuthCacheMiss()
+		return am.lookupToken(token, key, gen, now), nil
+	})
+	if !led {
+		am.cacheCoalesced.Add(1)
+	}
+	info, _ := v.(*TokenInfo)
+	return info
+}
 
+// tokenCandidate is one api_tokens row a presented token may match.
+type tokenCandidate struct {
+	id          int64
+	name        string
+	tokenHash   string
+	description sql.NullString
+	permissions sql.NullString
+	createdAt   time.Time
+	lastUsedAt  sql.NullTime
+	expiresAt   sql.NullTime
+	enabled     bool
+}
+
+// lookupToken is VerifyToken's database path. The candidate rows are read in
+// full and the rows closed BEFORE any hash is verified: the auth database
+// has one connection (SetMaxOpenConns(1)), and a PBKDF2 verification held it
+// for its whole run, so lookups of different tokens, and every other user of
+// the database, queued behind each one (#2104; disableOtherHolders reads its
+// rows the same way). The result is cached only if no InvalidateCache ran
+// since gen was read: with the connection released, a revoke can now commit
+// and clear the cache while the hash is being verified.
+func (am *AuthManager) lookupToken(token, key string, gen uint64, now time.Time) *TokenInfo {
 	// Generate prefix for optimized lookup
 	prefix := tokenPrefix(token)
 
@@ -1039,65 +1110,72 @@ func (am *AuthManager) VerifyToken(token string) *TokenInfo {
 		am.logger.Error().Err(err).Msg("Failed to query tokens")
 		return nil
 	}
-	defer rows.Close()
-
-	// Find matching token by verifying hash
-	// With prefix index, this typically checks only 1-2 tokens instead of all
+	var cands []tokenCandidate
 	for rows.Next() {
-		var (
-			id          int64
-			name        string
-			tokenHash   string
-			description sql.NullString
-			permissions sql.NullString
-			createdAt   time.Time
-			lastUsedAt  sql.NullTime
-			expiresAt   sql.NullTime
-			enabled     bool
-		)
-
-		if err := rows.Scan(&id, &name, &tokenHash, &description, &permissions, &createdAt, &lastUsedAt, &expiresAt, &enabled); err != nil {
+		var c tokenCandidate
+		if err := rows.Scan(&c.id, &c.name, &c.tokenHash, &c.description, &c.permissions, &c.createdAt, &c.lastUsedAt, &c.expiresAt, &c.enabled); err != nil {
 			am.logger.Error().Err(err).Msg("Failed to scan token row")
 			continue
 		}
+		cands = append(cands, c)
+	}
+	if err := rows.Err(); err != nil {
+		am.logger.Error().Err(err).Msg("Failed to read tokens")
+	}
+	rows.Close()
 
-		if !am.verifyTokenHash(token, tokenHash) {
+	verify := am.verifyTokenHash
+	if am.verifyHashFn != nil {
+		verify = am.verifyHashFn
+	}
+
+	// Find matching token by verifying hash
+	// With prefix index, this typically checks only 1-2 tokens instead of all
+	for _, c := range cands {
+		if !verify(token, c.tokenHash) {
 			continue
 		}
 
 		// Check expiration
-		if expiresAt.Valid && now.After(expiresAt.Time) {
-			am.logger.Warn().Str("name", name).Msg("Token has expired")
+		if c.expiresAt.Valid && now.After(c.expiresAt.Time) {
+			am.logger.Warn().Str("name", c.name).Msg("Token has expired")
 			return nil
 		}
 
 		// Hand the last_used_at update to the single writer goroutine. Never
 		// blocks the authentication path: if the queue is full the update is
 		// dropped (see lastUsedBufferSize).
-		am.recordLastUsed(id, now)
+		am.recordLastUsed(c.id, now)
 
 		// Build token info
 		info := &TokenInfo{
-			ID:          id,
-			Name:        name,
-			Description: description.String,
+			ID:          c.id,
+			Name:        c.name,
+			Description: c.description.String,
 			Permissions: []string{}, // empty by default for RBAC-only tokens
-			CreatedAt:   createdAt,
-			Enabled:     enabled,
-			Fingerprint: tokenFingerprint(tokenHash),
+			CreatedAt:   c.createdAt,
+			Enabled:     c.enabled,
+			Fingerprint: tokenFingerprint(c.tokenHash),
 		}
-		if permissions.Valid && permissions.String != "" {
-			info.Permissions = strings.Split(permissions.String, ",")
+		if c.permissions.Valid && c.permissions.String != "" {
+			info.Permissions = strings.Split(c.permissions.String, ",")
 		}
-		if lastUsedAt.Valid {
-			info.LastUsedAt = &lastUsedAt.Time
+		if c.lastUsedAt.Valid {
+			info.LastUsedAt = &c.lastUsedAt.Time
 		}
-		if expiresAt.Valid {
-			info.ExpiresAt = &expiresAt.Time
+		if c.expiresAt.Valid {
+			info.ExpiresAt = &c.expiresAt.Time
 		}
 
-		// Add to cache
+		// Add to cache, unless the cache was invalidated since the rows
+		// were read: the row may have been revoked, rotated or deleted
+		// meanwhile. This request still gets the result it read, as it would
+		// had it finished a moment earlier; the next one reads again.
 		am.cacheMu.Lock()
+		if am.cacheGen.Load() != gen {
+			am.cacheMu.Unlock()
+			return info
+		}
 		// Evict oldest if cache is full
 		if len(am.cache) >= am.maxCacheSize {
 			var oldestKey string
@@ -1220,16 +1298,22 @@ func (am *AuthManager) TokenForForward(id int64, fingerprint string) *TokenInfo 
 	am.cacheMu.RUnlock()
 	info := entry.info
 	if !ok || now.After(entry.expiresAt) {
+		gen := am.cacheGen.Load()
 		var err error
 		info, err = am.GetTokenByID(id)
 		if err != nil || info == nil {
 			return nil
 		}
+		// GetTokenByID releases the connection before this insert, so a
+		// revoke can commit and InvalidateCache run in between; the row read
+		// before it is not cached then (#2104).
 		am.cacheMu.Lock()
-		if len(am.idCache) >= am.maxCacheSize {
-			am.idCache = make(map[int64]cacheEntry)
+		if am.cacheGen.Load() == gen {
+			if len(am.idCache) >= am.maxCacheSize {
+				am.idCache = make(map[int64]cacheEntry)
+			}
+			am.idCache[id] = cacheEntry{info: info, expiresAt: now.Add(am.cacheTTL)}
 		}
-		am.idCache[id] = cacheEntry{info: info, expiresAt: now.Add(am.cacheTTL)}
 		am.cacheMu.Unlock()
 	}
 	if !info.Enabled || subtle.ConstantTimeCompare([]byte(info.Fingerprint), []byte(fingerprint)) != 1 {
@@ -2129,6 +2213,7 @@ func (am *AuthManager) tokenRowChanged(id int64) {
 // InvalidateCache clears the token cache
 func (am *AuthManager) InvalidateCache() {
 	am.cacheMu.Lock()
+	am.cacheGen.Add(1) // under cacheMu: lookups compare it under the same lock (#2104)
 	cleared := len(am.cache)
 	am.cache = make(map[string]cacheEntry)
 	am.idCache = make(map[int64]cacheEntry)
@@ -2161,6 +2246,7 @@ func (am *AuthManager) GetCacheStats() map[string]interface{} {
 		"cache_hits":          hits,
 		"cache_misses":        misses,
 		"cache_evictions":     evictions,
+		"cache_coalesced":     am.cacheCoalesced.Load(), // waited for another request's lookup of the same token (#2104)
 		"hit_rate_percent":    hitRate,
 	}
 }
