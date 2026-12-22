@@ -696,10 +696,11 @@ func TestProposer_CreateRole_ConcurrentIdenticalDistinctIDs(t *testing.T) {
 // Mechanism: run in a child process whose local zone is non-UTC
 // (runInNonUTCProcess, #2108). That decides what time.Now() returns on
 // the OSS path, what time.Unix(0, ...) returns by default, and how the
-// SQLite driver text-encodes any non-UTC time.Time that slips through. The
-// `nextProposerTimestamp()` UTC fix and the cluster_rbac_apply.go .UTC()
-// fixes both have to hold up under this — drop either, this test
-// breaks.
+// SQLite driver text-encodes any non-UTC time.Time that slips through.
+// Dropping the `nextProposerTimestamp()` UTC fix, or the .UTC() in
+// ApplyCreateRole, breaks this test. It covers only the role path: the
+// other cluster_rbac_apply.go sites (ApplyCreateOrganization's createdAt,
+// say) are not read back here, so dropping theirs goes unnoticed.
 func TestProposer_CreateRole_NonUTCRoundTrip(t *testing.T) {
 	// Not by assigning time.Local: the tests here run serially, but
 	// fasthttp's date goroutine reads time.Local concurrently once any

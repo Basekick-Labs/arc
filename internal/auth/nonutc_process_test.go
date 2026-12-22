@@ -1,8 +1,10 @@
 package auth
 
 import (
+	"context"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -32,10 +34,25 @@ func runInNonUTCProcess(t *testing.T) bool {
 		}
 		return true
 	}
+	if runtime.GOOS == "windows" {
+		t.Skip("Go on Windows takes the local zone from the system, not TZ")
+	}
 	if _, err := time.LoadLocation(nonUTCZone); err != nil {
 		t.Skipf("test requires tzdata for %s; skipping: %v", nonUTCZone, err)
 	}
-	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1", "-test.v")
+	// The child stops before the parent's own deadline, so a hung child
+	// fails this test with its output instead of timing out the whole
+	// binary and leaving the child running.
+	timeout := 5 * time.Minute
+	if dl, ok := t.Deadline(); ok {
+		if left := time.Until(dl) - 10*time.Second; left < timeout {
+			timeout = max(left, time.Second)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1", "-test.v",
+		"-test.timeout="+timeout.String())
 	cmd.Env = append(os.Environ(), nonUTCChildEnv+"=1", "TZ="+nonUTCZone)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
