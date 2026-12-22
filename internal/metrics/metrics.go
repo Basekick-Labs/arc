@@ -168,7 +168,10 @@ type Metrics struct {
 	authRequestsTotal atomic.Int64
 	authCacheHits     atomic.Int64
 	authCacheMisses   atomic.Int64
-	authFailuresTotal atomic.Int64
+	// authCacheCoalesced: requests that missed the token cache while a
+	// lookup of the same token was under way, and shared it (#2104).
+	authCacheCoalesced atomic.Int64
+	authFailuresTotal  atomic.Int64
 
 	// DuckDB connection pool.
 	//
@@ -870,7 +873,11 @@ func (m *Metrics) IncEdgeSyncSpokePassFailures() {
 func (m *Metrics) IncAuthRequests()  { m.authRequestsTotal.Add(1) }
 func (m *Metrics) IncAuthCacheHit()  { m.authCacheHits.Add(1) }
 func (m *Metrics) IncAuthCacheMiss() { m.authCacheMisses.Add(1) }
-func (m *Metrics) IncAuthFailures()  { m.authFailuresTotal.Add(1) }
+
+// IncAuthCacheCoalesced counts a request that shared another request's
+// token lookup instead of running its own (#2104).
+func (m *Metrics) IncAuthCacheCoalesced() { m.authCacheCoalesced.Add(1) }
+func (m *Metrics) IncAuthFailures()       { m.authFailuresTotal.Add(1) }
 
 // Database Metrics
 
@@ -1591,10 +1598,11 @@ func (m *Metrics) Snapshot() map[string]interface{} {
 		"compaction_manifests_recovered":         m.compactionManifestsRecovered.Load(),
 
 		// Auth
-		"auth_requests_total": m.authRequestsTotal.Load(),
-		"auth_cache_hits":     m.authCacheHits.Load(),
-		"auth_cache_misses":   m.authCacheMisses.Load(),
-		"auth_failures_total": m.authFailuresTotal.Load(),
+		"auth_requests_total":  m.authRequestsTotal.Load(),
+		"auth_cache_hits":      m.authCacheHits.Load(),
+		"auth_cache_misses":    m.authCacheMisses.Load(),
+		"auth_cache_coalesced": m.authCacheCoalesced.Load(),
+		"auth_failures_total":  m.authFailuresTotal.Load(),
 
 		// Database
 		"db_connections_max":    m.dbConnectionsMax.Load(),
@@ -2144,9 +2152,13 @@ func (m *Metrics) PrometheusFormat() string {
 	b = append(b, "# TYPE arc_auth_cache_hits_total counter\n"...)
 	b = appendMetric(b, "arc_auth_cache_hits_total", float64(m.authCacheHits.Load()))
 
-	b = append(b, "# HELP arc_auth_cache_misses_total Auth cache misses\n"...)
+	b = append(b, "# HELP arc_auth_cache_misses_total Auth token lookups run after a cache miss (one per token while requests for it share a lookup)\n"...)
 	b = append(b, "# TYPE arc_auth_cache_misses_total counter\n"...)
 	b = appendMetric(b, "arc_auth_cache_misses_total", float64(m.authCacheMisses.Load()))
+
+	b = append(b, "# HELP arc_auth_cache_coalesced_total Requests that missed the auth cache and shared another request's lookup of the same token\n"...)
+	b = append(b, "# TYPE arc_auth_cache_coalesced_total counter\n"...)
+	b = appendMetric(b, "arc_auth_cache_coalesced_total", float64(m.authCacheCoalesced.Load()))
 
 	// Database metrics (DuckDB connection pool, sampled at scrape time)
 	b = append(b, "# HELP arc_db_connections_max Maximum open connections the pool allows\n"...)

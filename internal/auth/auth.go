@@ -176,6 +176,19 @@ type AuthManager struct {
 	// lookup. A test seam; nil in production.
 	verifyHashFn func(token, hash string) bool
 
+	// legacyVerifyMu runs verifications against legacy (pre-PBKDF2) hashes
+	// one at a time. Every presented token whose prefix matches no row is
+	// still checked against every enabled __legacy__ row, so an invalid
+	// token costs one hash per legacy row. Those checks used to run one at a
+	// time because the lookup held the auth database's single connection;
+	// with the connection released before hashing (#2104), distinct invalid
+	// tokens would otherwise hash on every core at once.
+	legacyVerifyMu sync.Mutex
+
+	// forwardReadHook, when set, runs in TokenForForward between the row
+	// read and the idCache insert. A test seam; nil in production.
+	forwardReadHook func()
+
 	// shutdown is closed by Close to stop every background goroutine this
 	// manager owns: the cache janitor (cleanupLoop) and the last_used_at
 	// writer (lastUsedLoop).
@@ -1046,9 +1059,15 @@ func (am *AuthManager) VerifyToken(token string) *TokenInfo {
 		}
 	}
 
-	// A miss: one lookup per token at a time (#2104). Requests that miss
-	// while a lookup of the same token is under way wait for it and share
-	// its result, and only the lookup counts as a miss.
+	return am.verifyMiss(token, key, now)
+}
+
+// verifyMiss is VerifyToken after a cache miss: one lookup per token at a
+// time (#2104). Requests that miss while a lookup of the same token is under
+// way wait for it and share its result, and only the lookup counts as a
+// miss. Do, never DoChan: a panic in the lookup then re-panics in each
+// waiting request, where the server's recover handles it as before.
+func (am *AuthManager) verifyMiss(token, key string, now time.Time) *TokenInfo {
 	gen := am.cacheGen.Load()
 	led := false
 	v, _, _ := am.verifyFlight.Do(key+"#"+strconv.FormatUint(gen, 10), func() (any, error) {
@@ -1069,8 +1088,15 @@ func (am *AuthManager) VerifyToken(token string) *TokenInfo {
 	})
 	if !led {
 		am.cacheCoalesced.Add(1)
+		metrics.Get().IncAuthCacheCoalesced()
 	}
 	info, _ := v.(*TokenInfo)
+	// The lookup checked expiry against its leader's clock; a request that
+	// joined it later checks its own, so a token that expired while the
+	// lookup ran is not accepted for it.
+	if info != nil && info.ExpiresAt != nil && time.Now().After(*info.ExpiresAt) {
+		return nil
+	}
 	return info
 }
 
@@ -1094,7 +1120,10 @@ type tokenCandidate struct {
 // the database, queued behind each one (#2104; disableOtherHolders reads its
 // rows the same way). The result is cached only if no InvalidateCache ran
 // since gen was read: with the connection released, a revoke can now commit
-// and clear the cache while the hash is being verified.
+// and clear the cache while the hash is being verified. Unlike
+// disableOtherHolders, a row that fails to scan, or a read error, drops
+// only the candidates it affects: every candidate kept is a real enabled
+// row, so a read error can reject a valid token but never accept one.
 func (am *AuthManager) lookupToken(token, key string, gen uint64, now time.Time) *TokenInfo {
 	// Generate prefix for optimized lookup
 	prefix := tokenPrefix(token)
@@ -1132,7 +1161,15 @@ func (am *AuthManager) lookupToken(token, key string, gen uint64, now time.Time)
 	// Find matching token by verifying hash
 	// With prefix index, this typically checks only 1-2 tokens instead of all
 	for _, c := range cands {
-		if !verify(token, c.tokenHash) {
+		var ok bool
+		if strings.HasPrefix(c.tokenHash, pbkdf2Prefix) {
+			ok = verify(token, c.tokenHash)
+		} else {
+			am.legacyVerifyMu.Lock()
+			ok = verify(token, c.tokenHash)
+			am.legacyVerifyMu.Unlock()
+		}
+		if !ok {
 			continue
 		}
 
@@ -1303,6 +1340,9 @@ func (am *AuthManager) TokenForForward(id int64, fingerprint string) *TokenInfo 
 		info, err = am.GetTokenByID(id)
 		if err != nil || info == nil {
 			return nil
+		}
+		if am.forwardReadHook != nil {
+			am.forwardReadHook()
 		}
 		// GetTokenByID releases the connection before this insert, so a
 		// revoke can commit and InvalidateCache run in between; the row read
@@ -2231,10 +2271,13 @@ func (am *AuthManager) GetCacheStats() map[string]interface{} {
 	hits := am.cacheHits.Load()
 	misses := am.cacheMisses.Load()
 	evictions := am.cacheEvictions.Load()
-	total := hits + misses
+	coalesced := am.cacheCoalesced.Load()
+	// A coalesced request ran no lookup of its own: it counts toward the
+	// requests and, with the hits, toward the hit rate (#2104).
+	total := hits + misses + coalesced
 	hitRate := float64(0)
 	if total > 0 {
-		hitRate = float64(hits) / float64(total) * 100
+		hitRate = float64(hits+coalesced) / float64(total) * 100
 	}
 
 	return map[string]interface{}{
@@ -2246,7 +2289,7 @@ func (am *AuthManager) GetCacheStats() map[string]interface{} {
 		"cache_hits":          hits,
 		"cache_misses":        misses,
 		"cache_evictions":     evictions,
-		"cache_coalesced":     am.cacheCoalesced.Load(), // waited for another request's lookup of the same token (#2104)
+		"cache_coalesced":     coalesced, // waited for another request's lookup of the same token (#2104)
 		"hit_rate_percent":    hitRate,
 	}
 }

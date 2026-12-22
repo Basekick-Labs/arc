@@ -21,7 +21,8 @@ With `auth.cache_ttl = 5` and a write-only token, every 5 s burst stalled for 9â
 - **Connection released:** a check reads the token rows and releases the auth database before it computes the hash. Checks of different tokens, and everything else that uses the auth database, no longer queue behind it.
 - **Revoked tokens stay revoked:** a check that is under way when a token is revoked, rotated or deleted does not put the old row back in the cache. The same applies to the per-ID cache used for requests forwarded between cluster nodes.
 - **Unchanged:** the hash strength, `auth.cache_ttl` and which tokens are accepted. Many different tokens still cost one check each.
-- **Statistics:** `cache_misses` now counts checks, not requests. A new `cache_coalesced` counts requests that waited for another request's check.
+- **Statistics:** `cache_misses`, `arc_auth_cache_misses_total`, now counts checks, not requests. A new `cache_coalesced`, `arc_auth_cache_coalesced_total`, counts requests that waited for another request's check. These count toward `total_requests` and `hit_rate_percent` along with the hits.
+- **Legacy hashes:** checks against legacy (pre-PBKDF2) token hashes still run one at a time, as they did when the database connection limited them.
 
 ## Fix: a final telemetry beacon that cannot be sent no longer costs the shutdown its buffer flush ([#2104](https://github.com/Basekick-Labs/arc/issues/2104))
 

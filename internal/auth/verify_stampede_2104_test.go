@@ -83,6 +83,85 @@ func TestVerifyToken_ConcurrentMissesShareOneVerification_2104(t *testing.T) {
 	if stats["cache_misses"].(int64) != 1 {
 		t.Errorf("cache_misses = %v, want 1 (one lookup)", stats["cache_misses"])
 	}
+	// Every other request either shared the lookup or found its result.
+	coalesced, hits := stats["cache_coalesced"].(int64), stats["cache_hits"].(int64)
+	if coalesced < 1 || coalesced+hits != n-1 {
+		t.Errorf("cache_coalesced = %d, cache_hits = %d, want them to account for the other %d requests", coalesced, hits, n-1)
+	}
+	if stats["total_requests"].(int64) != n {
+		t.Errorf("total_requests = %v, want %d", stats["total_requests"], n)
+	}
+}
+
+// A request whose cache read missed just before another request's lookup
+// cached the token finds it inside the flight: no second PBKDF2.
+func TestVerifyMiss_FindsTokenCachedMeanwhile_2104(t *testing.T) {
+	am, cleanup := setupTestAuthManager(t)
+	defer cleanup()
+	token, err := am.CreateToken(context.Background(), "recheck", "", "read,write", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if am.VerifyToken(token) == nil { // caches it
+		t.Fatal("valid token rejected")
+	}
+	calls, _, release := gatedHash(am)
+	close(release)
+	if am.verifyMiss(token, cacheKey(token), time.Now()) == nil {
+		t.Fatal("valid token rejected")
+	}
+	if c := calls.Load(); c != 0 {
+		t.Fatalf("a token cached meanwhile was verified again (%d hash verifications)", c)
+	}
+}
+
+// A request that joins a lookup checks the token's expiry against its own
+// clock: a token that expired while the lookup ran is not accepted for it.
+func TestVerifyToken_JoinerChecksItsOwnExpiry_2104(t *testing.T) {
+	am, cleanup := setupTestAuthManager(t)
+	defer cleanup()
+	expires := time.Now().Add(400 * time.Millisecond)
+	token, err := am.CreateToken(context.Background(), "expiring", "", "read,write", &expires)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, entered, release := gatedHash(am)
+	leader := make(chan *TokenInfo, 1)
+	go func() { leader <- am.VerifyToken(token) }()
+	waitEntered(t, entered)
+	joiner := make(chan *TokenInfo, 1)
+	go func() { joiner <- am.VerifyToken(token) }()
+	time.Sleep(time.Until(expires) + 50*time.Millisecond)
+	close(release)
+	<-leader
+	if got := <-joiner; got != nil {
+		t.Fatal("a request that joined the lookup was authorized after the token expired")
+	}
+}
+
+// TokenForForward's per-ID cache: a revoke that commits between the row
+// read and the cache insert must not leave the row read before it cached.
+func TestTokenForForward_RevokeBetweenReadAndInsert_2104(t *testing.T) {
+	am, cleanup := setupTestAuthManager(t)
+	defer cleanup()
+	if _, err := am.CreateToken(context.Background(), "forwarded", "", "read,write", nil); err != nil {
+		t.Fatal(err)
+	}
+	id := tokenID(t, am, "forwarded")
+	row, err := am.GetTokenByID(id)
+	if err != nil || row == nil {
+		t.Fatalf("GetTokenByID: %v", err)
+	}
+	am.forwardReadHook = func() {
+		am.forwardReadHook = nil
+		if err := am.RevokeToken(context.Background(), id); err != nil {
+			t.Errorf("revoke: %v", err)
+		}
+	}
+	am.TokenForForward(id, row.Fingerprint) // read before the revoke
+	if got := am.TokenForForward(id, row.Fingerprint); got != nil {
+		t.Fatal("the revoked token was cached by the forward lookup that read it before the revoke")
+	}
 }
 
 // The candidate rows are read and the connection released before the hash
