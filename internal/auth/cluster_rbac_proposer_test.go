@@ -699,7 +699,8 @@ func TestProposer_CreateRole_ConcurrentIdenticalDistinctIDs(t *testing.T) {
 // SQLite driver text-encodes any non-UTC time.Time that slips through.
 // Dropping the `nextProposerTimestamp()` UTC fix, or the .UTC() in
 // ApplyCreateRole, breaks this test. It covers only the role path; every
-// .UTC() in cluster_rbac_apply.go is pinned by TestApply_RBAC_StoresUTC_2110.
+// .UTC() in cluster_rbac_apply.go, and the token ones in cluster_apply.go,
+// is pinned by TestApply_RBAC_StoresUTC_2110.
 func TestProposer_CreateRole_NonUTCRoundTrip(t *testing.T) {
 	// Not by assigning time.Local: the tests here run serially, but
 	// fasthttp's date goroutine reads time.Local concurrently once any

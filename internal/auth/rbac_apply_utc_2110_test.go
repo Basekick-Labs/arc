@@ -29,18 +29,20 @@ func utcText(ts time.Time) string {
 // #2110: every timestamp the cluster RBAC apply path (cluster_rbac_apply.go)
 // writes is stored in UTC, so nodes in different zones hold the same text for
 // the same instant (#460, PR #459). Before this test, dropping the .UTC() at
-// seven of those sites left the whole package green: CI runs in UTC, and the
-// only non-UTC tests read back roles and measurement permissions. Runs in a
-// non-UTC process (runInNonUTCProcess), where a missing .UTC() stores the
-// local -03:00 form instead.
+// seven of those sites left the whole package green: CI runs in UTC, and no
+// non-UTC test read back organizations, teams or token memberships, or a
+// token's expiry from cluster_apply.go. Runs in a non-UTC process
+// (runInNonUTCProcess), where a missing .UTC() stores the local -03:00 form
+// instead. The instants carry nanoseconds, so a truncation fails it too.
 func TestApply_RBAC_StoresUTC_2110(t *testing.T) {
 	if !runInNonUTCProcess(t) {
 		return
 	}
 	rm, am := newRBACTestManagerOSS(t)
 
-	created := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
-	updated := time.Date(2026, 4, 16, 18, 30, 0, 0, time.UTC)
+	created := time.Date(2026, 4, 15, 12, 0, 0, 123456789, time.UTC)
+	updated := time.Date(2026, 4, 16, 18, 30, 0, 987654321, time.UTC)
+	expires := time.Date(2026, 5, 1, 6, 15, 0, 500000000, time.UTC)
 	check := func(table, column string, id int64, want time.Time) {
 		t.Helper()
 		if got := storedTimestamp(t, rm, table, column, id); got != utcText(want) {
@@ -62,6 +64,21 @@ func TestApply_RBAC_StoresUTC_2110(t *testing.T) {
 		t.Fatalf("ApplyUpdateOrganization: %v", err)
 	}
 	check("rbac_organizations", "updated_at", 1, updated)
+
+	// The upgrade-seed path: a local row holds the name under another id,
+	// so the insert fails UNIQUE and the row is re-inserted under the
+	// cluster's id in a transaction (a second INSERT site).
+	if _, err := rm.db.Exec(`INSERT INTO rbac_organizations (id, name, description, created_at, updated_at, enabled) VALUES (50, 'legacy', '', ?, ?, 1)`,
+		created, created); err != nil {
+		t.Fatalf("seed local organization: %v", err)
+	}
+	if err := rm.ApplyCreateOrganization(ClusterOrganizationEntry{
+		ID: 2, Name: "legacy", CreatedAtUnixNano: created.UnixNano(), UpdatedAtUnixNano: updated.UnixNano(), Enabled: true,
+	}); err != nil {
+		t.Fatalf("ApplyCreateOrganization (upgrade seed): %v", err)
+	}
+	check("rbac_organizations", "created_at", 2, created)
+	check("rbac_organizations", "updated_at", 2, updated)
 
 	// Team: create, then update.
 	if err := rm.ApplyCreateTeam(ClusterTeamEntry{
@@ -92,13 +109,22 @@ func TestApply_RBAC_StoresUTC_2110(t *testing.T) {
 	}
 	check("rbac_measurement_permissions", "created_at", 1, created)
 
-	// Token membership: needs the cluster's token row first.
+	// Token (cluster_apply.go): created_at and expires_at on create, then
+	// expires_at on update. Token membership needs this row too.
 	if err := am.ApplyCreateToken(ClusterTokenEntry{
 		ID: 7, Name: "member", TokenHash: "deadbeef", TokenPrefix: "abc", Permissions: "read",
-		CreatedAtUnixNano: created.UnixNano(), Enabled: true,
+		CreatedAtUnixNano: created.UnixNano(), ExpiresAtUnixNano: expires.UnixNano(), Enabled: true,
 	}); err != nil {
 		t.Fatalf("ApplyCreateToken: %v", err)
 	}
+	check("api_tokens", "created_at", 7, created)
+	check("api_tokens", "expires_at", 7, expires)
+	if err := am.ApplyUpdateToken(ClusterTokenEntry{
+		ID: 7, Name: "member", Permissions: "read", ExpiresAtUnixNano: updated.UnixNano(),
+	}); err != nil {
+		t.Fatalf("ApplyUpdateToken: %v", err)
+	}
+	check("api_tokens", "expires_at", 7, updated)
 	if err := rm.ApplyAddTokenToTeam(ClusterTokenMembershipEntry{
 		ID: 1, TokenID: 7, TeamID: 1, CreatedAtUnixNano: created.UnixNano(),
 	}); err != nil {
