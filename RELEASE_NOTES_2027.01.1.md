@@ -13,6 +13,44 @@ OTLP partial success. See the [Collector integration guide](docs/integrations/op
 
 Contributed by [@efegokdemir](https://github.com/efegokdemir) in [#2040](https://github.com/Basekick-Labs/arc/pull/2040).
 
+## Fix: many clients sharing one token no longer stall for seconds after a start, or each time the token's cache entry expires ([#2104](https://github.com/Basekick-Labs/arc/issues/2104))
+
+**Who is affected:** deployments with authentication on (the default) where many concurrent connections present the same token. Examples are a pool of writers, Telegraf with many outputs, and an application's connection pool. The effect is largest on small nodes.
+
+Arc checks a token against its stored PBKDF2 hash (600 000 iterations) and then caches it for `auth.cache_ttl` (default 300 s). Until it is cached, every request presenting the token ran its own check. Each check also held the auth database's single connection for its whole run, so they ran one after another.
+
+Right after a start, 100 sessions sharing one token ran 100 checks back to back. On one CPU the first writes then took about 10 s, and clients with shorter timeouts gave up although their rows were stored. The same stall came back each time the cached entry expired under load. Reproduced at 1 CPU with 100 sessions:
+
+| | Slowest write after a start | Token checks |
+|---|---|---|
+| Before | 9.6 s | 100 |
+| After | 0.98 s, same as steady state | 1 |
+
+With `auth.cache_ttl = 5` and a write-only token, every 5 s burst stalled for 9–11 s before and stays under 1 s now.
+
+- **One check per token:** requests that present the same uncached token now wait for a single check and share its result.
+- **Connection released:** a check reads the token rows and releases the auth database before it computes the hash. Checks of different tokens, and everything else that uses the auth database, no longer queue behind it.
+- **Revoked tokens stay revoked:** a check that is under way when a token is revoked, rotated or deleted does not put the old row back in the cache. The same applies to the per-ID cache used for requests forwarded between cluster nodes.
+- **Unchanged:** the hash strength, `auth.cache_ttl` and which tokens are accepted. Many different tokens still cost one check each.
+- **Statistics:** `cache_misses`, `arc_auth_cache_misses_total`, now counts checks, not requests. A new `cache_coalesced`, `arc_auth_cache_coalesced_total`, counts requests that waited for another request's check. These count toward `total_requests` and `hit_rate_percent` along with the hits.
+- **Legacy hashes:** checks against legacy (pre-PBKDF2) token hashes still run one at a time, as they did when the database connection limited them.
+
+## Fix: a final telemetry beacon that cannot be sent no longer costs the shutdown its buffer flush ([#2104](https://github.com/Basekick-Labs/arc/issues/2104))
+
+**Who is affected:** nodes with telemetry on (the default) that cannot reach the telemetry endpoint (no egress, a firewall, an air-gapped network) and that served arcli or Python SDK clients since their last report.
+
+At shutdown, Arc sends one last telemetry report when such clients are pending. That report ran on a fixed 5 s timeout of its own and ignored the shutdown deadline. A report that could not get out hung for the whole 5 s. With `server.shutdown_timeout = 5`, that was the whole budget: the coordinator skipped every remaining step, and Arc exited with status 1. The skipped steps included:
+- the Arrow buffer flush, the WAL close and the `arc.db` and DuckDB closes;
+- the stops of the Iceberg export loop, retention and continuous queries;
+- the edge-sync database closes.
+
+Acknowledged rows still came back through WAL replay, but every stop was unclean. At the default 30 s, a slow HTTP drain could leave the report taking 5 s of the time held back for the buffer flush.
+
+The final report is now the last step of the shutdown, after the buffer flush, the WAL and the database closes, so it can no longer take their time.
+- **Time limit:** it takes at most half of what is left of the budget, and never more than 5 s.
+- **Out of time:** when less than 0.1 s is left it is not sent and the shutdown still succeeds. The client installations it would have carried are not reported (they are held in memory only).
+- **Other reports:** the periodic reports are unchanged.
+
 ## Fix: a connection that closes without sending a request is no longer logged as an error ([#2094](https://github.com/Basekick-Labs/arc/issues/2094))
 
 **Who is affected:** deployments whose clients or infrastructure open connections and send nothing. Examples are client pools that keep spare connections, TCP health checks, port scans, and the connection flood behind [#2089](https://github.com/Basekick-Labs/arc/issues/2089).
