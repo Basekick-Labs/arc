@@ -162,19 +162,19 @@ type matchResult struct {
 	// alias of the single aggregate of a footer shape (count(*), min/max/count).
 	aggAliases []string
 	aggAlias   string
-	// scan_agg_grouped_count only: the single group-key column (as written).
-	// aggItems then holds the select list ("count(*)" or the key), in order.
-	groupKey string
+	// scan_agg_grouped only: the bare tag keys (as written, select order; mk-1:
+	// up to maxTagKeys). aggItems holds the whole select list, keys included.
+	tagKeys []string
 	// agg-3 bucket key: the validated date_trunc parts (empty = a bare tag key).
-	// The SQL builder re-emits from THESE, never from groupKey's text.
+	// The SQL builder re-emits from THESE, never from the item text.
 	bucketUnit string
 	bucketCol  string
 	// res-2 grouped ORDER BY keys (1-based positions; replaced agg-3c's single
 	// ascending key) and an explicit LIMIT.
 	orderKeys []OrderKey
 	hasLimit  bool
-	// agg-3c: rebuilt bucket item text ("" = no bucket key). groupKey holds
-	// the TAG key's spelling ("" = no tag key); at least one is set.
+	// agg-3c: rebuilt bucket item text ("" = no bucket key). tagKeys holds the
+	// TAG keys' spellings; at least one key of either kind is set.
 	bucketText string
 	// agg-3b epoch-math bucket: width secs (0 = not this form) + mandatory alias.
 	epochWidthSecs int
@@ -241,7 +241,7 @@ func eligibleShape(sql string) (matchResult, bool) {
 			shape:          ShapeScanAggGrouped,
 			aggItems:       gm.items,
 			aggAliases:     gm.aggAliases,
-			groupKey:       gm.tagKey,
+			tagKeys:        gm.tagKeys,
 			bucketText:     gm.bucketText,
 			bucketUnit:     gm.bucketUnit,
 			bucketCol:      gm.bucketCol,

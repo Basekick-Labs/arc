@@ -16,9 +16,9 @@ func TestCensusClassifySeparatesShapes(t *testing.T) {
 	cases := []struct {
 		sql, want string
 	}{
-		// A WHERE-bearing single-key grouped agg became ELIGIBLE at the mimalloc
-		// slice; multi-key grouping remains the census representative.
-		{"SELECT host, core, avg(usage_idle) FROM cpu WHERE usage_idle > 1.0 GROUP BY host, core", "group_by"},
+		// Tag-only multi-key grouping became ELIGIBLE at mk-1; a bucket beside
+		// two tags remains the census representative.
+		{"SELECT date_trunc('hour', time), host, core, avg(usage_idle) FROM cpu WHERE usage_idle > 1.0 GROUP BY 1, 2, 3", "group_by"},
 		{"SELECT a.host FROM cpu a JOIN meta b ON a.host = b.host", "join"},
 		{"WITH t AS (SELECT host FROM cpu) SELECT host FROM t", "cte"},
 		{"SELECT host FROM cpu UNION SELECT host FROM mem", "set_op"},
