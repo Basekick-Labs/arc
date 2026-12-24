@@ -132,6 +132,12 @@ func arcxCell(col arrow.Array, row int) (string, error) {
 	switch a := col.(type) {
 	case *array.Int64:
 		return fmt.Sprintf("%d", a.Value(row)), nil
+	case *array.Int16, *array.Int32, *array.Uint16: // arcx ni-1 projected narrow columns
+		v, err := narrowIntValue(a, row)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("%d", v), nil
 	case *array.Float64:
 		return fmt.Sprintf("%v", a.Value(row)), nil
 	case *array.String:
@@ -189,6 +195,10 @@ func duckCell(v interface{}) string {
 	case int64:
 		return fmt.Sprintf("%d", x)
 	case int32:
+		return fmt.Sprintf("%d", int64(x))
+	case int16: // arcx ni-1: SMALLINT / USMALLINT columns
+		return fmt.Sprintf("%d", int64(x))
+	case uint16:
 		return fmt.Sprintf("%d", int64(x))
 	case float64:
 		return fmt.Sprintf("%v", x)

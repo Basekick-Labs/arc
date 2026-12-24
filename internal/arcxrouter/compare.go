@@ -239,6 +239,15 @@ func scalarFromArcx(rec arrow.Record) (scalarValue, error) {
 			return scalarValue{isNull: true}, nil
 		}
 		return scalarValue{v: col.Value(0)}, nil
+	case *array.Int16, *array.Int32, *array.Uint16: // arcx ni-1 narrow min/max
+		if col.IsNull(0) {
+			return scalarValue{isNull: true}, nil
+		}
+		v, err := narrowIntValue(col, 0)
+		if err != nil {
+			return scalarValue{}, err
+		}
+		return scalarValue{v: v}, nil
 	case *array.Timestamp:
 		if col.IsNull(0) {
 			return scalarValue{isNull: true}, nil
@@ -284,6 +293,12 @@ func scalarFromRows(rows *sql.Rows) (scalarValue, error) {
 		return scalarValue{isNull: true}, nil
 	case int64:
 		return scalarValue{v: x}, nil
+	case int16: // arcx ni-1: narrow min/max keep the column type
+		return scalarValue{v: int64(x)}, nil
+	case int32:
+		return scalarValue{v: int64(x)}, nil
+	case uint16:
+		return scalarValue{v: int64(x)}, nil
 	case time.Time:
 		return scalarValue{v: x.UnixMicro()}, nil
 	default:
@@ -316,4 +331,21 @@ func isScalarShape(shape string) bool {
 	default:
 		return false
 	}
+}
+
+// narrowIntValue widens one non-null cell of an arcx SMALLINT / INTEGER / USMALLINT
+// column (arcx ni-1: group keys, min/max and projections over those columns keep the
+// column type, as DuckDB's do) to int64, which every comparator form already holds.
+// Callers type-switch to exactly these three array types first; any other type is an
+// error (a comparison failure), never a panic on the shadow path.
+func narrowIntValue(col arrow.Array, row int) (int64, error) {
+	switch a := col.(type) {
+	case *array.Int16:
+		return int64(a.Value(row)), nil
+	case *array.Int32:
+		return int64(a.Value(row)), nil
+	case *array.Uint16:
+		return int64(a.Value(row)), nil
+	}
+	return 0, fmt.Errorf("narrowIntValue: unexpected column type %T", col)
 }

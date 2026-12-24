@@ -127,6 +127,18 @@ func groupedFromArcx(rec arrow.Record, keyCols []int) ([]groupedRow, error) {
 					} else {
 						p.i = col.Value(r)
 					}
+				// arcx ni-1: a key over SMALLINT / INTEGER / USMALLINT keeps its type.
+				case *array.Int16, *array.Int32, *array.Uint16:
+					p.isI = true
+					if col.IsNull(r) {
+						p.isNull = true
+					} else {
+						v, err := narrowIntValue(col, r)
+						if err != nil {
+							return nil, err
+						}
+						p.i = v
+					}
 				// agg-3 bucket key: compare as epoch µs (typed, never a string).
 				case *array.Timestamp:
 					p.isI = true
@@ -160,6 +172,16 @@ func groupedFromArcx(rec arrow.Record, keyCols []int) ([]groupedRow, error) {
 					row.cells = append(row.cells, aggCell{isNull: true})
 				} else {
 					row.cells = append(row.cells, aggCell{isInt: true, i: big.NewInt(int64(col.Value(r)))})
+				}
+			case *array.Int16, *array.Int32, *array.Uint16: // arcx ni-1 narrow min/max
+				if col.IsNull(r) {
+					row.cells = append(row.cells, aggCell{isNull: true})
+				} else {
+					v, err := narrowIntValue(col, r)
+					if err != nil {
+						return nil, err
+					}
+					row.cells = append(row.cells, aggCell{isInt: true, i: big.NewInt(v)})
 				}
 			case *array.Boolean: // agg-6b' bool_and / bool_or
 				if col.IsNull(r) {
@@ -220,6 +242,15 @@ func groupedFromRows(rows *sql.Rows, keyCols []int) ([]groupedRow, error) {
 				case int64:
 					p.isI = true
 					p.i = x
+				case int16: // arcx ni-1: SMALLINT / INTEGER / USMALLINT keys
+					p.isI = true
+					p.i = int64(x)
+				case int32:
+					p.isI = true
+					p.i = int64(x)
+				case uint16:
+					p.isI = true
+					p.i = int64(x)
 				case time.Time:
 					p.isI = true
 					p.i = x.UnixMicro()
@@ -235,6 +266,12 @@ func groupedFromRows(rows *sql.Rows, keyCols []int) ([]groupedRow, error) {
 			case int64:
 				row.cells = append(row.cells, aggCell{isInt: true, i: big.NewInt(x)})
 			case uint32: // agg-6b regr_count (UINTEGER)
+				row.cells = append(row.cells, aggCell{isInt: true, i: big.NewInt(int64(x))})
+			case int16: // arcx ni-1: narrow min/max keep the column type
+				row.cells = append(row.cells, aggCell{isInt: true, i: big.NewInt(int64(x))})
+			case int32:
+				row.cells = append(row.cells, aggCell{isInt: true, i: big.NewInt(int64(x))})
+			case uint16:
 				row.cells = append(row.cells, aggCell{isInt: true, i: big.NewInt(int64(x))})
 			case bool: // agg-6b' bool_and / bool_or
 				row.cells = append(row.cells, aggCell{isBool: true, b: x})

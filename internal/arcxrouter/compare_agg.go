@@ -86,6 +86,13 @@ func aggFromRows(rows *sql.Rows) ([]aggCell, error) {
 			out[i] = aggCell{isInt: true, i: big.NewInt(x)}
 		case uint32: // agg-6b regr_count (UINTEGER)
 			out[i] = aggCell{isInt: true, i: big.NewInt(int64(x))}
+		// arcx ni-1: min/max over SMALLINT / INTEGER / USMALLINT keep the column type.
+		case int16:
+			out[i] = aggCell{isInt: true, i: big.NewInt(int64(x))}
+		case int32:
+			out[i] = aggCell{isInt: true, i: big.NewInt(int64(x))}
+		case uint16:
+			out[i] = aggCell{isInt: true, i: big.NewInt(int64(x))}
 		case bool: // agg-6b' bool_and / bool_or
 			out[i] = aggCell{isBool: true, b: x}
 		case string: // agg-7 mode over VARCHAR
@@ -128,6 +135,16 @@ func aggFromArcx(rec arrow.Record) ([]aggCell, error) {
 				out[c] = aggCell{isNull: true}
 			} else {
 				out[c] = aggCell{isInt: true, i: big.NewInt(int64(col.Value(0)))}
+			}
+		case *array.Int16, *array.Int32, *array.Uint16: // arcx ni-1 narrow min/max
+			if col.IsNull(0) {
+				out[c] = aggCell{isNull: true}
+			} else {
+				v, err := narrowIntValue(col, 0)
+				if err != nil {
+					return nil, err
+				}
+				out[c] = aggCell{isInt: true, i: big.NewInt(v)}
 			}
 		case *array.Boolean: // agg-6b' bool_and / bool_or
 			if col.IsNull(0) {
