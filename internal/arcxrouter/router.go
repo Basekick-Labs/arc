@@ -162,6 +162,12 @@ type Decision struct {
 	// grouped LIMIT in Limit (LIMIT 0 is a real limit — adversarial B2).
 	OrderKeys []OrderKey
 	HasLimit  bool
+	// arcX go-1: grouped OFFSET (0 = none — DuckDB treats OFFSET 0 as absent). Emitted
+	// after LIMIT, also in the tie-break verification query, so both ask for one window.
+	Offset int64
+	// fullOracle (shadow only, with tieBreakOracle): drop LIMIT and OFFSET so the
+	// verification sees every group's DuckDB values (go-1 M-B, tolerant last key).
+	fullOracle bool
 	// tieBreakOracle (shadow only, never set by the recognizer): build the
 	// DuckDB verification query for a top-N tie at the cut — the engine SQL with
 	// union_by_name=true and the engine's tie-break (every group key, GROUP BY
@@ -239,6 +245,7 @@ func Decide(sql, headerDB string, h Handler) Decision {
 		BucketCol:      m.bucketCol,
 		OrderKeys:      m.orderKeys,
 		HasLimit:       m.hasLimit,
+		Offset:         m.offset,
 		EpochWidthSecs: m.epochWidthSecs,
 		BucketAlias:    m.bucketAlias,
 	}
@@ -649,12 +656,22 @@ func buildGroupedSQL(d Decision, pathArray string) (string, bool) {
 			b.WriteString(" ASC NULLS LAST")
 		}
 	}
+	if d.Offset < 0 || (d.Offset > 0 && len(d.OrderKeys) == 0) {
+		return "", false
+	}
+	if d.fullOracle {
+		return b.String(), true
+	}
 	if d.HasLimit {
 		if d.Limit < 0 || d.Limit > maxTopNLimit {
 			return "", false
 		}
 		b.WriteString(" LIMIT ")
 		b.WriteString(strconv.Itoa(d.Limit))
+	}
+	if d.Offset > 0 {
+		b.WriteString(" OFFSET ")
+		b.WriteString(strconv.FormatInt(d.Offset, 10))
 	}
 	return b.String(), true
 }
@@ -1094,14 +1111,48 @@ func (h Deps) verifyTopNTie(ctx context.Context, d Decision, rec arrow.Record, k
 	if err != nil {
 		return "", err
 	}
-	switch v := compareGroupedOrderedMode(rec, oracle, d.AggItems, keyCols, d.OrderKeys, d.HasLimit, d.Limit, true); {
+	switch v := compareGroupedOrderedMode(rec, oracle, d.AggItems, keyCols, d.OrderKeys, d.HasLimit, d.Limit, d.Offset, true); {
 	case strings.HasPrefix(v, "argdiff:"), strings.HasPrefix(v, "oraclediff:"), strings.HasPrefix(v, skipPrefix):
 		return v, nil // a WARN-class cell policy, or our own failure: never upgraded
-	case v == "", strings.HasPrefix(v, "tiediff:"):
-		// "" — exact match under the tie-break; tiediff here can only be a
-		// near-tie on a tolerant float last key, where the engines may round
-		// apart by the documented tolerance.
+	case v == "":
+		// Exact match under the tie-break: every arcx row was checked.
 		return tieDiff, nil
+	case strings.HasPrefix(v, "tiediff:"):
+		// Only a tolerant float last key gets here, and its one-sided rows were
+		// never checked (arcX go-1 M-B — also tightens the pre-existing tail case).
+		return h.verifyTopNTieFull(ctx, d, rec, keyCols, tieDiff)
+	default:
+		return "top-N tie verification: " + v, nil
+	}
+}
+
+// verifyTopNTieFull: the strict pass could not check a near-tie on a tolerant last
+// key, so fetch DuckDB's whole ordered grouped result (tie-break, no LIMIT, no OFFSET —
+// at most the engine's group ceiling, which arcx already materialized) and check
+// every arcx row against it (verifyWindowFull). Runs only on that path; a query
+// error returns as an error (the oracle-error path), never a match or a tie.
+func (h Deps) verifyTopNTieFull(ctx context.Context, d Decision, rec arrow.Record, keyCols []int, tieDiff string) (string, error) {
+	vd := d
+	vd.tieBreakOracle = true
+	vd.fullOracle = true
+	sql, ok := h.buildEngineSQL(ctx, vd)
+	if !ok {
+		return skipPrefix + "could not build the full top-N tie verification query", nil
+	}
+	rows, err := h.DB.QueryContext(ctx, sql)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	full, err := groupedFromRows(rows, keyCols)
+	if err != nil {
+		return "", err
+	}
+	switch v := verifyWindowFull(rec, full, d.AggItems, keyCols, d.OrderKeys, d.Offset); {
+	case v == "":
+		return tieDiff, nil
+	case strings.HasPrefix(v, "argdiff:"), strings.HasPrefix(v, "oraclediff:"), strings.HasPrefix(v, skipPrefix):
+		return v, nil
 	default:
 		return "top-N tie verification: " + v, nil
 	}
@@ -1161,7 +1212,7 @@ func (h Deps) compareToOracle(ctx context.Context, d Decision, rec arrow.Record)
 		}
 		if len(d.OrderKeys) > 0 {
 			// res-2: the order is part of the answer — never re-sorted.
-			diff := compareGroupedOrdered(rec, oracle, d.AggItems, keyCols, d.OrderKeys, d.HasLimit, d.Limit)
+			diff := compareGroupedOrdered(rec, oracle, d.AggItems, keyCols, d.OrderKeys, d.HasLimit, d.Limit, d.Offset)
 			if strings.HasPrefix(diff, "tiediff:") {
 				return h.verifyTopNTie(ctx, d, rec, keyCols, diff)
 			}

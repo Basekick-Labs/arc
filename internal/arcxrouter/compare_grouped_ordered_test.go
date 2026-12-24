@@ -101,7 +101,7 @@ func TestCompareGroupedOrdered(t *testing.T) {
 		{"one-sided row not tied with its side's cut", []topRow{{"A", 6, 1}, {"B", 5, 2}},
 			[]topRow{{"Z", 5, 1}, {"C", 5, 2}}, byCountDesc, true, 2, "alarm"},
 	} {
-		diff := compareGroupedOrdered(topRec(c.arcx...), topOracle(c.duck...), items, []int{0}, c.keys, c.hasLimit, c.limit)
+		diff := compareGroupedOrdered(topRec(c.arcx...), topOracle(c.duck...), items, []int{0}, c.keys, c.hasLimit, c.limit, 0)
 		switch c.want {
 		case "":
 			if diff != "" {
@@ -125,11 +125,11 @@ func TestCompareGroupedOrderedByKey(t *testing.T) {
 	items := []string{"host", "count(*)", "avg(x)"}
 	keys := []OrderKey{{Pos: 1, Desc: true}}
 	rows := []topRow{{"c", 1, 1}, {"b", 2, 2}, {"a", 3, 3}}
-	if diff := compareGroupedOrdered(topRec(rows...), topOracle(rows...), items, []int{0}, keys, false, 0); diff != "" {
+	if diff := compareGroupedOrdered(topRec(rows...), topOracle(rows...), items, []int{0}, keys, false, 0, 0); diff != "" {
 		t.Fatalf("want match, got %q", diff)
 	}
 	asc := []topRow{{"a", 3, 3}, {"b", 2, 2}, {"c", 1, 1}}
-	if diff := compareGroupedOrdered(topRec(asc...), topOracle(rows...), items, []int{0}, keys, false, 0); diff == "" {
+	if diff := compareGroupedOrdered(topRec(asc...), topOracle(rows...), items, []int{0}, keys, false, 0, 0); diff == "" {
 		t.Fatal("ascending arcx rows under ORDER BY host DESC must alarm")
 	}
 }
@@ -187,7 +187,7 @@ func TestCompareGroupedOrderedNullSortValues(t *testing.T) {
 		{"NULL first on arcx under NULLS LAST", []OrderKey{{Pos: 3}}, first, last,
 			[]string{"c", "a", "b"}, []string{"a", "b", "c"}, true},
 	} {
-		diff := compareGroupedOrdered(nullableAvgRec(c.arcxH, c.arcx), oracleRows(c.duckH, c.duck), items, []int{0}, c.keys, false, 0)
+		diff := compareGroupedOrdered(nullableAvgRec(c.arcxH, c.arcx), oracleRows(c.duckH, c.duck), items, []int{0}, c.keys, false, 0, 0)
 		if c.alarm != (diff != "" && !strings.Contains(diff, "diff:") && !strings.HasPrefix(diff, skipPrefix)) {
 			t.Errorf("%s: alarm=%t, got %q", c.name, c.alarm, diff)
 		}
@@ -199,7 +199,7 @@ func TestCompareGroupedOrderedArity(t *testing.T) {
 	items := []string{"host", "count(*)", "avg(x)", "max(x)"}
 	rows := []topRow{{"a", 1, 1}}
 	oracle := []groupedRow{{keys: []keyPart{{s: "a"}}, cells: []aggCell{{isInt: true, i: big.NewInt(1)}, {f: 1}, {f: 1}}}}
-	diff := compareGroupedOrdered(topRec(rows...), oracle, items, []int{0}, []OrderKey{{Pos: 4}}, false, 0)
+	diff := compareGroupedOrdered(topRec(rows...), oracle, items, []int{0}, []OrderKey{{Pos: 4}}, false, 0, 0)
 	if diff == "" || strings.Contains(diff, "diff:") || strings.HasPrefix(diff, skipPrefix) {
 		t.Fatalf("arity difference must alarm, got %q", diff)
 	}
@@ -218,7 +218,7 @@ func TestCompareGroupedOrderedLargeTieClass(t *testing.T) {
 	for i := range rows {
 		rev[i] = rows[n-1-i]
 	}
-	if diff := compareGroupedOrdered(topRec(rows...), topOracle(rev...), items, []int{0}, []OrderKey{{Pos: 2}}, false, 0); diff != "" {
+	if diff := compareGroupedOrdered(topRec(rows...), topOracle(rev...), items, []int{0}, []OrderKey{{Pos: 2}}, false, 0, 0); diff != "" {
 		t.Fatalf("want match, got %q", diff)
 	}
 }
@@ -302,5 +302,174 @@ func TestVerifyTopNTie(t *testing.T) {
 	got, err = deps.compareToOracle(ctx, d, rec([]string{"A", "B"}, []int64{10, 9}))
 	if err != nil || !(got == "" || strings.HasPrefix(got, "tiediff:")) {
 		t.Fatalf("compareToOracle: engine answer must match or be a verified tie: got (%q, %v)", got, err)
+	}
+}
+
+// arcX go-1: the head cut. Rows are (host, count, avg); ORDER BY count DESC unless noted.
+func TestCompareGroupedOrderedOffset(t *testing.T) {
+	items := []string{"host", "count(*)", "avg(x)"}
+	byCountDesc := []OrderKey{{Pos: 2, Desc: true}}
+	r := func(h string, n int64) topRow { return topRow{h, n, 1} }
+	for _, c := range []struct {
+		name     string
+		arcx     []topRow
+		duck     []topRow
+		hasLimit bool
+		limit    int
+		offset   int64
+		strict   bool
+		want     string // "" match, "tiediff:", or "alarm"
+	}{
+		// Groups a5 b5 c4, OFFSET 1: the head class straddles the offset cut.
+		{"head tie, no LIMIT", []topRow{r("b", 5), r("c", 4)}, []topRow{r("a", 5), r("c", 4)}, false, 0, 1, false, "tiediff:"},
+		{"same rows without an offset alarm", []topRow{r("b", 5), r("c", 4)}, []topRow{r("a", 5), r("c", 4)}, false, 0, 0, false, "alarm"},
+		{"head tie, result shorter than LIMIT", []topRow{r("b", 5), r("c", 4)}, []topRow{r("a", 5), r("c", 4)}, true, 5, 1, false, "tiediff:"},
+		// a7 b6 c6 d5 e4 f4 g3, LIMIT 3 OFFSET 2: head and tail cuts in different classes.
+		{"head and tail ties in different classes", []topRow{r("c", 6), r("d", 5), r("e", 4)},
+			[]topRow{r("b", 6), r("d", 5), r("f", 4)}, true, 3, 2, false, "tiediff:"},
+		{"exact window, no ties", []topRow{r("c", 6), r("d", 5), r("e", 4)},
+			[]topRow{r("c", 6), r("d", 5), r("e", 4)}, true, 3, 2, false, ""},
+		// Off by one across distinct values: a6 b5 c5 d5 e4, LIMIT 3 OFFSET 1; arcx used 2.
+		{"window shifted across a value change", []topRow{r("c", 5), r("d", 5), r("e", 4)},
+			[]topRow{r("b", 5), r("c", 5), r("d", 5)}, true, 3, 1, false, "alarm"},
+		// Off by one INSIDE one tie run: a legitimate-looking pick to the raw compare,
+		// caught by the strict pass against the tie-break oracle (exact key).
+		{"shift inside a tie run (raw)", []topRow{r("c", 5), r("d", 5), r("e", 5)},
+			[]topRow{r("b", 5), r("c", 5), r("d", 5)}, true, 3, 1, false, "tiediff:"},
+		{"shift inside a tie run (strict)", []topRow{r("c", 5), r("d", 5), r("e", 5)},
+			[]topRow{r("b", 5), r("c", 5), r("d", 5)}, true, 3, 1, true, "alarm"},
+		// A wrong row in the window whose value equals the boundary value, NOT tied
+		// with its side's row 0 or last row's class membership on the oracle side.
+		{"head one-sided row not tied with its side's row 0", []topRow{r("x", 6), r("d", 5)},
+			[]topRow{r("b", 5), r("d", 5)}, true, 2, 1, false, "alarm"},
+	} {
+		diff := compareGroupedOrderedMode(topRec(c.arcx...), topOracle(c.duck...), items, []int{0}, byCountDesc, c.hasLimit, c.limit, c.offset, c.strict)
+		switch c.want {
+		case "":
+			if diff != "" {
+				t.Errorf("%s: want match, got %q", c.name, diff)
+			}
+		case "tiediff:":
+			if !strings.HasPrefix(diff, "tiediff:") {
+				t.Errorf("%s: want tiediff, got %q", c.name, diff)
+			}
+		default:
+			if diff == "" || strings.Contains(diff, "diff:") {
+				t.Errorf("%s: want an alarm, got %q", c.name, diff)
+			}
+		}
+	}
+}
+
+// arcX go-1 M-B: a tolerant (float) last key — the strict pass lets a one-sided row
+// through, so every arcx row is checked against DuckDB's FULL ordered result.
+func TestVerifyWindowFull(t *testing.T) {
+	items := []string{"host", "count(*)", "avg(x)"}
+	byAvgDesc := []OrderKey{{Pos: 3, Desc: true}}
+	f := func(h string, v float64) topRow { return topRow{h, 1, v} }
+	// DuckDB's full result under the tie-break: c is a hair above b (a near-tie the
+	// engine may round the other way).
+	full := topOracle(f("a", 5), f("c", 4+1e-12), f("b", 4), f("d", 3), f("e", 2))
+	for _, c := range []struct {
+		name   string
+		arcx   []topRow
+		offset int64
+		want   string
+	}{
+		{"legitimate near-tie straddling the head cut", []topRow{f("b", 4), f("c", 4)}, 1, ""},
+		{"exact window", []topRow{f("c", 4+1e-12), f("b", 4)}, 1, ""},
+		{"DuckDB's own window at offset 2", []topRow{f("b", 4), f("d", 3)}, 2, ""},
+		{"window shifted across distinct values", []topRow{f("d", 3), f("e", 2)}, 2, "alarm"},
+		{"shifted: arcx used offset+1", []topRow{f("b", 4), f("d", 3)}, 1, "alarm"},
+		{"wrong value tied with the boundary", []topRow{f("d", 4), f("b", 4)}, 1, "alarm"},
+		{"group DuckDB does not have", []topRow{f("z", 4), f("b", 4)}, 1, "alarm"},
+		{"repeated group", []topRow{f("b", 4), f("b", 4)}, 1, "alarm"},
+		{"past DuckDB's group count", []topRow{f("e", 2), f("a", 5)}, 4, "alarm"},
+	} {
+		got := verifyWindowFull(topRec(c.arcx...), full, items, []int{0}, byAvgDesc, c.offset)
+		if c.want == "" && got != "" {
+			t.Errorf("%s: want verified, got %q", c.name, got)
+		}
+		if c.want == "alarm" && (got == "" || strings.Contains(got, "diff:")) {
+			t.Errorf("%s: want an alarm, got %q", c.name, got)
+		}
+	}
+}
+
+// arcX go-1 M-B end to end: OFFSET + a float last key through verifyTopNTie, whose
+// strict pass hands a near-tie to the FULL-result check (a real DuckDB query).
+func TestVerifyTopNTieOffsetFloatKey(t *testing.T) {
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	base := t.TempDir()
+	dir := filepath.Join(base, "prod", "cpu", "2026", "02", "03", "10")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// avg(x): A 3, B 2, C 2, D 1.
+	if _, err := db.Exec(`COPY (SELECT h AS host, x, TIMESTAMPTZ '2026-02-03 10:00:00+00' AS time
+		FROM (VALUES ('A', 3.0), ('B', 2.0), ('C', 1.0), ('C', 3.0), ('D', 1.0)) v(h, x))
+		TO '` + filepath.Join(dir, "a.parquet") + `' (FORMAT parquet)`); err != nil {
+		t.Fatal(err)
+	}
+	deps := newLocalDeps(t, base)
+	deps.DB = db
+	d := Decision{
+		Eligible:  true,
+		Shape:     ShapeScanAggGrouped,
+		Ctx:       arcxengine.Context{Database: "prod", Measurement: "cpu", TimeColumn: "time"},
+		AggItems:  []string{"host", "avg(x)"},
+		GroupKey:  "host",
+		OrderKeys: []OrderKey{{Pos: 2, Desc: true}},
+		HasLimit:  true,
+		Limit:     1,
+		Offset:    1,
+	}
+	rec := func(host string, avg float64) arrow.Record {
+		hb := array.NewStringBuilder(memory.DefaultAllocator)
+		fb := array.NewFloat64Builder(memory.DefaultAllocator)
+		hb.Append(host)
+		fb.Append(avg)
+		schema := arrow.NewSchema([]arrow.Field{
+			{Name: "host", Type: arrow.BinaryTypes.String},
+			{Name: "avg(x)", Type: arrow.PrimitiveTypes.Float64},
+		}, nil)
+		return array.NewRecord(schema, []arrow.Array{hb.NewArray(), fb.NewArray()}, 1)
+	}
+	ctx := context.Background()
+	for _, c := range []struct {
+		name, host string
+		avg        float64
+		verified   bool
+	}{
+		{"the tie-break's pick", "B", 2, true},
+		{"the other exact tie member (float key: a valid pick)", "C", 2, true},
+		{"wrong value equal to the boundary", "D", 2, false},
+		{"window shifted across a value change", "D", 1, false},
+	} {
+		got, err := deps.verifyTopNTie(ctx, d, rec(c.host, c.avg), []int{0}, "tiediff:x")
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if c.verified && got != "tiediff:x" {
+			t.Errorf("%s: want a verified tie, got %q", c.name, got)
+		}
+		if !c.verified && (got == "" || strings.Contains(got, "diff:")) {
+			t.Errorf("%s: want a mismatch, got %q", c.name, got)
+		}
+	}
+	// A failing full query is the oracle-error path, never a match or a verified tie.
+	dead, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dead.Close()
+	broken := deps
+	broken.DB = dead
+	if got, err := broken.verifyTopNTieFull(ctx, d, rec("C", 2), []int{0}, "tiediff:x"); err == nil {
+		t.Fatalf("a failed full verification query must return an error, got %q", got)
 	}
 }

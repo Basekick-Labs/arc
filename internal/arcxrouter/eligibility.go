@@ -172,6 +172,7 @@ type matchResult struct {
 	// ascending key) and an explicit LIMIT.
 	orderKeys []OrderKey
 	hasLimit  bool
+	offset    int64 // arcX go-1 (0 = none)
 	// agg-3c: rebuilt bucket item text ("" = no bucket key). tagKeys holds the
 	// TAG keys' spellings; at least one key of either kind is set.
 	bucketText string
@@ -249,6 +250,7 @@ func eligibleShape(sql string) (matchResult, bool) {
 			orderKeys:      gm.orderKeys,
 			limit:          gm.limit,
 			hasLimit:       gm.hasLimit,
+			offset:         gm.offset,
 			whereText:      gm.whereText,
 			havingText:     gm.havingText,
 			havingUnstable: gm.havingUnstable,

@@ -1509,8 +1509,8 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 	// key, the bucket alias, an aggregate alias, or an aggregate expression equal
 	// to a select item; an arg/shape/oracle-unstable aggregate is refused as a
 	// target (its shadow policy tolerates differences that would reorder rows);
-	// a tolerant (float) aggregate only as the LAST key; LIMIT without ORDER BY,
-	// OFFSET and expressions decline.
+	// a tolerant (float) aggregate only as the LAST key; LIMIT / OFFSET without
+	// ORDER BY and expressions decline.
 	if c.peekIdentLower() == "order" {
 		c.next()
 		if !c.ident("by") {
@@ -1557,20 +1557,39 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 			}
 		}
 	}
-	if c.peekIdentLower() == "limit" {
+	// arcX go-1: `LIMIT n` and `OFFSET m [ROW|ROWS]`, each at most once, either order
+	// (DuckDB's grammar; a repeated clause is a DuckDB parser error and fails atEnd).
+	// The offset range mirrors the engine: a BIGINT literal >= 0 (`-0` is 0).
+	seenOffset := false
+	for {
+		kw := c.peekIdentLower()
+		if !(kw == "limit" && !m.hasLimit) && !(kw == "offset" && !seenOffset) {
+			break
+		}
 		if len(m.orderKeys) == 0 {
-			return fail() // unordered LIMIT is nondeterministic
+			return fail() // an unordered LIMIT / OFFSET is nondeterministic
 		}
 		c.next()
 		lt, tok := c.next()
 		if !tok || lt.kind != tokNum {
 			return fail()
 		}
-		n, err := strconv.Atoi(lt.orig)
-		if err != nil || n < 0 || n > maxTopNLimit {
+		if kw == "limit" {
+			n, err := strconv.Atoi(lt.orig)
+			if err != nil || n < 0 || n > maxTopNLimit {
+				return fail()
+			}
+			m.limit, m.hasLimit = n, true
+			continue
+		}
+		n, err := strconv.ParseInt(lt.orig, 10, 64)
+		if err != nil || n < 0 {
 			return fail()
 		}
-		m.limit, m.hasLimit = n, true
+		m.offset, seenOffset = n, true
+		if r := c.peekIdentLower(); r == "row" || r == "rows" {
+			c.next()
+		}
 	}
 	if !c.atEnd() {
 		return fail()
@@ -1583,7 +1602,7 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 	// verification re-run DuckDB strictly, so ordering by an aggregate or cutting
 	// with LIMIT is refused — the same set res-2 refuses as ORDER BY targets.
 	if havingUnstable != "" {
-		if m.hasLimit {
+		if m.hasLimit || m.offset > 0 {
 			return fail()
 		}
 		for _, k := range m.orderKeys {
@@ -1644,7 +1663,10 @@ type groupedMatch struct {
 	orderKeys []OrderKey
 	limit     int
 	hasLimit  bool
-	items     []string
+	// arcX go-1: rows skipped before the window (0 = none: DuckDB treats OFFSET 0 as
+	// absent, so 0 needs no HasLimit-style flag).
+	offset int64
+	items  []string
 	// res-1: per-item `AS` alias of an aggregate item ("" = none / a key item).
 	aggAliases []string
 	bucketText string   // rebuilt bucket item text ("" = no bucket key)
