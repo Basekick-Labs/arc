@@ -564,7 +564,7 @@ func (h *DeleteHandler) handleDelete(c *fiber.Ctx) error {
 	if len(keywords) > 0 && req.AllowUnreachable {
 		return c.Status(fiber.StatusBadRequest).JSON(DeleteResponse{
 			Success: false,
-			Error:   "Delete rejected: allow_unreachable cannot be used with a bare " + strings.Join(sortedKeys(keywords), ", ") + ", which means a column of that name if any file of the measurement has one and the time otherwise; files left unread could decide it. " + timeKeywordHint + ", or run it without allow_unreachable",
+			Error:   "Delete rejected: allow_unreachable cannot be used with a bare " + strings.Join(sortedKeys(keywords), ", ") + ", which means a column of that name if any file of the measurement has one and the time otherwise; files left unread could decide it; " + timeKeywordHint + ", or run it without allow_unreachable",
 		})
 	}
 
