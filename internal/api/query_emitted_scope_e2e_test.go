@@ -46,7 +46,7 @@ func TestEmittedScopeOutsideTheCheckedSetIsRefusedOnEveryEndpoint(t *testing.T) 
 				rbac := &countingRBAC{mockRBACChecker: mockRBACChecker{enabled: true, allowedDBs: map[string]bool{"db1": true}}}
 				h.rbacManager = rbac
 				if diverged {
-					h.queryCache.SetWithMetadata(h.queryTransformCacheKey(tc.sql, ""), secretRead, []string{"db2\x00secret"})
+					h.queryCache.SetWithMetadata(h.queryTransformCacheKey(context.Background(), tc.sql, ""), secretRead, []string{"db2\x00secret"})
 				}
 				app := fiber.New()
 				app.Use(tokenMiddleware(1, "reader"))

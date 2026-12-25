@@ -22,6 +22,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/basekick-labs/arc/internal/arcxrouter"
 	"github.com/basekick-labs/arc/internal/metrics"
+	"github.com/basekick-labs/arc/internal/pruning"
 	"github.com/gofiber/fiber/v2"
 	"github.com/rs/zerolog"
 )
@@ -39,6 +40,13 @@ func arcxMode() arcxrouter.Mode {
 		arcxModeVal = arcxrouter.ParseMode(raw)
 	})
 	return arcxModeVal
+}
+
+// queryNowOf is the instant the request's transform read now() at
+// (pruning.WithQueryNow), or zero, with which the router routes no now().
+func queryNowOf(ctx context.Context) time.Time {
+	t, _ := pruning.QueryNow(ctx)
+	return t
 }
 
 // tryArcxRouter is the handleQuery hook. It decides eligibility on the RAW user
@@ -75,6 +83,7 @@ func (h *QueryHandler) tryArcxRouter(
 		Metrics:      arcxMetrics{logger: h.logger},
 		Mode:         mode,
 		ConvertedSQL: convertedSQL,
+		Now:          queryNowOf(ctx),
 		IsAnchorFor:  h.fieldSchema.IsLocalAnchorFor,
 		// Capture the per-request governance cap, timeout ctx/cancel, and registry
 		// callbacks in the streamer closure so the arcx serve path enforces the SAME
@@ -136,6 +145,7 @@ func (h *QueryHandler) tryArcxRouterArrow(
 		Metrics:      arcxMetrics{logger: h.logger},
 		Mode:         mode,
 		ConvertedSQL: convertedSQL,
+		Now:          queryNowOf(execCtx),
 		IsAnchorFor:  h.fieldSchema.IsLocalAnchorFor,
 		AllowedDirs:  h.db.AllowedDirectories(),
 	}
@@ -449,11 +459,11 @@ func (m arcxMetrics) ArcxLatency(engine, shape string, micros int64) {
 //
 // Emits NO query text anywhere — reason is a compile-time constant, tokens an
 // integer. `off` keeps its zero-cost kill-switch meaning: no census either.
-func (h *QueryHandler) recordArcxShapeCensus(rawSQL, headerDB string) {
+func (h *QueryHandler) recordArcxShapeCensus(rawSQL, headerDB string, now time.Time) {
 	if arcxMode() == arcxrouter.ModeOff {
 		return
 	}
-	reason, tokens := arcxrouter.CensusClassify(rawSQL, headerDB)
+	reason, tokens := arcxrouter.CensusClassifyAt(rawSQL, headerDB, now)
 	metrics.Get().IncArcxShapeCensus(reason)
 	h.logger.Debug().Str("reason", reason).Int("tokens", tokens).Msg("arcx census")
 }

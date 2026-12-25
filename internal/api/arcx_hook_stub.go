@@ -45,4 +45,4 @@ func (h *QueryHandler) tryArcxRouterArrow(
 // recordArcxShapeCensus is a no-op in the stub build. Deliberately EMPTY — a
 // stub that counted would newly link the recognizer into stock Arc, undoing
 // the zero-arcx-symbols property the stubs exist to preserve.
-func (h *QueryHandler) recordArcxShapeCensus(rawSQL, headerDB string) {}
+func (h *QueryHandler) recordArcxShapeCensus(rawSQL, headerDB string, now time.Time) {}
