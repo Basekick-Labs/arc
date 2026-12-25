@@ -60,3 +60,21 @@ func TestPinnedInstantDrivesRangeAndCacheKey(t *testing.T) {
 		t.Errorf("cache keys: %s %s %s", k1, k2, k3)
 	}
 }
+
+// An end exactly on an hour lists the hours before it; an end a microsecond
+// later lists that hour too. Their cache keys differ, or the first list would
+// answer the second query without the hour.
+func TestCacheEpochEndOnTheHour(t *testing.T) {
+	p := NewPartitionPruner(zerolog.Nop())
+	p.SetClock(func() time.Time { return time.Date(2026, 3, 31, 11, 30, 0, 0, time.UTC) })
+	const q = "SELECT * FROM cpu WHERE time >= '2026-03-31T05:00:00Z' AND time < now() - INTERVAL '1 hour'"
+	onHour := WithQueryNow(context.Background(), time.Date(2026, 3, 31, 11, 0, 0, 0, time.UTC))
+	past := WithQueryNow(context.Background(), time.Date(2026, 3, 31, 11, 0, 0, 1000, time.UTC))
+	if p.CacheEpochCtx(onHour, q) == p.CacheEpochCtx(past, q) {
+		t.Fatal("an end on 10:00 (hours to 09) and one past it (hours to 10) share a key")
+	}
+	later := WithQueryNow(context.Background(), time.Date(2026, 3, 31, 11, 59, 0, 0, time.UTC))
+	if p.CacheEpochCtx(past, q) != p.CacheEpochCtx(later, q) {
+		t.Fatal("two ends inside hour 10 list the same hours and share a key")
+	}
+}

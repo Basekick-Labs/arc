@@ -80,14 +80,18 @@ func (p *PartitionPruner) CacheEpochCtx(ctx context.Context, sql string) string 
 	return p.epochFor(ExtractTimeRangeAt(sql, nowFor(ctx)))
 }
 
-// epochFor is CacheEpoch for an already extracted range.
+// epochFor is CacheEpoch for an already extracted range: the first and the
+// last hour GeneratePartitionPaths lists for it. The end is exclusive, so the
+// last hour is the one just before End: an End exactly on an hour lists the
+// hour before it only, and must not share a key with an End a microsecond
+// later, which lists that hour too (a pin on the hour makes that end exact).
 func (p *PartitionPruner) epochFor(tr *TimeRange) string {
 	if tr == nil {
 		return strconv.FormatInt(p.liveEpoch(), 10)
 	}
 	return strconv.FormatInt(p.liveEpoch(), 10) + ":" +
 		strconv.FormatInt(tr.Start.Truncate(time.Hour).Unix(), 10) + ":" +
-		strconv.FormatInt(tr.End.Truncate(time.Hour).Unix(), 10)
+		strconv.FormatInt(tr.End.Add(-time.Nanosecond).Truncate(time.Hour).Unix(), 10)
 }
 
 // relativeTimeWord finds the forms a range can be relative to now with.
