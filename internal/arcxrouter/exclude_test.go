@@ -14,9 +14,11 @@ import (
 	"github.com/rs/zerolog"
 )
 
-// The engine lists the measurement itself; a file Deps.Exclude names (one
-// side of an open compaction) is not in the list it is handed.
-func TestBuildEngineSQLLeavesOutExcludedFiles(t *testing.T) {
+// tier-guard: the router's own open-compaction snapshot removing a file means the
+// rewrite (its own, earlier snapshot) and the engine need not read the same side of
+// the compaction, so the query is not planned. engineQueryEntries' filtering itself is
+// pinned in engine_paths_exclude_test.
+func TestOpenCompactionExclusionIsNotPlanned(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "db", "m", "2026", "10", "20", "10")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -40,12 +42,15 @@ func TestBuildEngineSQLLeavesOutExcludedFiles(t *testing.T) {
 		}}
 	d := Decision{Eligible: true, Shape: ShapeCountStar,
 		Ctx: arcxengine.Context{Database: "db", Measurement: "m", TimeColumn: "time", AllowedDirs: []string{root + "/"}}}
-	sql, ok := deps.buildEngineSQL(context.Background(), d)
-	if !ok {
-		t.Fatal("buildEngineSQL declined")
+	deps = withLocalRead(t, deps, "db", "m")
+	if sql, ok := deps.buildEngineSQL(context.Background(), d); ok {
+		t.Fatalf("an exclusion must not plan: %s", sql)
 	}
-	if strings.Contains(sql, "in.parquet") || !strings.Contains(sql, "out_b1_compacted.parquet") {
-		t.Fatalf("engine SQL %q: want the output only", sql)
+	// No exclusion: the same read plans, both files listed.
+	deps.Exclude = nil
+	sql, ok := deps.buildEngineSQL(context.Background(), d)
+	if !ok || !strings.Contains(sql, "in.parquet") || !strings.Contains(sql, "out_b1_compacted.parquet") {
+		t.Fatalf("engine SQL %q (ok=%v)", sql, ok)
 	}
 }
 
@@ -53,7 +58,9 @@ func TestBuildEngineSQLLeavesOutExcludedFiles(t *testing.T) {
 // once its output is in storage, so a listing taken after holds the output.
 // Here the output lands at the moment the exclusions are taken; the other
 // order would list without it and still leave the input out: neither side.
-func TestBuildEngineSQLExcludesBeforeListing(t *testing.T) {
+// An exclusion snapshotted while the compaction's output lands is still an exclusion:
+// not planned.
+func TestOpenCompactionExclusionBeforeListingIsNotPlanned(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "db", "m", "2026", "10", "20", "10")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -71,8 +78,8 @@ func TestBuildEngineSQLExcludesBeforeListing(t *testing.T) {
 		}}
 	d := Decision{Eligible: true, Shape: ShapeCountStar,
 		Ctx: arcxengine.Context{Database: "db", Measurement: "m", TimeColumn: "time", AllowedDirs: []string{root + "/"}}}
-	sql, ok := deps.buildEngineSQL(context.Background(), d)
-	if !ok || !strings.Contains(sql, "out_b1_compacted.parquet") {
-		t.Fatalf("engine SQL %q (ok=%v): the output that landed with the exclusions is not read", sql, ok)
+	deps = withLocalRead(t, deps, "db", "m")
+	if sql, ok := deps.buildEngineSQL(context.Background(), d); ok {
+		t.Fatalf("an exclusion must not plan: %s", sql)
 	}
 }

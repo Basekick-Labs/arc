@@ -246,7 +246,7 @@ func TestVerifyTopNTie(t *testing.T) {
 		'C','C','C','C','C','C','C','C','C','D','D','D','D','D']) AS h)) TO '` + filepath.Join(dir, "a.parquet") + `' (FORMAT parquet)`); err != nil {
 		t.Fatal(err)
 	}
-	deps := newLocalDeps(t, base)
+	deps := withLocalRead(t, newLocalDeps(t, base), "prod", "cpu")
 	deps.DB = db
 	d := Decision{
 		Eligible:  true,
@@ -415,7 +415,7 @@ func TestVerifyTopNTieOffsetFloatKey(t *testing.T) {
 		TO '` + filepath.Join(dir, "a.parquet") + `' (FORMAT parquet)`); err != nil {
 		t.Fatal(err)
 	}
-	deps := newLocalDeps(t, base)
+	deps := withLocalRead(t, newLocalDeps(t, base), "prod", "cpu")
 	deps.DB = db
 	d := Decision{
 		Eligible:  true,
@@ -515,7 +515,7 @@ func TestVerifyTopNTieFullRowCap(t *testing.T) {
 		FROM range(` + itoa(fullVerifyMaxRows+1) + `) r(i)) TO '` + filepath.Join(dir, "a.parquet") + `' (FORMAT parquet)`); err != nil {
 		t.Fatal(err)
 	}
-	deps := newLocalDeps(t, base)
+	deps := withLocalRead(t, newLocalDeps(t, base), "prod", "cpu")
 	deps.DB = db
 	d := Decision{
 		Eligible:  true,

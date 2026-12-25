@@ -1,0 +1,132 @@
+//go:build cgo && arcx_engine
+
+package arcxrouter
+
+import (
+	"path/filepath"
+	"strings"
+)
+
+// The arcx engine reads only the measurement's LOCAL files, listed by the router.
+// DuckDB reads whatever the query rewriter put in its read_parquet calls: with tiering
+// that includes the cold tier's remote paths, and for a cold-only measurement it can be
+// the schema anchor alone while stale local files remain. Before planning, the router
+// proves from the SQL DuckDB runs (ConvertedSQL) that both engines read the same files
+// (tier-guard):
+//   - every path DuckDB reads is inside the measurement's local directory, the schema
+//     anchor excepted (no cold tier, no remote path);
+//   - at least one of them is a data file there (not an anchor-only read, whose engine
+//     listing would find files DuckDB deliberately leaves out);
+//   - no open-compaction exclusion is in play (the two sides snapshot it separately).
+// Phase 4 (object-store reads plus the tiering union) is what lifts this.
+
+// convertedReads returns, for every read_parquet call in sql outside string literals
+// and quoted identifiers, the paths of its FIRST argument: one quoted path or a list
+// of them. Options and the exclusion wrapper's NOT IN list are not read paths. ok is
+// false for any call it cannot parse.
+func convertedReads(sql string) (reads [][]string, ok bool) {
+	const call = "read_parquet"
+	for i := 0; i < len(sql); {
+		switch c := sql[i]; {
+		case c == '\'':
+			_, after, lok := leadingStringLiteral(sql[i:])
+			if !lok {
+				return nil, false
+			}
+			i = len(sql) - len(after)
+		case c == '"':
+			end := strings.IndexByte(sql[i+1:], '"')
+			if end < 0 {
+				return nil, false
+			}
+			i += end + 2
+		case len(sql)-i >= len(call) && strings.EqualFold(sql[i:i+len(call)], call) &&
+			(i == 0 || !isIdentByte(sql[i-1])):
+			rest := strings.TrimLeft(sql[i+len(call):], " \t\n")
+			if !strings.HasPrefix(rest, "(") {
+				i += len(call)
+				continue
+			}
+			paths, after, pok := readPathArg(rest[1:])
+			if !pok {
+				return nil, false
+			}
+			reads = append(reads, paths)
+			i = len(sql) - len(after)
+		default:
+			i++
+		}
+	}
+	return reads, true
+}
+
+// readPathArg parses a read_parquet first argument: 'path' or ['p1', 'p2', …].
+func readPathArg(s string) (paths []string, after string, ok bool) {
+	s = strings.TrimLeft(s, " \t\n")
+	if !strings.HasPrefix(s, "[") {
+		p, rest, ok := leadingStringLiteral(s)
+		if !ok {
+			return nil, "", false
+		}
+		return []string{p}, rest, true
+	}
+	s = s[1:]
+	for {
+		p, rest, ok := leadingStringLiteral(strings.TrimLeft(s, " \t\n"))
+		if !ok {
+			return nil, "", false
+		}
+		paths = append(paths, p)
+		rest = strings.TrimLeft(rest, " \t\n")
+		switch {
+		case strings.HasPrefix(rest, ","):
+			s = rest[1:]
+		case strings.HasPrefix(rest, "]"):
+			return paths, rest[1:], true
+		default:
+			return nil, "", false
+		}
+	}
+}
+
+func isIdentByte(b byte) bool {
+	return b == '_' || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
+}
+
+// tierGuard returns the reads of ConvertedSQL when the engine's local list can answer
+// for them, or why not. hotPrefix is the measurement's local directory in slash form
+// with its trailing slash; isAnchor recognises this measurement's schema anchor (nil:
+// none is).
+func tierGuard(sql, hotPrefix string, isAnchor func(string) bool) (reads [][]string, reason string) {
+	reads, ok := convertedReads(sql)
+	if !ok || len(reads) == 0 {
+		return nil, "the rewritten read does not parse"
+	}
+	// api.openCompactionFileColumn: the exclusion wrapper's file-name column.
+	if strings.Contains(sql, "__arc_file") {
+		return nil, "the read excludes open-compaction files"
+	}
+	local := 0
+	for _, r := range reads {
+		for _, p := range r {
+			if isAnchor != nil && isAnchor(p) {
+				continue
+			}
+			if !strings.HasPrefix(filepath.ToSlash(p), hotPrefix) {
+				return nil, "the read covers files outside the measurement's local directory (cold tier or remote)"
+			}
+			local++
+		}
+	}
+	if local == 0 {
+		return nil, "the read lists no local data file (cold-only, or a proven-empty range)"
+	}
+	return reads, ""
+}
+
+// TierGuardReason is tierGuard's verdict on ConvertedSQL ("" = the engine's local list
+// answers for the read), for the api package's tests, which drive Arc's real rewriter.
+func TierGuardReason(convertedSQL, hotPrefix string, isAnchor func(string) bool) string {
+	_, reason := tierGuard(convertedSQL, hotPrefix, isAnchor)
+	return reason
+}

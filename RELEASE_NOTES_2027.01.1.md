@@ -2,6 +2,19 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Fix: arcx is not used for reads that touch the cold tier ([#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR))
+
+**Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode, and tiering on. Stock builds have no arcx engine and are unchanged.
+
+- **The bug.** The arcx engine reads only a measurement's local files, but with tiering on, DuckDB's read also lists the cold tier's files. In `serve` mode arcx answered from the local files alone, so rows in the cold tier were silently missing. In `shadow` mode the result was a mismatch.
+  - A measurement whose rows are all cold, but which still had stale local files, was answered from those local files. DuckDB deliberately leaves them out.
+- **The fix.** The router now plans an arcx query only when the read DuckDB runs consists of the measurement's own local files (plus its schema anchor). Everything else goes to DuckDB, with the reason logged at debug level (`arcx: not planned`):
+  - a read reaching the cold tier, or any remote path;
+  - a read that lists no local data file (a cold-only measurement, or a range proven empty);
+  - a read during an open compaction.
+- **What still uses arcx on a tiered measurement:** a time range that only touches local (hot) data. In that case both engines read the same files.
+- arcx will answer cold-tier reads once the engine reads object storage.
+
 ## New: the router sends `SELECT *` scans to the arcx engine ([#2119](https://github.com/Basekick-Labs/arc/pull/2119))
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
