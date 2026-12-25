@@ -419,6 +419,9 @@ func (m arcxMetrics) ArcxShadowOracleError(shape string) {
 	metrics.Get().IncArcxShadowOutcome(metrics.ShadowOracleError)
 	m.logger.Warn().Str("shape", shape).Msg("arcx shadow: oracle error metric")
 }
+func (m arcxMetrics) ArcxShadowErrorAgree(shape string) {
+	metrics.Get().IncArcxShadowOutcome(metrics.ShadowErrorAgree)
+}
 func (m arcxMetrics) ArcxShadowPanic(shape string) {
 	metrics.Get().IncArcxShadowOutcome(metrics.ShadowPanic)
 	m.logger.Error().Str("shape", shape).Msg("arcx shadow: recovered panic metric")

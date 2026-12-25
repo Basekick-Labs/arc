@@ -135,6 +135,10 @@ type Metrics interface {
 	// ArcxShadowOracleError: the DuckDB oracle failed. Says nothing about arcx,
 	// but must be counted or the outcome buckets no longer sum to attempts.
 	ArcxShadowOracleError(shape string)
+	// ArcxShadowErrorAgree: arcx raised an error and DuckDB, re-running the user's
+	// query, raised one of the same DuckDB error class (shadowEngineError). An error
+	// was the answer; neither the engine-error alarm nor an oracle failure.
+	ArcxShadowErrorAgree(shape string)
 	// ArcxShadowPanic: a shadow goroutine panicked and was recovered.
 	ArcxShadowPanic(shape string)
 	// ArcxShadowSkipped: a shadow sample was deliberately not taken (at the concurrency
@@ -1307,30 +1311,40 @@ func (h Deps) runShadow(ctx context.Context, d Decision, engineSQL string) {
 const errorAgreeTimeout = 60 * time.Second
 
 // shadowEngineError files a shadow run whose ENGINE failed (not a decline). An error
-// is a legitimate answer when DuckDB raises one for the same query: arcX ex-1 raises
-// a typed overflow error exactly where DuckDB does ("Overflow in addition of INT16"
-// for `SMALLINT + 1` at 32767; `MIN // -1`), and an integer sum past BIGINT errors on
-// both sides of Arc's int64 contract (hs-1). So run the user's query on DuckDB:
-// if it errors too, the two agree and the run is filed as oracle_error (it compared
-// nothing, and says nothing against arcx); if DuckDB answers — or the re-run could
-// not finish — the arcx error stands and alarms as before. Messages are not compared:
-// the two engines word the same error differently, and DuckDB's can quote values.
+// is a legitimate answer when DuckDB raises the same one: arcX ex-1 raises DuckDB's
+// typed overflow error at the same point and with the same text ("Out of Range Error:
+// Overflow in addition of INT16 (32767 + 1)!" for `SMALLINT + 1`; `INT_MIN - 1`; a
+// GROUPED `sum(x + 1)`). So the user's query is re-run on DuckDB, and the pair counts
+// as error_agree only when both errors carry the same DuckDB error class (the text
+// before the first ':', e.g. `Out of Range Error`). An arcx overflow next to an
+// unrelated DuckDB failure (a missing file, memory, a closed pool, a compaction race)
+// is a different class and alarms as `error`, as does a DuckDB answer or a re-run
+// that could not finish. Only the class is compared: past it, DuckDB's text can quote
+// data values.
+//
+// Not covered (hs-1): an integer sum past BIGINT. arcx raises "integer sum overflows
+// BIGINT", which matches Arc's API contract — in serve mode Arc errors on both paths,
+// because its JSON/msgpack transcoder refuses a HUGEINT beyond int64. But this re-run
+// goes through database/sql, which returns DuckDB's raw HUGEINT without error, so in
+// shadow mode that query alarms as `error`. A policy question, not an engine fault.
 func (h Deps) shadowEngineError(ctx context.Context, d Decision, engineSQL string, engineErr error, msg string) {
-	if h.DB != nil && h.ConvertedSQL != "" && h.oracleErrors(ctx) {
-		h.Logger.Warn().Err(engineErr).Str("shape", d.Shape).
-			Msg("arcx shadow: arcx and DuckDB both raised an error for this query (agreement; DuckDB's message withheld)")
-		h.Metrics.ArcxShadowOracleError(d.Shape)
-		return
+	if h.DB != nil && h.ConvertedSQL != "" {
+		if duckErr := h.oracleError(ctx); duckErr != nil && sameErrorClass(engineErr, duckErr) {
+			h.Logger.Info().Err(engineErr).Str("shape", d.Shape).
+				Msg("arcx shadow: arcx and DuckDB raised the same class of error for this query (agreement; DuckDB's message withheld)")
+			h.Metrics.ArcxShadowErrorAgree(d.Shape)
+			return
+		}
 	}
 	h.Logger.Error().Err(engineErr).Str("shape", d.Shape).Str("sql", sqlutil.ForLog(engineSQL)).Msg(msg)
 	h.Metrics.ArcxShadowError(d.Shape)
 }
 
-// oracleErrors runs the user's query on DuckDB to completion and reports whether
-// DuckDB itself raised an error. An error can surface at QueryContext or only while
+// oracleError runs the user's query on DuckDB to completion and returns the error
+// DuckDB itself raised, or nil. An error can surface at QueryContext or only while
 // rows stream (an overflow in a later chunk), so the result is drained. A timeout or
-// cancellation is not DuckDB raising: false, so the arcx error alarms.
-func (h Deps) oracleErrors(ctx context.Context) bool {
+// cancellation is not DuckDB raising: nil, so the arcx error alarms.
+func (h Deps) oracleError(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, errorAgreeTimeout)
 	defer cancel()
 	rows, err := h.DB.QueryContext(ctx, h.ConvertedSQL)
@@ -1342,7 +1356,29 @@ func (h Deps) oracleErrors(ctx context.Context) bool {
 			err = cerr
 		}
 	}
-	return err != nil && ctx.Err() == nil
+	if ctx.Err() != nil {
+		return nil
+	}
+	return err
+}
+
+// errorClass is a DuckDB error class: the text before the first ':' when it names
+// one (`Out of Range Error`, `IO Error`, `Binder Error`), after the arcx bridge's own
+// "arcx: " prefix. "" when the message carries none (arcx's own wording, such as the
+// BIGINT-sum error), which agrees with nothing.
+func errorClass(msg string) string {
+	msg = strings.TrimPrefix(msg, "arcx: ")
+	class, _, ok := strings.Cut(msg, ":")
+	if !ok || !strings.HasSuffix(class, " Error") || strings.ContainsAny(class, "\n(") {
+		return ""
+	}
+	return class
+}
+
+// sameErrorClass: do the engine's and DuckDB's errors carry the same DuckDB class?
+func sameErrorClass(engineErr, duckErr error) bool {
+	c := errorClass(engineErr.Error())
+	return c != "" && c == errorClass(duckErr.Error())
 }
 
 // columnNameDiff compares DuckDB's result column names with arcx's ("" = same;

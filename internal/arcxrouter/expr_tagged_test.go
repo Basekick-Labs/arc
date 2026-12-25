@@ -276,6 +276,9 @@ func (r *shadowRecorder) ArcxShadowError(string)    { r.got = append(r.got, metr
 func (r *shadowRecorder) ArcxShadowOracleError(string) {
 	r.got = append(r.got, metrics.ShadowOracleError)
 }
+func (r *shadowRecorder) ArcxShadowErrorAgree(string) {
+	r.got = append(r.got, metrics.ShadowErrorAgree)
+}
 func (r *shadowRecorder) ArcxShadowDeclined(string) { r.got = append(r.got, metrics.ShadowDeclined) }
 func (r *shadowRecorder) ArcxShadowTieDivergence(string) {
 	r.got = append(r.got, metrics.ShadowTieDiff)
@@ -285,9 +288,11 @@ func (r *shadowRecorder) ArcxLatency(string, string, int64)  {}
 
 // An overflow is an ERROR on both engines (arcx raises DuckDB's typed error at the
 // same point: `ClientIP - 1` at INT32's floor; a GROUPED `sum(x + 1)` at SMALLINT's
-// ceiling, where DuckDB's sum rewrite does not apply). The shadow files that as
-// agreement (oracle_error), never the engine-error or mismatch alarm — and still
-// alarms when DuckDB answers what arcx refused.
+// ceiling, where DuckDB's sum rewrite does not apply). The shadow files a pair of the
+// SAME DuckDB error class as error_agree, never the engine-error or mismatch alarm.
+// It still alarms (`error`) when DuckDB fails for an unrelated reason (a different
+// class: a missing file), when DuckDB answers what arcx refused, and — hs-1 — for a
+// BIGINT sum past int64, whose raw HUGEINT the database/sql re-run returns fine.
 func TestEx1OverflowErrorAgreement(t *testing.T) {
 	db, err := sql.Open("duckdb", "")
 	if err != nil {
@@ -303,7 +308,8 @@ func TestEx1OverflowErrorAgreement(t *testing.T) {
 	if _, err := db.Exec(`COPY (SELECT TIMESTAMPTZ '2026-02-03 10:00:00+00' + to_seconds(r) AS time,
 		(CASE WHEN r = 3 THEN -2147483648 ELSE r END)::INTEGER AS ClientIP,
 		(CASE WHEN r = 5 THEN 32767 ELSE r END)::SMALLINT AS ResolutionWidth,
-		(r % 3)::INTEGER AS CounterID
+		(r % 3)::INTEGER AS CounterID,
+		(9223372036854775000 + r)::BIGINT AS Big
 		FROM range(100) t(r)) TO '` + file + `' (FORMAT parquet)`); err != nil {
 		t.Fatal(err)
 	}
@@ -314,10 +320,15 @@ func TestEx1OverflowErrorAgreement(t *testing.T) {
 	for _, c := range []struct {
 		q, oracle, want string
 	}{
-		{"SELECT ClientIP, ClientIP - 1, COUNT(*) AS c FROM hits GROUP BY ClientIP, ClientIP - 1", "", metrics.ShadowOracleError},
-		{"SELECT CounterID, SUM(ResolutionWidth + 1) FROM hits GROUP BY CounterID", "", metrics.ShadowOracleError},
+		{"SELECT ClientIP, ClientIP - 1, COUNT(*) AS c FROM hits GROUP BY ClientIP, ClientIP - 1", "", metrics.ShadowErrorAgree},
+		{"SELECT CounterID, SUM(ResolutionWidth + 1) FROM hits GROUP BY CounterID", "", metrics.ShadowErrorAgree},
+		// DuckDB fails for an unrelated reason (IO Error vs Out of Range Error).
+		{"SELECT ClientIP, ClientIP - 1, COUNT(*) AS c FROM hits GROUP BY ClientIP, ClientIP - 1", "SELECT * FROM read_parquet('" + filepath.Join(base, "missing.parquet") + "')", metrics.ShadowError},
 		// DuckDB answers (a stand-in oracle query): arcx's error stands.
 		{"SELECT ClientIP, ClientIP - 1, COUNT(*) AS c FROM hits GROUP BY ClientIP, ClientIP - 1", "SELECT 1", metrics.ShadowError},
+		// hs-1: arcx's "integer sum overflows BIGINT" (Arc's int64 contract) has no
+		// DuckDB class, and database/sql reads DuckDB's HUGEINT without error.
+		{"SELECT SUM(Big) FROM hits", "", metrics.ShadowError},
 		// The ungrouped `sum(x + C)` is DuckDB's rewrite: no error anywhere.
 		{"SELECT SUM(ResolutionWidth + 1) FROM hits", "", metrics.ShadowMatch},
 	} {
@@ -339,6 +350,52 @@ func TestEx1OverflowErrorAgreement(t *testing.T) {
 		sd.runShadow(ctx, d, plan.sql)
 		if len(rec.got) != 1 || rec.got[0] != c.want {
 			t.Fatalf("%s: shadow outcomes %v, want [%s]", c.q, rec.got, c.want)
+		}
+	}
+}
+
+// The error class is the text before the first ':' when it names a DuckDB class,
+// after the arcx bridge's prefix; arcx's own wording carries none.
+func TestEx1ErrorClass(t *testing.T) {
+	for _, c := range []struct{ msg, want string }{
+		{"arcx: Out of Range Error: Overflow in addition of INT16 (32767 + 1)!", "Out of Range Error"},
+		{"Out of Range Error: Overflow in addition of INT16 (32767 + 1)!", "Out of Range Error"},
+		{"IO Error: No files found that match the pattern \"x\"", "IO Error"},
+		{"arcx: integer sum overflows BIGINT (DuckDB widens to HUGEINT; Arc's client contract is int64, which errors there too)", ""},
+		{"arcx: importing arrow stream: x: y", ""},
+		{"", ""},
+	} {
+		if got := errorClass(c.msg); got != c.want {
+			t.Fatalf("errorClass(%q) = %q, want %q", c.msg, got, c.want)
+		}
+	}
+}
+
+// A select alias that shadows a data column: DuckDB binds GROUP BY <name> to the
+// COLUMN, while the router emits GROUP BY by position, which would group by the
+// alias's expression (`SELECT 1 AS m … GROUP BY m` with a column m: one group instead
+// of one per m). The engine's bind refuses every such alias (bind.rs), the only guard;
+// this pins that it declines (a counted decline, never a served wrong answer).
+func TestEx1AliasShadowingAColumnDeclines(t *testing.T) {
+	deps, _ := ex1Fixture(t)
+	ctx := context.Background()
+	for _, q := range []string{
+		"SELECT 1 AS CounterID, COUNT(*) FROM hits GROUP BY CounterID",
+		"SELECT (EventTime // 60) % 60 AS EventTime, COUNT(*) FROM hits GROUP BY EventTime",
+		"SELECT URL AS Referer, COUNT(*) FROM hits GROUP BY Referer",
+		"SELECT CASE WHEN (SearchEngineID = 0) THEN Referer ELSE '' END AS url, COUNT(*) FROM hits GROUP BY url",
+	} {
+		d := Decide(q, "clickbench", deps)
+		if !d.Eligible {
+			t.Fatalf("the router cannot see columns, so this routes: %s", q)
+		}
+		plan, ok := deps.planEngine(ctx, d)
+		if !ok {
+			t.Fatalf("planEngine declined: %s", q)
+		}
+		_, err := arcxengine.QueryStream(plan.sql, d.Ctx)
+		if _, unsupported := err.(arcxengine.ErrUnsupported); !unsupported {
+			t.Fatalf("the engine must decline an alias that shadows a column (got %v):\n user %s\n engine %s", err, q, plan.sql)
 		}
 	}
 }

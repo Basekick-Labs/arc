@@ -1544,6 +1544,12 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 					return tagItems[j]
 				}
 			}
+			// A name DuckDB binds to a keyword or a value function (`null`, `true`,
+			// `current_user`) never reaches an expression key or its alias there — the
+			// filter ORDER BY applies (orderKeyRef). Tag keys keep their old resolution.
+			if !aliasRefBindable(kt.lower) {
+				return -1
+			}
 			for j, i := range exprItems {
 				if exprKeys[j].kind == exprCol && strings.EqualFold(kt.orig, exprKeys[j].col) {
 					return i

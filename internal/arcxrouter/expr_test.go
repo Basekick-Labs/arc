@@ -222,6 +222,12 @@ func TestEx1NearMissesDecline(t *testing.T) {
 		"SELECT x + 1 AS k, x - 1 AS K, count(*) FROM m GROUP BY 1, 2",
 		"SELECT URL AS Dst, count(*) AS URL FROM m GROUP BY 1",
 		"SELECT h AS k, x + 1 AS k, count(*) FROM m GROUP BY 1, 2",
+		// A key alias DuckDB binds to a keyword or a value function in GROUP BY, as in
+		// ORDER BY: never resolved to the alias.
+		"SELECT x + 1 AS null, count(*) FROM m GROUP BY null",
+		"SELECT x + 1 AS true, count(*) FROM m GROUP BY true",
+		"SELECT x + 1 AS current_user, count(*) FROM m GROUP BY current_user",
+		"SELECT URL AS user, count(*) FROM m GROUP BY user",
 		// HAVING on an expression key (the router resolves aggregates and tags only).
 		"SELECT x + 1 AS k, count(*) FROM m GROUP BY 1 HAVING k > 3",
 		"SELECT URL AS Dst, count(*) FROM m GROUP BY 1 HAVING URL = 'a'",

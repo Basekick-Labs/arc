@@ -33,10 +33,15 @@ The router now sends these forms to arcx (arcX ex-1). Until now they always ran 
 **Shadow mode:**
 - Computed keys take part in top-N tie verification and in the unordered-LIMIT membership check, by position and by value.
 - **Changed for every shape:** when arcx raises an error (not a decline), shadow re-runs the query on DuckDB.
-  - If DuckDB raises an error too, the run counts in `arcx_shadow.oracle_error` and logs at warn level (`arcx shadow: arcx and DuckDB both raised an error`, DuckDB's message withheld). Before, every arcx error counted in `arcx_shadow.error`.
-  - If DuckDB answers, the run counts in `arcx_shadow.error`, as before.
-- In `serve` mode, an arcx error still falls back to DuckDB. It is logged as an engine error and counted in `arcx_serve.error`, so a query DuckDB also rejects is counted there too.
+  - If DuckDB raises an error of the **same class**, the run counts in a new outcome, `arcx_shadow.error_agree`, and logs at info level (`arcx shadow: arcx and DuckDB raised the same class of error`, DuckDB's message withheld). The class is the text before the first `:`, such as `Out of Range Error`. arcx's overflow errors are word-for-word DuckDB's.
+  - If DuckDB fails for another reason (a different class, such as an `IO Error` for a missing file), answers, or the re-run times out after 60 seconds, the run counts in `arcx_shadow.error`, as before. Before this change, every arcx error counted there.
+  - `arcx_shadow.oracle_error` still means only that DuckDB's comparison query failed.
+- **An integer sum past BIGINT behaves differently in the two modes.** arcx raises `integer sum overflows BIGINT`.
+  - In `serve` mode the client gets an error on either path: Arc's JSON/msgpack output refuses a HUGEINT beyond int64 on the DuckDB path too.
+  - In `shadow` mode it counts in `arcx_shadow.error`. The re-run reads DuckDB's raw HUGEINT without error, and arcx's message carries no DuckDB class.
+- **The same overflow counts differently in serve and shadow.** In `serve` mode an arcx error falls back to DuckDB, logs as an engine error and counts in `arcx_serve.error`, even when DuckDB raises the same error. In shadow it counts in `arcx_shadow.error_agree`.
 - Known divergence: DuckDB 2.0 raises on `//` or `%` by zero where 1.5.6 and arcx return NULL. Against a 2.0 oracle, that counts in `arcx_shadow.oracle_error`, never as a mismatch.
+- **Census labels:** a query with `%` outside a string literal used to fail to lex and counted as `unlexable` in the decline census. `%` now lexes, so such a query gets a structural label (for example `group_by` or `none_ineligible`), and still goes to DuckDB unless it is the `(col // n) % m` key.
 
 ## New: metrics count why the router did not send a query to arcx (`arcx_plan`) ([#2123](https://github.com/Basekick-Labs/arc/pull/2123))
 
