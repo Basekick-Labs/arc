@@ -2,6 +2,26 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Fix: the arcx engine refuses a Parquet file whose footer describes impossible column chunks (arcX pg-1)
+
+**Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
+
+A Parquet footer says where each column's bytes are. arcx now checks those claims once per file, when it first reads the footer. If they are impossible, every query on the file returns an error that names the file and ends in "corrupt footer". Before, arcx tried to read the file anyway. Rejected:
+
+- column chunks that overlap each other or extend past the end of the file;
+- a negative page offset or chunk size;
+- an empty column chunk in a row group that has rows;
+- a Bloom filter that lies outside the file.
+
+**Why it errors instead of answering:**
+- A file like this only comes from a damaged or deliberately crafted writer. No file written by Arc, DuckDB, pyarrow, arrow-go, parquet-mr or parquet-rs was found to trip it, across about 21,600 files checked.
+- On such a file, both engines could return wrong rows without any warning. For example, a column whose footer points at another column's bytes reads that column's values.
+- A crafted footer could also make arcx allocate memory far beyond the file's size.
+
+**Change visible in `serve` mode:** a query on such a file now fails. DuckDB may return rows from the same file, often wrong ones. In `shadow` mode the pair is logged as an arcx error.
+
+**Also fixed:** old parquet-cpp files (before 1.5.0) that record a dictionary page offset of 0 to mean "no dictionary" are now read the way DuckDB reads them. Before, arcx returned an error on some queries over them.
+
 ## New: the arcx engine answers computed group keys and computed aggregate arguments (ClickBench Q19, Q28, Q30, Q35, Q36, Q40, Q43) ([#2124](https://github.com/Basekick-Labs/arc/pull/2124))
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
