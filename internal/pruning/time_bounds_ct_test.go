@@ -2,6 +2,7 @@ package pruning
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -67,5 +68,16 @@ func TestQueryFactsKeyTheCurrentTimestampFlag(t *testing.T) {
 	}
 	if _, _, h3 := p.facts(context.Background(), q); h3 != h2 {
 		t.Fatal("the hash without the flag changed")
+	}
+}
+
+// The transform cache key moves with a bare current_timestamp's hours, as
+// with now(): the pruning it keys may have read it as now().
+func TestCacheEpochReadsCurrentTimestampAsNow(t *testing.T) {
+	p := NewPartitionPruner(zerolog.Nop())
+	ct := p.CacheEpoch("SELECT * FROM cpu WHERE time < current_timestamp - INTERVAL '10 minutes'")
+	nw := p.CacheEpoch("SELECT * FROM cpu WHERE time < now() - INTERVAL '10 minutes'")
+	if ct != nw || !strings.Contains(ct, ":") {
+		t.Fatalf("epoch %q, want the now() epoch %q with the range's hours", ct, nw)
 	}
 }
