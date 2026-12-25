@@ -148,3 +148,24 @@ func TestExpandReadUnreadablePartition(t *testing.T) {
 		t.Fatalf("got %q", why)
 	}
 }
+
+// A glob character in the storage root: DuckDB reads `…/arc[1]/db/m/**/*.parquet` as a
+// pattern (both pins read the sibling `arc1`), the listing reads it literally.
+func TestExpandReadRefusesGlobCharactersInTheRoot(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "arc[1]")
+	if err := os.MkdirAll(filepath.Join(base, "db", "m"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(base, "db", "m", "a.parquet"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	local, err := storage.NewLocalBackend(base, zerolog.Nop())
+	if err != nil {
+		t.Skipf("backend refuses the root: %v", err)
+	}
+	hot := filepath.ToSlash(filepath.Join(base, "db", "m")) + "/"
+	keys, why, err := expandRead(context.Background(), local, "db/m/", hot, []string{hot + "**/*.parquet"})
+	if err != nil || !strings.Contains(why, "glob character") {
+		t.Fatalf("got %v %q %v", keys, why, err)
+	}
+}

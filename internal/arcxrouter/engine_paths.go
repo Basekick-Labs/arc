@@ -48,6 +48,12 @@ const globMeta = "*?[]{}\\"
 // same as a key ("db/m/").
 func expandRead(ctx context.Context, local *storage.LocalBackend, prefix, hotPrefix string, paths []string) (entries []string, refuse string, err error) {
 	basePath := local.GetBasePath()
+	// A glob character in the measurement's own directory (the storage root included:
+	// a relative local_path under such a working directory passes startup) makes DuckDB
+	// read it as a pattern, while the listing reads it literally (deep review LOW-1).
+	if strings.ContainsAny(hotPrefix, globMeta) {
+		return nil, "the measurement's directory holds a glob character, which DuckDB reads as a pattern", nil
+	}
 	seen := make(map[string]bool)
 	// Directories already proven symlink-free: a 30-day read shares its year, month
 	// and day directories across 720 partitions.
