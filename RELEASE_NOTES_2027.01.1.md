@@ -21,11 +21,23 @@ Other forms:
 - `current_localtimestamp` and `current_localtime` without parentheses are not time keywords in DuckDB (they are an error unless a column has that name). They are no longer replaced by the time.
 - `now()`, `current_timestamp()` and the other forms with parentheses are unchanged.
 
-**Refused instead of guessed.** When the WHERE uses one of these words, a DELETE is refused (`503`, retryable) if a file footer, the cold tier listing or the anchor cannot be read, and refused (`400`) with `allow_unreachable=true`, because files left unread could decide the meaning. Nodes that could not flush and files a node is missing already refuse the DELETE unless `allow_unreachable` is set. A column of that name with a nested type (`STRUCT`, `LIST`, …) is refused (`400`). To avoid all of this, write `now()` for the current time.
+To avoid any ambiguity, write `now()` for the current time; see the next entry for when such a DELETE is refused.
 
 **Not fixed retroactively:** a DELETE recorded before this release with the double-quoted form `"current_timestamp"` stored that text, and is replayed as it was stored.
 
 **Mixed versions:** during a rolling upgrade, a node on an older version that replays a DELETE recorded by this version leaves a file without the column as it is (it cannot read the new spelling there). Upgrade every node before relying on replay for such DELETEs.
+
+## Upgrade note (every build): a DELETE naming a bare time keyword is refused when Arc cannot read every column that could decide it ([#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR))
+
+**Who is affected:** DELETEs whose WHERE names `current_timestamp`, `current_date`, `current_time`, `localtimestamp` or `localtime` without parentheses (bare, double-quoted, or qualified by the measurement). Other DELETEs are unchanged.
+
+Such a DELETE now reads the measurement's columns first (previous entry). It is refused rather than guessed:
+
+- **`503`, retryable:** a file footer cannot be read (a corrupt or vanished file anywhere the DELETE reads columns from: the whole measurement when the field schema anchor is not known to be complete), the field schema anchor cannot be read, or the cold tier is enabled but cannot be listed. **Change:** with an unusable cold tier, such a DELETE used to run on hot storage and answer `207` naming cold storage; now it is refused, and a retry is refused too until the cold tier is usable again.
+- **`400`:** `allow_unreachable=true` is set (files left unread could hold the column), or a column of that name has a nested type (`STRUCT`, `LIST`, `MAP`, …).
+- Nodes that could not flush their buffered rows, and files a node is missing, refuse it as before (`503`); with `allow_unreachable` it is refused with `400` (above).
+
+Write `now()` for the current time to avoid all of these.
 
 ## Fix (every build): a query on a column named `current_timestamp` could skip partitions it needed ([#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR))
 
