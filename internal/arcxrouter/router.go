@@ -26,6 +26,7 @@ import (
 	"database/sql"
 	"errors"
 	sqlutil "github.com/basekick-labs/arc/internal/sql"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -1049,7 +1050,8 @@ func (h Deps) runShadow(ctx context.Context, d Decision, engineSQL string) {
 		if strings.HasPrefix(diff, "tiediff:") {
 			// res-2 / go-1: a top-N whose LIMIT or OFFSET cut falls inside a tie class. DuckDB
 			// picks among tied groups arbitrarily; arcx breaks ties by group key.
-			// Every row outside the cut's tie class matched.
+			// Grouped: every row outside the cut's tie class matched. Scan: the rows
+			// equal DuckDB's answer to the user's query with arcx's tie-break appended.
 			h.Logger.Warn().
 				Str("shape", d.Shape).
 				Str("diff", strings.TrimPrefix(diff, "tiediff:")).
@@ -1100,6 +1102,67 @@ func columnNameDiff(oracleCols []string, rec arrow.Record) string {
 		return "result column " + strconv.Itoa(i) + " name differs (names withheld)"
 	}
 	return ""
+}
+
+// scanTieVerifyTimeout bounds the st-1 tie re-run (the shadow context has no deadline).
+const scanTieVerifyTimeout = 60 * time.Second
+
+// trailingScanLimit is the routed scan's final `LIMIT n` — matchScan accepts only
+// `… ORDER BY … LIMIT n` at the very end, so it is where the tie-break splices in.
+var trailingScanLimit = regexp.MustCompile(`(?i)\s+LIMIT\s+\d+\s*;?\s*$`)
+
+// withScanTieBreak splices the engine's deterministic tie-break — every OUTPUT position
+// (a computed `length(x)` breaks ties on its value, as the engine does), ascending, NULLS
+// LAST — into the USER's query, just before its final LIMIT.
+func withScanTieBreak(userSQL string, ncols int) (string, bool) {
+	loc := trailingScanLimit.FindStringIndex(userSQL)
+	if loc == nil || ncols < 1 {
+		return "", false
+	}
+	var tb strings.Builder
+	for i := 1; i <= ncols; i++ {
+		tb.WriteString(", ")
+		tb.WriteString(strconv.Itoa(i))
+		tb.WriteString(" ASC NULLS LAST")
+	}
+	return userSQL[:loc[0]] + tb.String() + userSQL[loc[0]:], true
+}
+
+// verifyScanTie: arcX st-1. An ordered scan with a LIMIT whose rows differ from the user's
+// query: rows tied on the ORDER keys come back in an arbitrary order (and, at the cut, an
+// arbitrary subset) from DuckDB, while arcx breaks ties on every output column. Re-ask
+// DuckDB with the USER's query plus exactly that tie-break and require an EXACT in-order
+// match: then the difference was the legitimate tie choice (`tiediff`); anything else —
+// a wrong row even if tied with the boundary, or a router translation bug (a lost DESC, a
+// dropped predicate, an over-pruned file list) — is the mismatch alarm. Built from the
+// user's SQL, never from the engine SQL: a re-run that shares the engine's translation
+// would launder its bugs (deep review H1). The ORDER keys need not be selected (Q25);
+// under the total order duplicates are identical adjacent rows. A failed re-run is the
+// oracle-error path, as for the grouped verifier.
+func (h Deps) verifyScanTie(ctx context.Context, d Decision, rec arrow.Record) (string, error) {
+	sql, ok := withScanTieBreak(h.ConvertedSQL, len(d.Cols))
+	if !ok {
+		return skipPrefix + "could not build the scan tie verification query", nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, scanTieVerifyTimeout)
+	defer cancel()
+	rows, err := h.DB.QueryContext(ctx, sql)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	oracle, err := scanRowsFromRows(rows)
+	if err != nil {
+		return "", err
+	}
+	switch v := compareScanOrdered(rec, oracle); {
+	case v == "":
+		return "tiediff:scan rows tied on the ORDER BY keys came back in a different order or subset (verified against the tie-break; values withheld)", nil
+	case strings.HasPrefix(v, skipPrefix):
+		return v, nil
+	default:
+		return "scan tie verification: " + v, nil
+	}
 }
 
 // verifyTopNTie: the user's query (DuckDB's answer) kept a different member of
@@ -1219,6 +1282,20 @@ func (h Deps) compareToOracle(ctx context.Context, d Decision, rec arrow.Record)
 		oracle, err := scanRowsFromRows(rows)
 		if err != nil {
 			return "", err
+		}
+		if len(d.OrderBy) > 0 && d.Limit > 0 {
+			// arcX st-1: with a LIMIT the window is part of the answer — compare in order.
+			// Without one there is no cut: every tied row is present, so the multiset
+			// compare below stays the check (the engine does not tie-break there).
+			diff := compareScanOrdered(rec, oracle)
+			if diff == "" || strings.HasPrefix(diff, skipPrefix) {
+				return diff, nil
+			}
+			// A different row COUNT can never be a tie choice (review M3): alarm on it.
+			if strings.HasPrefix(diff, "row count:") {
+				return diff, nil
+			}
+			return h.verifyScanTie(ctx, d, rec)
 		}
 		return compareScan(rec, oracle), nil
 	}
