@@ -197,7 +197,7 @@ func TestBuildGroupedSQLComposite(t *testing.T) {
 		{func(d *Decision) { d.HasLimit, d.Limit = false, 0 }, "SELECT host, count(*) FROM read_parquet(['/p.parquet']) GROUP BY 1 ORDER BY 2 DESC NULLS LAST OFFSET 1000"},
 		{func(d *Decision) { d.Offset = 0 }, "SELECT host, count(*) FROM read_parquet(['/p.parquet']) GROUP BY 1 ORDER BY 2 DESC NULLS LAST LIMIT 10"},
 		{func(d *Decision) { d.tieBreakOracle = true }, "SELECT host, count(*) FROM read_parquet(['/p.parquet'], union_by_name=true) GROUP BY 1 ORDER BY 2 DESC NULLS LAST, 1 ASC NULLS LAST LIMIT 10 OFFSET 1000"},
-		{func(d *Decision) { d.tieBreakOracle, d.fullOracle = true, true }, "SELECT host, count(*) FROM read_parquet(['/p.parquet'], union_by_name=true) GROUP BY 1 ORDER BY 2 DESC NULLS LAST, 1 ASC NULLS LAST LIMIT 1000001"},
+		{func(d *Decision) { d.tieBreakOracle, d.fullOracle = true, true }, "SELECT host, count(*) FROM read_parquet(['/p.parquet'], union_by_name=true) GROUP BY 1 ORDER BY 2 DESC NULLS LAST, 1 ASC NULLS LAST LIMIT 200001"},
 	} {
 		d := og
 		c.mut(&d)

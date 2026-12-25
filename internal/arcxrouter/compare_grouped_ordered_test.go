@@ -497,3 +497,48 @@ func TestHeadCutSideZeroClause(t *testing.T) {
 		t.Fatalf("DuckDB rows outside the modelled order must skip, got %q", got)
 	}
 }
+
+// arcX go-1 review M2/M3: a full verification read past fullVerifyMaxRows is a size
+// skip (skipped_cap), never a verdict and never a host-failure skip.
+func TestVerifyTopNTieFullRowCap(t *testing.T) {
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	base := t.TempDir()
+	dir := filepath.Join(base, "prod", "cpu", "2026", "02", "03", "10")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`COPY (SELECT 'h' || i::VARCHAR AS host, 1.0 AS x, TIMESTAMPTZ '2026-02-03 10:00:00+00' AS time
+		FROM range(` + itoa(fullVerifyMaxRows+1) + `) r(i)) TO '` + filepath.Join(dir, "a.parquet") + `' (FORMAT parquet)`); err != nil {
+		t.Fatal(err)
+	}
+	deps := newLocalDeps(t, base)
+	deps.DB = db
+	d := Decision{
+		Eligible:  true,
+		Shape:     ShapeScanAggGrouped,
+		Ctx:       arcxengine.Context{Database: "prod", Measurement: "cpu", TimeColumn: "time"},
+		AggItems:  []string{"host", "avg(x)"},
+		GroupKey:  "host",
+		OrderKeys: []OrderKey{{Pos: 2, Desc: true}},
+		HasLimit:  true,
+		Limit:     1,
+		Offset:    1,
+	}
+	hb := array.NewStringBuilder(memory.DefaultAllocator)
+	fb := array.NewFloat64Builder(memory.DefaultAllocator)
+	hb.Append("h1")
+	fb.Append(1)
+	schema := arrow.NewSchema([]arrow.Field{
+		{Name: "host", Type: arrow.BinaryTypes.String},
+		{Name: "avg(x)", Type: arrow.PrimitiveTypes.Float64},
+	}, nil)
+	rec := array.NewRecord(schema, []arrow.Array{hb.NewArray(), fb.NewArray()}, 1)
+	got, err := deps.verifyTopNTieFull(context.Background(), d, rec, []int{0}, "tiediff:x")
+	if err != nil || !strings.HasPrefix(got, skipCapPrefix) {
+		t.Fatalf("a full read past the cap must be a size skip: got (%q, %v)", got, err)
+	}
+}

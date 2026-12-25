@@ -165,8 +165,9 @@ type Decision struct {
 	// arcX go-1: grouped OFFSET (0 = none — DuckDB treats OFFSET 0 as absent). Emitted
 	// after LIMIT, also in the tie-break verification query, so both ask for one window.
 	Offset int64
-	// fullOracle (shadow only, with tieBreakOracle): drop LIMIT and OFFSET so the
-	// verification sees every group's DuckDB values (go-1 M-B, tolerant last key).
+	// fullOracle (shadow only, with tieBreakOracle): replace LIMIT and OFFSET with a
+	// row cap (fullVerifyMaxRows + 1) so the verification sees every group's DuckDB
+	// values (go-1 M-B, tolerant last key).
 	fullOracle bool
 	// tieBreakOracle (shadow only, never set by the recognizer): build the
 	// DuckDB verification query for a top-N tie at the cut — the engine SQL with
@@ -660,13 +661,13 @@ func buildGroupedSQL(d Decision, pathArray string) (string, bool) {
 		return "", false
 	}
 	if d.fullOracle {
-		// Only ever a tie-break verification read; capped one past the shadow row
+		// Only ever a tie-break verification read; capped one past its own row
 		// ceiling so an oversized result is detected (a skip), never streamed whole.
 		if !d.tieBreakOracle {
 			return "", false
 		}
 		b.WriteString(" LIMIT ")
-		b.WriteString(strconv.Itoa(ShadowMaxRows + 1))
+		b.WriteString(strconv.Itoa(fullVerifyMaxRows + 1))
 		return b.String(), true
 	}
 	if d.HasLimit {
@@ -1023,6 +1024,14 @@ func (h Deps) runShadow(ctx context.Context, d Decision, engineSQL string) {
 		// accepted residual risk: a real engine bug in those three never alarms
 		// here — the engine's exact-reference fixtures are the guard, and an
 		// oraclediff-rate spike (log message names the column) is the signal.
+		if strings.HasPrefix(diff, skipCapPrefix) {
+			// go-1: the full tie verification read would exceed its row cap — a skip
+			// for size, like the drain's truncation above, not a host failure.
+			h.Logger.Debug().Str("shape", d.Shape).Str("reason", strings.TrimPrefix(diff, skipCapPrefix)).
+				Msg("arcx shadow: skipped, tie verification exceeds its row cap")
+			h.Metrics.ArcxShadowSkipped(d.Shape, metrics.ShadowSkippedCap)
+			return
+		}
 		if strings.HasPrefix(diff, skipPrefix) {
 			// The comparator could not render the arcx side (host-side failure).
 			// Same reasoning as errShadowAssembly above: never the mismatch alarm.
@@ -1122,11 +1131,18 @@ func (h Deps) verifyTopNTie(ctx context.Context, d Decision, rec arrow.Record, k
 // (no deadline), and this query is the one whose size is not bounded by the window.
 const fullVerifyTimeout = 60 * time.Second
 
+// fullVerifyMaxRows caps the M-B full-result read well below ShadowMaxRows: the read is
+// held as []groupedRow (big.Int cells) in one of the two shadow slots for a LIMIT-sized
+// answer, so a million-group result would cost hundreds of MB for a 10-row compare.
+// Past it the verification is a skip_cap, not a verdict.
+const fullVerifyMaxRows = 200_000
+
 // verifyTopNTieFull: the strict pass could not check a near-tie on a tolerant last
 // key, so fetch DuckDB's whole ordered grouped result (tie-break, no LIMIT, no OFFSET,
-// capped at ShadowMaxRows) and check every arcx row against it (verifyWindowFull).
-// Runs only on that path; a query error or timeout returns as an error (the
-// oracle-error path), never a match or a verified tie.
+// capped at fullVerifyMaxRows) and check every arcx row against it (verifyWindowFull).
+// Runs only on that path. A query error or timeout returns as an error (the
+// oracle-error path), or as a skip if it hits while the file list is built; never
+// a match or a tie.
 func (h Deps) verifyTopNTieFull(ctx context.Context, d Decision, rec arrow.Record, keyCols []int, tieDiff string) (string, error) {
 	vd := d
 	vd.tieBreakOracle = true
@@ -1137,12 +1153,16 @@ func (h Deps) verifyTopNTieFull(ctx context.Context, d Decision, rec arrow.Recor
 	if skip != "" || err != nil {
 		return skip, err
 	}
-	if len(full) > ShadowMaxRows {
-		return skipPrefix + "full top-N tie verification exceeds the shadow row cap", nil
+	if len(full) > fullVerifyMaxRows {
+		return skipCapPrefix + "full top-N tie verification exceeds its row cap", nil
 	}
 	v := verifyWindowFull(rec, full, d.AggItems, keyCols, d.OrderKeys, d.HasLimit, d.Limit, d.Offset)
 	if v == "" {
-		return tieDiff + " (verified against DuckDB's full result)", nil
+		// Every arcx row is a DuckDB group with matching cells at a tied position.
+		// Inside an EXACT tie any members are a valid SQL answer, so a window shifted
+		// within one cannot be told apart here; the engine's differential tests pin
+		// the exact window. Hence "consistent with", not "verified".
+		return tieDiff + " (consistent with DuckDB's full result)", nil
 	}
 	return classifyVerify(v, tieDiff), nil
 }
