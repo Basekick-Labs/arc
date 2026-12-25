@@ -2,7 +2,7 @@
 
 > **Status:** Planned — January 2027 release.
 
-## New: metrics count why the router did not send a query to arcx (`arcx_plan`) ([#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR))
+## New: metrics count why the router did not send a query to arcx (`arcx_plan`) ([#2123](https://github.com/Basekick-Labs/arc/pull/2123))
 
 **Who is affected:** Arc built with the arcx engine with the router in `shadow` or `serve` mode. Stock builds report the new table as all zeros.
 
