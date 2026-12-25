@@ -21,12 +21,17 @@ func PinNow(t time.Time) time.Time { return t.UTC().Truncate(time.Microsecond) }
 // instant for all of them is what keeps a relative bound from falling into an
 // hour the file list was built without.
 //
-// The invariant the pin must keep: it is not earlier than any instant that
-// produced the file list the query reads. A later pin moves a relative lower
-// bound later, inside files already listed; an earlier one would move it
-// before the oldest listed hour, and rows there would be lost without either
-// engine noticing (both read the same list). The caller installs it once per
-// request, after any wait and before the SQL transform, from now.
+// The invariant: every bound the query's SQL and the router evaluate at the
+// pin lies inside the hours of the file list the query reads. A bound outside
+// them loses its rows without either engine noticing (both read the same
+// list). It holds because the list is built at the pin itself, or is a cached
+// list keyed by the first and last hour the pin's range lists (CacheEpochCtx;
+// the partition cache keys alike), and everything finer than an hour (the
+// file-time pass, the empty-range proof, the newest-partition answer) is never
+// cached. A cached list may come from an earlier or a later instant in the
+// same hours; that is safe for the hour granularity alone, so a cached
+// decision finer than an hour would break it. The caller installs the pin once
+// per request, after any wait and before the SQL transform, from now.
 func WithQueryNow(ctx context.Context, now time.Time) context.Context {
 	return context.WithValue(ctx, queryNowCtxKey{}, PinNow(now))
 }
