@@ -3,8 +3,11 @@
 package arcxrouter
 
 import (
+	"context"
 	"path/filepath"
 	"strings"
+
+	"github.com/basekick-labs/arc/internal/storage"
 )
 
 // The arcx engine reads only the measurement's LOCAL files, listed by the router.
@@ -148,4 +151,29 @@ func tierGuard(sql, hotPrefix string, isAnchor func(string) bool) (reads [][]str
 func TierGuardReason(convertedSQL, hotPrefix string, isAnchor func(string) bool) string {
 	_, reason := tierGuard(convertedSQL, hotPrefix, isAnchor)
 	return reason
+}
+
+// EngineFiles is the engine's file list for a ConvertedSQL (tierGuard, then
+// expandRead over its one read's data paths), or why the router would not plan, for
+// the api package's tests that drive Arc's real rewriter.
+func EngineFiles(ctx context.Context, local *storage.LocalBackend, database, measurement, convertedSQL string, isAnchor func(string) bool) (keys []string, reason string, err error) {
+	storagePath, err := storage.GetStoragePath(local, database, measurement)
+	if err != nil {
+		return nil, "", err
+	}
+	hotPrefix := filepath.ToSlash(strings.TrimSuffix(storagePath, "**/*.parquet"))
+	reads, reason := tierGuard(convertedSQL, hotPrefix, isAnchor)
+	if reason != "" {
+		return nil, reason, nil
+	}
+	if len(reads) != 1 {
+		return nil, "the rewritten SQL does not hold exactly one read_parquet", nil
+	}
+	var data []string
+	for _, p := range reads[0] {
+		if isAnchor == nil || !isAnchor(p) {
+			data = append(data, p)
+		}
+	}
+	return expandRead(ctx, local, database+"/"+measurement+"/", hotPrefix, data)
 }

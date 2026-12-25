@@ -2,6 +2,19 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Improved: the arcx engine reads exactly the files DuckDB's query reads, and dashboard queries plan much faster ([#2122](https://github.com/Basekick-Labs/arc/pull/2122))
+
+**Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
+
+- **Same files as DuckDB, by construction.** The router now builds the engine's file list from the paths in DuckDB's own query, instead of from a separate listing of its own. Both engines therefore read the same files.
+  - Before, a query with only a start time (`time > now() - INTERVAL …`, the usual dashboard shape), and any aggregate with a time range, made the engine list every file of the measurement.
+  - A file stored under the wrong hour could then be counted by arcx but not by DuckDB.
+- **Faster planning for dashboard queries.** A start-time-only query over the last day of a 30-day measurement now plans in about 0.5 ms instead of 13 ms, and the engine opens only that day's files. A 30-day ranged aggregate plans about 1 ms slower; a 30-day ranged scan plans slightly faster.
+- **A partition removed after the query was rewritten** (for example by compaction, with the rewritten query cached) now sends the query to DuckDB. DuckDB fails such a read and retries; before, arcx answered without that partition's rows.
+  - While compaction or retention is deleting files and a rewritten query is cached, such a query now gets DuckDB's retryable error, the same as queries DuckDB already answers in that window. Before, arcx answered from a fresh listing that could disagree with DuckDB.
+- A query whose rewritten read uses a path pattern the router does not recognise, or names a file twice, goes to DuckDB (logged at debug level, `arcx: not planned`). So does a storage directory whose path holds a glob character.
+- A column that none of the files in the query's time window carry now makes arcx hand the query to DuckDB. Before, arcx listed every file of the measurement and found the column elsewhere.
+
 ## Fix: arcx is not used when a measurement's files would be read differently by DuckDB ([#2121](https://github.com/Basekick-Labs/arc/pull/2121))
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.

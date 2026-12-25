@@ -190,7 +190,7 @@ func TestBuildEngineSQL_Agg_FilteredListsOnlyMatchingPartitions(t *testing.T) {
 	} {
 		touchParquet(t, base, rel)
 	}
-	deps := withPrunedRead(t, newLocalDeps(t, base), "prod", "cpu", "2026/02/03/10", "2026/02/03/11", "2026/02/03")
+	deps := withPrunedRead(t, newLocalDeps(t, base), "prod", "cpu", "2026/02/03/10", "2026/02/03/11")
 	d := Decision{
 		Eligible:  true,
 		Shape:     ShapeDateTruncCent,
