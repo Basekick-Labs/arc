@@ -2,7 +2,7 @@
 
 > **Status:** Planned — January 2027 release.
 
-## Fix (every build): DELETE could remove the wrong rows when a measurement has a column named like a SQL time keyword ([#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR))
+## Fix (every build): DELETE could remove the wrong rows when a measurement has a column named like a SQL time keyword ([#2129](https://github.com/Basekick-Labs/arc/pull/2129))
 
 **Who is affected:** every build, standalone and cluster, local, S3 and Azure storage, hot and cold tiers. Only measurements with a column named `current_timestamp`, `current_date`, `current_time`, `localtimestamp` or `localtime` (in any letter case), and only DELETEs whose WHERE names one of those words without parentheses.
 
@@ -27,7 +27,7 @@ Other forms:
 
 **Mixed versions (clusters with stream takeover):** a node on an older version would read the column spelling as not applying to a file without the column, and keep rows the other nodes delete. So a DELETE whose keyword is decided to be a column, and which would be recorded for replay, is refused (`409`, "upgrade all nodes first") until the cluster has turned on a one-way flag, which it does once every node has joined with this version. From then on a node running an older version is refused when it joins, including a node that was rolled back while it was down and rejoins after recovering its WAL. A keyword decided to be the time is recorded as a literal, which every version reads, and is not refused. **Once the flag is on, do not downgrade a node.** Arc refuses an older version that tries to join, but a node rolled back while it was down was never removed from the cluster: it can replay DELETE records with the old rules and keep rows the other nodes deleted.
 
-## Upgrade note (every build): a DELETE naming a bare time keyword is refused when Arc cannot read every column that could decide it ([#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR))
+## Upgrade note (every build): a DELETE naming a bare time keyword is refused when Arc cannot read every column that could decide it ([#2129](https://github.com/Basekick-Labs/arc/pull/2129))
 
 **Who is affected:** DELETEs whose WHERE names `current_timestamp`, `current_date`, `current_time`, `localtimestamp` or `localtime` without parentheses (bare, double-quoted, or qualified by the measurement). Other DELETEs are unchanged.
 
@@ -41,7 +41,7 @@ Such a DELETE now reads the footer of every file of the measurement, hot and col
 
 Write `now()` for the current time to avoid all of these.
 
-## Fix (every build): a query on a column named `current_timestamp` could skip partitions it needed ([#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR))
+## Fix (every build): a query on a column named `current_timestamp` could skip partitions it needed ([#2129](https://github.com/Basekick-Labs/arc/pull/2129))
 
 **Who is affected:** every build, queries whose WHERE compares `time` with a bare `current_timestamp` (with or without `± INTERVAL`). Wrong answers were possible only on a measurement with a column of that name; the change in pruning (below) applies to every such query.
 
