@@ -52,6 +52,7 @@ func TestCompareScalarTextAndFloat(t *testing.T) {
 		match  bool
 	}{
 		{"same text", strScalarRec(ptr("http://a")), scalarValue{isStr: true, s: "http://a"}, true},
+		{"different text, values withheld", strScalarRec(ptr("http://a")), scalarValue{isStr: true, s: "http://b"}, false},
 		{"text differs by case", strScalarRec(ptr("B")), scalarValue{isStr: true, s: "b"}, false},
 		{"empty string is a value", strScalarRec(ptr("")), scalarValue{isStr: true, s: ""}, true},
 		{"empty string vs NULL", strScalarRec(ptr("")), scalarValue{isNull: true}, false},
@@ -60,7 +61,7 @@ func TestCompareScalarTextAndFloat(t *testing.T) {
 		{"same float", floatScalarRec(ptr(1.5)), scalarValue{isFloat: true, f: 1.5}, true},
 		{"float differs", floatScalarRec(ptr(1.5)), scalarValue{isFloat: true, f: 2.5}, false},
 		{"NaN agrees with NaN", floatScalarRec(ptr(nan)), scalarValue{isFloat: true, f: nan}, true},
-		{"one-sided NaN", floatScalarRec(ptr(nan)), scalarValue{isFloat: true, f: 1}, false},
+		{"finite arcx vs NaN DuckDB", floatScalarRec(ptr(1.0)), scalarValue{isFloat: true, f: nan}, false},
 		{"-0 equals +0", floatScalarRec(ptr(math.Copysign(0, -1))), scalarValue{isFloat: true, f: 0}, true},
 		{"+inf", floatScalarRec(ptr(math.Inf(1))), scalarValue{isFloat: true, f: math.Inf(1)}, true},
 		{"-inf vs +inf", floatScalarRec(ptr(math.Inf(-1))), scalarValue{isFloat: true, f: math.Inf(1)}, false},
@@ -112,5 +113,23 @@ func TestScalarTextAndFloatMatchDuckDB(t *testing.T) {
 			t.Errorf("%s: %q", c.sql, diff)
 		}
 		c.rec.Release()
+	}
+}
+
+// arcx tm-1 (correctness review): DuckDB answers a bare float max on a single
+// stats-bearing file from NaN-free footer stats; arcx (and DuckDB's own scan) say NaN.
+// That is a recorded oracle difference — a WARN-class oraclediff, never the alarm.
+func TestCompareScalarFloatNaNVsStatsIsOracleDiff(t *testing.T) {
+	rec := floatScalarRec(ptr(math.NaN()))
+	defer rec.Release()
+	diff := compareScalar(rec, scalarValue{isFloat: true, f: 2.0})
+	if !strings.HasPrefix(diff, "oraclediff:") {
+		t.Fatalf("want oraclediff, got %q", diff)
+	}
+	if strings.Contains(diff, "2") {
+		t.Fatalf("the diff must withhold values, got %q", diff)
+	}
+	if got := (scalarValue{isStr: true, s: "secret"}).String(); strings.Contains(got, "secret") {
+		t.Fatalf("String must not print a value, got %q", got)
 	}
 }

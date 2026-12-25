@@ -223,20 +223,23 @@ type scalarValue struct {
 	f       float64
 }
 
+// String names the KIND only: a scalar may be tenant text, and shadow diagnostics never
+// carry values (a stray %v on a scalarValue must not leak one).
 func (s scalarValue) String() string {
 	switch {
 	case s.isNull:
 		return "NULL"
 	case s.isStr:
-		return fmt.Sprintf("%q", s.s)
+		return "text"
 	case s.isFloat:
-		return fmt.Sprintf("%g", s.f)
+		return "float"
 	}
-	return fmt.Sprintf("%d", s.v)
+	return "int"
 }
 
-// scalarFromArcx extracts the single cell from arcx's 1x1 result. Accepts Int64
-// (count(col), int min/max) or Timestamp (min/max(time)); NULL is honored.
+// scalarFromArcx extracts the single cell from arcx's 1x1 result: Int64 (count(col),
+// int min/max), a narrow int (ni-1), Timestamp (min/max(time)), Utf8 (tm-1 text
+// min/max) or Float64 (tm-1's bare float min/max); NULL is honored.
 func scalarFromArcx(rec arrow.Record) (scalarValue, error) {
 	if rec.NumCols() != 1 {
 		return scalarValue{}, fmt.Errorf("arcx scalar expected 1 col, got %d", rec.NumCols())
@@ -336,6 +339,13 @@ func compareScalar(rec arrow.Record, oracle scalarValue) string {
 	got, err := scalarFromArcx(rec)
 	if err != nil {
 		return skipPrefix + "arcx scalar decode error: " + err.Error()
+	}
+	// A float max where arcx says NaN and DuckDB a number: DuckDB answered a single
+	// stats-bearing file from Parquet stats, which EXCLUDE NaN, while its own scan
+	// (and arcx) order NaN largest. A recorded oracle difference (arcX tm-1), never
+	// the mismatch alarm.
+	if got.isFloat && oracle.isFloat && math.IsNaN(got.f) && !math.IsNaN(oracle.f) {
+		return "oraclediff:float min/max: arcx NaN vs DuckDB's NaN-free footer statistics (values withheld)"
 	}
 	if got.isNull != oracle.isNull || (!got.isNull && !scalarEqual(got, oracle)) {
 		// NO VALUES (see compareCanonical): report the divergence CLASS only.
