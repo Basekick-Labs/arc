@@ -5,6 +5,7 @@ package arcxrouter
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -78,7 +79,7 @@ func newStarFixture(t *testing.T, anchorUsage arrow.DataType) starFixture {
 	deps := newLocalDeps(t, base)
 	deps.DB = db
 	deps.AllowedDirs = []string{base + "/", up + "/"}
-	deps.IsAnchorPath = func(p string) bool { return strings.HasPrefix(p, anchorDir+"/") }
+	deps.IsAnchorFor = func(p, db, m string) bool { return p == anchor && db == "prod" && m == "cpu" }
 	return starFixture{deps: deps, anchor: anchor, files: []string{c, a, b}}
 }
 
@@ -164,7 +165,7 @@ func TestSelectStarWithoutAnchorNotPlanned(t *testing.T) {
 	if _, ok := deps.planEngine(context.Background(), d); ok {
 		t.Fatal("no anchor in the rewritten read: SELECT * must not plan")
 	}
-	deps.IsAnchorPath = nil
+	deps.IsAnchorFor = nil
 	deps.ConvertedSQL = f.converted("", true)
 	if _, ok := deps.planEngine(context.Background(), d); ok {
 		t.Fatal("no registry predicate: SELECT * must not plan")
@@ -240,5 +241,46 @@ func TestSelectStarNotPlannedDuringOpenCompaction(t *testing.T) {
 	}
 	if _, ok := deps.planEngine(context.Background(), Decide("SELECT host FROM cpu", "prod", deps)); !ok {
 		t.Fatal("a column list is unaffected")
+	}
+}
+
+// Another measurement's anchor is not this one's: the exact-path check refuses it.
+func TestSelectStarRefusesAnotherMeasurementsAnchor(t *testing.T) {
+	f := newStarFixture(t, arrow.PrimitiveTypes.Float64)
+	deps := f.deps
+	deps.ConvertedSQL = f.converted("", true)
+	deps.IsAnchorFor = func(p, db, m string) bool { return p == f.anchor && m == "mem" }
+	if _, ok := deps.planEngine(context.Background(), Decide("SELECT * FROM cpu", "prod", deps)); ok {
+		t.Fatal("an anchor that is not this measurement's must not plan")
+	}
+}
+
+// A `*` result can differ in WIDTH from DuckDB's. On zero rows the cell comparators
+// see nothing, so the width is compared first (deep review HIGH-1).
+func TestSelectStarWidthDifferenceAlarms(t *testing.T) {
+	f := newStarFixture(t, arrow.PrimitiveTypes.Float64)
+	rec, d, deps := f.run(t, "SELECT * FROM cpu WHERE host = 'nope'", " WHERE host = 'nope'")
+	deps.ConvertedSQL = "SELECT host, time, usage FROM read_parquet([" + quotePath(f.files[1]) + "]) WHERE host = 'nope'"
+	diff, err := deps.compareToOracle(context.Background(), d, rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(diff, "column count:") {
+		t.Fatalf("a zero-row width difference must alarm, got %q", diff)
+	}
+}
+
+// The DuckDB side is read only one row past arcx's count (deep review HIGH-2): more
+// already decides the row count, and a wide `*` would hold it all in memory.
+func TestSelectStarOracleReadBounded(t *testing.T) {
+	f := newStarFixture(t, arrow.PrimitiveTypes.Float64)
+	rec, d, deps := f.run(t, "SELECT * FROM cpu WHERE host = 'h1'", " WHERE host = 'h1'")
+	deps.ConvertedSQL = f.converted("", true) // every row
+	diff, err := deps.compareToOracle(context.Background(), d, rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := fmt.Sprintf("row count: arcx=%d duckdb>%d", rec.NumRows(), rec.NumRows()); diff != want {
+		t.Fatalf("got %q, want %q", diff, want)
 	}
 }

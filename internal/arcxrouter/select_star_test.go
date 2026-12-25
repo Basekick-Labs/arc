@@ -26,3 +26,13 @@ func mustTokens(t *testing.T, q string) []token {
 	}
 	return toks
 }
+
+func TestShadowRowCap(t *testing.T) {
+	for _, c := range []struct{ cols, want int }{
+		{0, ShadowMaxRows}, {1, ShadowMaxRows}, {5, ShadowMaxRows}, {10, ShadowMaxRows / 2}, {105, ShadowMaxCells / 105},
+	} {
+		if got := shadowRowCap(c.cols); got != c.want {
+			t.Errorf("cols=%d: got %d, want %d", c.cols, got, c.want)
+		}
+	}
+}

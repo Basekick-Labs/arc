@@ -53,7 +53,7 @@ func TestScanCellsDateAndDecimalMatchDuckDB2013(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := scanRowsFromRows(rows)
+		got, err := scanRowsFromRows(rows, 0)
 		rows.Close()
 		if err != nil {
 			t.Fatal(err)

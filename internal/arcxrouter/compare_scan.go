@@ -205,13 +205,19 @@ func arcxCell(col arrow.Array, row int) (string, error) {
 
 // scanRowsFromRows renders DuckDB's *sql.Rows to the same name-keyed form. It reads
 // column names from the result and dynamically Scans each row into []interface{}.
-func scanRowsFromRows(rows *sql.Rows) ([]scanRow, error) {
+func scanRowsFromRows(rows *sql.Rows, maxRows int) ([]scanRow, error) {
 	cols, err := rows.Columns()
 	if err != nil {
 		return nil, err
 	}
 	var out []scanRow
 	for rows.Next() {
+		// The caller compares against an arcx result of maxRows-1 rows: one more
+		// already decides "row count" and reading the rest only holds memory the
+		// shadow cap exists to bound (a wide `*`, sel-1). 0: no bound.
+		if maxRows > 0 && len(out) >= maxRows {
+			break
+		}
 		holders := make([]interface{}, len(cols))
 		for i := range holders {
 			holders[i] = new(interface{})

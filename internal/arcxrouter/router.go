@@ -25,6 +25,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	sqlutil "github.com/basekick-labs/arc/internal/sql"
 	"regexp"
 	"runtime"
@@ -55,10 +56,11 @@ type Deps struct {
 	Logger  zerolog.Logger
 	Metrics Metrics
 	Mode    Mode
-	// IsAnchorPath reports whether a path is one of this process's materialized
-	// schema anchors (fieldschema.Registry.IsLocalAnchorPath, which is nil-safe and
-	// false when the registry is off). nil only in tests: `SELECT *` is not served.
-	IsAnchorPath func(string) bool
+	// IsAnchorFor reports whether a path is exactly the schema anchor this process
+	// materializes for database/measurement (fieldschema.Registry.IsLocalAnchorFor,
+	// nil-safe; a disabled registry puts no anchor in the SQL to find). nil: `SELECT *`
+	// is not served.
+	IsAnchorFor func(path, database, measurement string) bool
 	// ConvertedSQL is the rewrite the caller already computed for this query
 	// (the oracle SQL for shadow compare). time_bucket and date_trunc arrive in
 	// it as epoch arithmetic, not as the functions; before #1352 that
@@ -368,7 +370,11 @@ func (h Deps) planEngine(ctx context.Context, d Decision) (enginePlan, bool) {
 	var anchor string
 	if star {
 		var reason string
-		if anchor, reason = starAnchor(h.ConvertedSQL, h.IsAnchorPath); reason != "" {
+		var isAnchor func(string) bool
+		if h.IsAnchorFor != nil {
+			isAnchor = func(p string) bool { return h.IsAnchorFor(p, d.Ctx.Database, d.Ctx.Measurement) }
+		}
+		if anchor, reason = starAnchor(h.ConvertedSQL, isAnchor); reason != "" {
 			h.logStarDecline(d, reason)
 			return enginePlan{}, false
 		}
@@ -1001,7 +1007,7 @@ func (h Deps) runShadow(ctx context.Context, d Decision, engineSQL string) {
 		h.Metrics.ArcxShadowError(d.Shape)
 		return
 	}
-	rec, err := drainReaderToRecord(reader, ShadowMaxRows)
+	rec, err := drainReaderToRecord(reader, shadowRowCap(len(reader.Schema().Fields())))
 	// KeepAlive: the reader (holding FFI-backed arcx buffers) must stay reachable until
 	// AFTER the drain reads the last batch, so an early collection is a use-after-free.
 	// Release afterwards: a drain stopped at ShadowMaxRows has not reached EOF, and the
@@ -1196,9 +1202,12 @@ func (h Deps) verifyScanTie(ctx context.Context, d Decision, rec arrow.Record) (
 		return "", err
 	}
 	defer rows.Close()
-	oracle, err := scanRowsFromRows(rows)
+	oracle, err := scanRowsFromRows(rows, int(rec.NumRows())+1)
 	if err != nil {
 		return "", err
+	}
+	if n := int(rec.NumRows()); len(oracle) > n {
+		return fmt.Sprintf("scan tie verification: row count: arcx=%d duckdb>%d", n, n), nil
 	}
 	switch v := compareScanOrdered(rec, oracle); {
 	case v == "":
@@ -1324,9 +1333,18 @@ func (h Deps) compareToOracle(ctx context.Context, d Decision, rec arrow.Record)
 	}
 
 	if d.Shape == ShapeScan {
-		oracle, err := scanRowsFromRows(rows)
+		// A `*` (sel-1) can differ in WIDTH, which columnNameDiff leaves to the cell
+		// comparators; they don't see it on a zero-row result, and the tie re-run would
+		// fail on an out-of-range ORDER term. Width first.
+		if cols, err := rows.Columns(); err == nil && len(cols) != int(rec.NumCols()) {
+			return fmt.Sprintf("column count: arcx=%d duckdb=%d", rec.NumCols(), len(cols)), nil
+		}
+		oracle, err := scanRowsFromRows(rows, int(rec.NumRows())+1)
 		if err != nil {
 			return "", err
+		}
+		if n := int(rec.NumRows()); len(oracle) > n {
+			return fmt.Sprintf("row count: arcx=%d duckdb>%d", n, n), nil
 		}
 		if len(d.OrderBy) > 0 && d.Limit > 0 {
 			// arcX st-1: with a LIMIT the window is part of the answer — compare in order.
