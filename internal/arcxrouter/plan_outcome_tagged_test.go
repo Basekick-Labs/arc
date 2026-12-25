@@ -42,6 +42,7 @@ func (*planRecorder) ArcxShadowTieDivergence(string)    {}
 func (*planRecorder) ArcxShadowError(string)            {}
 func (*planRecorder) ArcxServeOutcome(string, string)   {}
 func (*planRecorder) ArcxShadowOracleError(string)      {}
+func (*planRecorder) ArcxShadowErrorAgree(string)       {}
 func (*planRecorder) ArcxShadowPanic(string)            {}
 func (*planRecorder) ArcxShadowSkipped(string, string)  {}
 func (*planRecorder) ArcxShadowDeclined(string)         {}

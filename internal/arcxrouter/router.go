@@ -135,6 +135,10 @@ type Metrics interface {
 	// ArcxShadowOracleError: the DuckDB oracle failed. Says nothing about arcx,
 	// but must be counted or the outcome buckets no longer sum to attempts.
 	ArcxShadowOracleError(shape string)
+	// ArcxShadowErrorAgree: arcx raised an error and DuckDB, re-running the user's
+	// query, raised one of the same DuckDB error class (shadowEngineError). An error
+	// was the answer; neither the engine-error alarm nor an oracle failure.
+	ArcxShadowErrorAgree(shape string)
 	// ArcxShadowPanic: a shadow goroutine panicked and was recovered.
 	ArcxShadowPanic(shape string)
 	// ArcxShadowSkipped: a shadow sample was deliberately not taken (at the concurrency
@@ -623,14 +627,18 @@ func itemAlias(aliases []string, i int) string {
 // rather than emit unsafe SQL. The WHERE text was built by reserializeWhere (every
 // token re-validated, strings re-escaped), same as the scan's tree path.
 func buildScanAggSQL(d Decision, pathArray string) (string, bool) {
-	if len(d.AggItems) == 0 {
+	if len(d.AggItems) == 0 || len(d.AggItems) > maxScanAggItems {
 		return "", false
 	}
+	var exprArgs []scalarExpr
 	var b strings.Builder
 	b.WriteString("SELECT ")
 	for i, item := range d.AggItems {
 		if !isAggItem(item) {
 			return "", false
+		}
+		if e, ok := aggExprItem(item); ok {
+			exprArgs = append(exprArgs, e)
 		}
 		if i > 0 {
 			b.WriteString(", ")
@@ -641,6 +649,9 @@ func buildScanAggSQL(d Decision, pathArray string) (string, bool) {
 			return "", false
 		}
 		b.WriteString(as)
+	}
+	if !scanAggExprsOK(exprArgs) {
+		return "", false
 	}
 	b.WriteString(" FROM read_parquet(")
 	b.WriteString(pathArray)
@@ -702,17 +713,21 @@ func buildGroupedSQL(d Decision, pathArray string) (string, bool) {
 			}
 		}
 	}
-	if bucketText == "" && len(d.TagKeys) == 0 {
-		return "", false
-	}
+	// At least one key of any kind: checked after the item loop, which finds the
+	// ex-1 expression keys (Q43's only key is one).
 	if len(d.AggItems) < 2 && d.HavingHidden == 0 {
 		return "", false
 	}
-	sawBucket, sawAgg := false, false
+	sawBucket, sawAgg, countDistinct := false, false, false
 	sawTag := make([]bool, len(d.TagKeys))
+	// arcX ex-1: the expression keys (computed, or an aliased bare key) and the
+	// computed aggregate arguments, re-validated by re-parsing (expr.go).
+	var exprKeys, exprAggArgs []scalarExpr
 	// keyPositions, in select order, drives BOTH the engine's GROUP BY and the
 	// tie-oracle suffix below: the engine tie-breaks in its GROUP BY order, so the
-	// two must come from one list (mk-1 adversarial b).
+	// two must come from one list (mk-1 adversarial b). A computed key is in it like
+	// any other: the oracle's ORDER BY names it by position, so DuckDB breaks ties on
+	// the computed value (a CASE string by bytes), as arcx does.
 	keyPositions := []int{}
 	var b strings.Builder
 	b.WriteString("SELECT ")
@@ -722,16 +737,36 @@ func buildGroupedSQL(d Decision, pathArray string) (string, bool) {
 		switch {
 		case isAggItem(item):
 			sawAgg = true
-		case alias != "":
-			return "", false // res-1: aliases ride aggregate items only
-		case bucketText != "" && item == bucketText && !sawBucket:
+			countDistinct = countDistinct || strings.HasPrefix(item, "count(DISTINCT ")
+			if e, ok := aggExprItem(item); ok {
+				exprAggArgs = append(exprAggArgs, e)
+			}
+		case bucketText != "" && item == bucketText && !sawBucket && alias == "":
 			sawBucket = true
 			keyPositions = append(keyPositions, i+1)
-		case tag >= 0:
+		case tag >= 0 && alias == "":
 			sawTag[tag] = true
 			keyPositions = append(keyPositions, i+1)
 		default:
-			return "", false
+			// res-1 aliases ride aggregate items and, since ex-1, expression keys only.
+			e, ok := exprKeyItem(item, alias)
+			if !ok {
+				return "", false
+			}
+			for _, k := range exprKeys {
+				if sameExpr(k, e) {
+					return "", false // a repeated key: the engine declines it too
+				}
+			}
+			if e.kind == exprCol {
+				for _, k := range d.TagKeys {
+					if strings.EqualFold(k, e.col) {
+						return "", false
+					}
+				}
+			}
+			exprKeys = append(exprKeys, e)
+			keyPositions = append(keyPositions, i+1)
 		}
 		if i > 0 {
 			b.WriteString(", ")
@@ -751,6 +786,17 @@ func buildGroupedSQL(d Decision, pathArray string) (string, bool) {
 	for _, seen := range sawTag {
 		if !seen {
 			return "", false // every tag key must be projected exactly once
+		}
+	}
+	if len(keyPositions) == 0 {
+		return "", false
+	}
+	if len(exprKeys) > 0 || len(exprAggArgs) > 0 {
+		if bucketText != "" || len(keyPositions) > maxGroupKeys ||
+			len(d.TagKeys)+countColKeys(exprKeys) > maxTagKeys ||
+			!groupedExprsOK(exprKeys, exprAggArgs, countDistinct || havingCountDistinct(d.HavingText),
+				d.HavingText != "", len(d.TagKeys) > 0) {
+			return "", false
 		}
 	}
 	b.WriteString(" FROM read_parquet(")
@@ -878,6 +924,12 @@ func isAggItem(item string) bool {
 	}
 	inner := item[open+1 : len(item)-1]
 	fn := item[:open]
+	// arcX ex-1: a computed argument (`sum(col ± lit)`, `fn(strlen(col))`) re-parses,
+	// completely, to exactly itself (expr.go). Checked first: `count(strlen(x))` is
+	// not a column reference.
+	if _, ok := aggExprItem(item); ok {
+		return true
+	}
 	switch {
 	// `count` also takes a map subscript `m['k']` (map-2) and the cd-1 form
 	// `DISTINCT <col>` (exactly readCountDistinct's emission); every other unary
@@ -1128,10 +1180,7 @@ func (h Deps) runShadow(ctx context.Context, d Decision, engineSQL string) {
 			h.Metrics.ArcxShadowDeclined(d.Shape)
 			return
 		}
-		// Real engine error — alarm.
-		h.Logger.Error().Err(err).Str("shape", d.Shape).Str("sql", sqlutil.ForLog(engineSQL)).
-			Msg("arcx shadow: engine ERROR")
-		h.Metrics.ArcxShadowError(d.Shape)
+		h.shadowEngineError(ctx, d, engineSQL, err, "arcx shadow: engine ERROR")
 		return
 	}
 	rec, err := drainReaderToRecord(reader, shadowRowCap(len(reader.Schema().Fields())))
@@ -1162,9 +1211,7 @@ func (h Deps) runShadow(ctx context.Context, d Decision, engineSQL string) {
 		return
 	}
 	if err != nil {
-		h.Logger.Error().Err(err).Str("shape", d.Shape).Str("sql", sqlutil.ForLog(engineSQL)).
-			Msg("arcx shadow: stream drain ERROR")
-		h.Metrics.ArcxShadowError(d.Shape)
+		h.shadowEngineError(ctx, d, engineSQL, err, "arcx shadow: stream drain ERROR")
 		return
 	}
 	arcxMicros := time.Since(arcxStart).Microseconds()
@@ -1176,6 +1223,11 @@ func (h Deps) runShadow(ctx context.Context, d Decision, engineSQL string) {
 	oracleMicros := time.Since(oracleStart).Microseconds()
 	if err != nil {
 		// The oracle itself failed — can't compare. Log, don't alarm arcx for it.
+		// arcX ex-1: this is also where a known oracle divergence lands. `//` and `%`
+		// by zero are NULL on DuckDB 1.5.6 (Arc's oracle) and in arcx, but RAISE on
+		// DuckDB 2.0 by default; under a 2.0 oracle arcx's NULLs would meet a DuckDB
+		// error here — an oracle_error, never the mismatch alarm (the engine's
+		// tech-lead policy, answer over error: plan docs/2026-12-25-expressions.md).
 		h.Logger.Warn().Err(err).Str("shape", d.Shape).Msg("arcx shadow: oracle query failed; skipping compare")
 		h.Metrics.ArcxShadowOracleError(d.Shape)
 		return
@@ -1252,6 +1304,81 @@ func (h Deps) runShadow(ctx context.Context, d Decision, engineSQL string) {
 		return
 	}
 	h.Metrics.ArcxShadowMatch(d.Shape)
+}
+
+// errorAgreeTimeout bounds the DuckDB re-run that decides whether an arcx error is
+// one DuckDB raises too (the shadow context has no deadline).
+const errorAgreeTimeout = 60 * time.Second
+
+// shadowEngineError files a shadow run whose ENGINE failed (not a decline). An error
+// is a legitimate answer when DuckDB raises the same one: arcX ex-1 raises DuckDB's
+// typed overflow error at the same point and with the same text ("Out of Range Error:
+// Overflow in addition of INT16 (32767 + 1)!" for `SMALLINT + 1`; `INT_MIN - 1`; a
+// GROUPED `sum(x + 1)`). So the user's query is re-run on DuckDB, and the pair counts
+// as error_agree only when both errors carry the same DuckDB error class (the text
+// before the first ':', e.g. `Out of Range Error`). An arcx overflow next to an
+// unrelated DuckDB failure (a missing file, memory, a closed pool, a compaction race)
+// is a different class and alarms as `error`, as does a DuckDB answer or a re-run
+// that could not finish. Only the class is compared: past it, DuckDB's text can quote
+// data values.
+//
+// Not covered (hs-1): an integer sum past BIGINT. arcx raises "integer sum overflows
+// BIGINT", which matches Arc's API contract — in serve mode Arc errors on both paths,
+// because its JSON/msgpack transcoder refuses a HUGEINT beyond int64. But this re-run
+// goes through database/sql, which returns DuckDB's raw HUGEINT without error, so in
+// shadow mode that query alarms as `error`. A policy question, not an engine fault.
+func (h Deps) shadowEngineError(ctx context.Context, d Decision, engineSQL string, engineErr error, msg string) {
+	if h.DB != nil && h.ConvertedSQL != "" {
+		if duckErr := h.oracleError(ctx); duckErr != nil && sameErrorClass(engineErr, duckErr) {
+			h.Logger.Info().Err(engineErr).Str("shape", d.Shape).
+				Msg("arcx shadow: arcx and DuckDB raised the same class of error for this query (agreement; DuckDB's message withheld)")
+			h.Metrics.ArcxShadowErrorAgree(d.Shape)
+			return
+		}
+	}
+	h.Logger.Error().Err(engineErr).Str("shape", d.Shape).Str("sql", sqlutil.ForLog(engineSQL)).Msg(msg)
+	h.Metrics.ArcxShadowError(d.Shape)
+}
+
+// oracleError runs the user's query on DuckDB to completion and returns the error
+// DuckDB itself raised, or nil. An error can surface at QueryContext or only while
+// rows stream (an overflow in a later chunk), so the result is drained. A timeout or
+// cancellation is not DuckDB raising: nil, so the arcx error alarms.
+func (h Deps) oracleError(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, errorAgreeTimeout)
+	defer cancel()
+	rows, err := h.DB.QueryContext(ctx, h.ConvertedSQL)
+	if err == nil {
+		for rows.Next() {
+		}
+		err = rows.Err()
+		if cerr := rows.Close(); err == nil {
+			err = cerr
+		}
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	return err
+}
+
+// errorClass is a DuckDB error class: the text before the first ':' when it names
+// one (`Out of Range Error`, `IO Error`, `Binder Error`), after the arcx bridge's own
+// "arcx: " prefix. "" when the message carries none (arcx's own wording, such as the
+// BIGINT-sum error), which agrees with nothing.
+func errorClass(msg string) string {
+	msg = strings.TrimPrefix(msg, "arcx: ")
+	class, _, ok := strings.Cut(msg, ":")
+	if !ok || !strings.HasSuffix(class, " Error") || strings.ContainsAny(class, "\n(") {
+		return ""
+	}
+	return class
+}
+
+// sameErrorClass: do the engine's and DuckDB's errors carry the same DuckDB class?
+func sameErrorClass(engineErr, duckErr error) bool {
+	c := errorClass(engineErr.Error())
+	return c != "" && c == errorClass(duckErr.Error())
 }
 
 // columnNameDiff compares DuckDB's result column names with arcx's ("" = same;
@@ -1430,13 +1557,17 @@ func (h Deps) verifyMembership(ctx context.Context, d Decision, rec arrow.Record
 	n := int(rec.NumRows())
 	var keyCols []int
 	buckets := map[int]bool{}
+	hasBucket := d.BucketUnit != "" || d.EpochWidthSecs != 0
 	for i, item := range d.AggItems {
 		if isAggItem(item) {
 			continue
 		}
 		keyCols = append(keyCols, i)
-		if !slices.Contains(d.TagKeys, item) {
-			buckets[i] = true // the one non-tag key item is the time bucket
+		// The one non-tag key item is the time bucket — when there is one. An ex-1
+		// expression key is never beside a bucket (the recognizer and builder refuse
+		// it) and binds by value, not as epoch µs.
+		if hasBucket && !slices.Contains(d.TagKeys, item) {
+			buckets[i] = true
 		}
 	}
 	duck, err := groupedFromRowsN(rows, keyCols, n+1)

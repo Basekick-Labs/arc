@@ -11,6 +11,7 @@ func TestArcxShadowOutcomeLabelsAreClosedAndComplete(t *testing.T) {
 	for _, label := range []string{
 		ShadowMatch, ShadowMismatch, ShadowArgDiff, ShadowOracleDiff, ShadowTieDiff, ShadowDeclined, ShadowError,
 		ShadowOracleError, ShadowPanic, ShadowSkippedShed, ShadowSkippedCap, ShadowSkippedHost,
+		ShadowErrorAgree,
 	} {
 		before := m.arcxShadowSnapshot()
 		m.IncArcxShadowOutcome(label)
@@ -31,7 +32,7 @@ func TestArcxShadowOutcomeLabelsAreClosedAndComplete(t *testing.T) {
 		ShadowMatch: true, ShadowMismatch: true, ShadowArgDiff: true, ShadowOracleDiff: true, ShadowTieDiff: true,
 		ShadowDeclined: true, ShadowError: true, ShadowOracleError: true,
 		ShadowPanic: true, ShadowSkippedShed: true, ShadowSkippedCap: true,
-		ShadowSkippedHost: true,
+		ShadowSkippedHost: true, ShadowErrorAgree: true,
 	}
 	for _, name := range ArcxShadowOutcomes() {
 		if !consts[name] {

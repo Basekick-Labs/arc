@@ -54,6 +54,15 @@ import "sync/atomic"
 //	                passed its row cap (go-1), or an unordered LIMIT was verified only
 //	                on a sample (gl-1: count, unique keys, stride samples)
 //	skipped_host  — host-side assembly or render failure (our bug, not arcx's)
+//
+// Appended later (the slot order above is history, never reordered):
+//
+//	error_agree   — arcx raised an error and DuckDB, re-running the user's query,
+//	                raised one of the SAME DuckDB error class (arcX ex-1: overflow
+//	                errors are byte-identical between the engines). An error is the
+//	                answer there; kept apart from both `error` (the alarm) and
+//	                `oracle_error` (DuckDB failed on its own), so neither loses its
+//	                meaning
 var arcxShadowOutcomes = [...]string{
 	"match",
 	"mismatch",
@@ -67,6 +76,7 @@ var arcxShadowOutcomes = [...]string{
 	"skipped_shed",
 	"skipped_cap",
 	"skipped_host",
+	"error_agree",
 }
 
 // Exported label constants. The call sites live in a file behind the
@@ -86,6 +96,7 @@ const (
 	ShadowSkippedShed = "skipped_shed"
 	ShadowSkippedCap  = "skipped_cap"
 	ShadowSkippedHost = "skipped_host"
+	ShadowErrorAgree  = "error_agree"
 )
 
 var (

@@ -904,8 +904,10 @@ func aliasRefBindable(lower string) bool {
 	return !duckdbNonColumnKeywords[lower] && !sqlBareValueFunctions[lower]
 }
 
-// maxGroupedItems mirrors the engine's MAX_AGG_ITEMS: select items plus hidden
-// HAVING aggregates.
+// maxGroupedItems caps select items plus hidden HAVING aggregates. It mirrored the
+// engine's MAX_AGG_ITEMS until arcX ex-1 raised that to 128 (for the UNGROUPED Q30,
+// see maxScanAggItems); the grouped router cap stays 64 — narrower than the engine,
+// so the per-group state charge of a routed shape does not grow with that raise.
 const maxGroupedItems = 64
 
 // havingArgItem: the agg-4 by-time items (DuckDB's tie choice is nondeterministic);
