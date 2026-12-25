@@ -47,7 +47,6 @@ func TestTimeRangeKeepsPruningCommonShapes(t *testing.T) {
 	for _, q := range []string{
 		"SELECT * FROM db.cpu WHERE time > now() - INTERVAL '5 minutes'",
 		"SELECT * FROM db.cpu WHERE time >= NOW() - INTERVAL 5 MINUTE AND host = 'a'",
-		"SELECT * FROM db.cpu WHERE time > CURRENT_TIMESTAMP - INTERVAL '5 minutes' ORDER BY time DESC LIMIT 100",
 	} {
 		tr := p.ExtractTimeRange(q)
 		if tr == nil {

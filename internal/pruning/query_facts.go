@@ -3,6 +3,7 @@ package pruning
 import (
 	"context"
 	"crypto/sha256"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -36,13 +37,19 @@ type queryFactsCtxKey struct{}
 // scanTimeBoundsAt), so in practice it is shared by one reference's calls:
 // the cold-tier guard, then either the tier split or the partition pruning.
 type queryFacts struct {
-	mu        sync.Mutex
-	sql       string
+	mu  sync.Mutex
+	sql string
+	// by is indexed by whether a bare current_timestamp is read as now()
+	// (facts): the one input that is not the SQL.
+	by       [2]queryFactsRead
+	computed int
+}
+
+type queryFactsRead struct {
 	have      bool
 	timeRange *TimeRange
 	relative  bool
 	sqlHash   [sha256.Size]byte
-	computed  int
 }
 
 // WithQueryFacts returns ctx with a per-query memo for the pruner's SQL-only
@@ -84,22 +91,37 @@ func QueryFactsComputed(ctx context.Context) int {
 // bindings exist for no others) runtime.memequal returns at once for two
 // strings that share their bytes. On an architecture without that fast path
 // the comparison would cost the SQL's length per reference again.
+//
+// A bare current_timestamp read as now() (WithCurrentTimestampAsNow) is the
+// one fact that is not the SQL's alone, for SQL that names it: it keys the
+// memo, and changes the hash, so a partition list pruned by it is never
+// served to a read where the column may exist (its anchor gained the column
+// since, say). The cold-tier guard reads without it and the pruning with
+// it, so the memo keeps both.
 func (p *PartitionPruner) facts(ctx context.Context, sql string) (tr *TimeRange, relative bool, hash [sha256.Size]byte) {
+	ctNow := readsCurrentTimestamp(ctx) && strings.Contains(strings.ToLower(sql), "current_timestamp")
 	qf, ok := ctx.Value(queryFactsCtxKey{}).(*queryFacts)
 	if !ok {
-		return ExtractTimeRangeAt(sql, nowFor(ctx)), relativeTimeWord.MatchString(sql), sha256.Sum256([]byte(sql))
+		return extractTimeRangeAt(sql, nowFor(ctx), ctNow), relativeTimeWord.MatchString(sql), factsHash(sql, ctNow)
 	}
 	qf.mu.Lock()
 	defer qf.mu.Unlock()
-	if !qf.have || qf.sql != sql {
+	if qf.sql != sql {
 		qf.sql = sql
-		qf.timeRange = ExtractTimeRangeAt(sql, nowFor(ctx))
-		qf.relative = relativeTimeWord.MatchString(sql)
-		qf.sqlHash = sha256.Sum256([]byte(sql))
-		qf.have = true
+		qf.by = [2]queryFactsRead{}
+	}
+	r := &qf.by[0]
+	if ctNow {
+		r = &qf.by[1]
+	}
+	if !r.have {
+		r.timeRange = extractTimeRangeAt(sql, nowFor(ctx), ctNow)
+		r.relative = relativeTimeWord.MatchString(sql)
+		r.sqlHash = factsHash(sql, ctNow)
+		r.have = true
 		qf.computed++
 	}
-	return qf.timeRange, qf.relative, qf.sqlHash
+	return r.timeRange, r.relative, r.sqlHash
 }
 
 // ExtractTimeRangeCtx is ExtractTimeRange through ctx's per-query memo (see
@@ -108,4 +130,13 @@ func (p *PartitionPruner) facts(ctx context.Context, sql string) (tr *TimeRange,
 func (p *PartitionPruner) ExtractTimeRangeCtx(ctx context.Context, sql string) *TimeRange {
 	tr, _, _ := p.facts(ctx, sql)
 	return tr
+}
+
+// factsHash is the SQL's hash for the partition-cache key, distinct when a
+// bare current_timestamp was read as now() (facts).
+func factsHash(sql string, ctNow bool) [sha256.Size]byte {
+	if !ctNow {
+		return sha256.Sum256([]byte(sql))
+	}
+	return sha256.Sum256([]byte(sql + "\x00current_timestamp=now()"))
 }

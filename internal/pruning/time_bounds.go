@@ -61,13 +61,9 @@ var (
 	// epochCall is epoch_ms(n), make_timestamp(n) or to_timestamp(x) with
 	// one plain numeric literal and nothing else (#1491). No groups: the
 	// operand's capture layout is shared with betweenRHS. epochCallParts
-	// reads the call back from the operand's text.
-	//
-	// A bare current_timestamp is read as now() here, but DuckDB binds a
-	// column of that name before the function: a measurement with a
-	// TIMESTAMPTZ column "current_timestamp" is pruned by the wrong instant
-	// (pre-existing, ledgered). The arcx router reads now() only for this
-	// reason (arcxrouter/relative_time.go).
+	// reads the call back from the operand's text. operand matches a bare
+	// current_timestamp, but it is a bound only when no column can have that
+	// name (boundClock): DuckDB binds such a column before the keyword (pr-ct).
 	epochCall      = `(?:epoch_ms|make_timestamp|to_timestamp)\s*\(\s*-?\d+(?:\.\d+)?\s*\)`
 	epochCallParts = regexp.MustCompile(`(?i)^(epoch_ms|make_timestamp|to_timestamp)\s*\(\s*(-?\d+(?:\.\d+)?)\s*\)$`)
 	timeCol        = `(?:[a-z_][a-z0-9_]*\s*\.\s*)?(?:\(\s*time\s*\)|time)`
@@ -83,12 +79,12 @@ var (
 // has no usable range: no WHERE, a shape the WHERE may not belong to one
 // table in, or a top-level OR.
 func scanTimeBounds(sqlStr string) (timeBounds, bool) {
-	return scanTimeBoundsAt(sqlStr, time.Now().UTC())
+	return scanTimeBoundsAt(sqlStr, time.Now().UTC(), false)
 }
 
-// scanTimeBoundsAt is scanTimeBounds with now() and current_timestamp read as
-// now.
-func scanTimeBoundsAt(sqlStr string, now time.Time) (timeBounds, bool) {
+// scanTimeBoundsAt is scanTimeBounds with now() read as now, and a bare
+// current_timestamp too when ctNow (see readsCurrentTimestamp).
+func scanTimeBoundsAt(sqlStr string, now time.Time, ctNow bool) (timeBounds, bool) {
 	timeRangeScans.Add(1)
 	masked, masks := sql.MaskStringLiterals(sqlStr, sql.HasQuotes(sqlStr))
 	masked, ok := stripMaskedComments(masked)
@@ -137,7 +133,7 @@ func scanTimeBoundsAt(sqlStr string, now time.Time) (timeBounds, bool) {
 	}
 	literals := literalValues(masks)
 	b := timeBounds{exact: true, proofSafe: true}
-	b.addTerms(terms, literals, now)
+	b.addTerms(terms, literals, boundClock{now: now, ctNow: ctNow})
 	if b.start == nil && b.end == nil {
 		return timeBounds{}, false
 	}
@@ -186,9 +182,24 @@ func blankAggregateFilters(s string) string {
 	return string(b)
 }
 
+// boundClock is what a relative operand is read at: now() is now, and a
+// bare current_timestamp is now only when ctNow.
+//
+// A bare current_timestamp is a COLUMN in DuckDB when the table has one
+// (pr-ct), and the pruner has no schema: read as now(), a column of that name
+// was pruned by the wrong instant, leaving out partitions DuckDB reads. It
+// derives a bound only when the caller knows the column is absent: the
+// measurement's complete schema anchor lacks it (WithCurrentTimestampAsNow).
+// Leaving the term unread only widens the range. now() is call syntax, which
+// no column shadows.
+type boundClock struct {
+	now   time.Time
+	ctNow bool
+}
+
 // addTerms reads each AND term; a parenthesised group that is itself an
 // AND of terms (and nothing else) is read term by term.
-func (b *timeBounds) addTerms(terms []string, literals map[string]string, now time.Time) {
+func (b *timeBounds) addTerms(terms []string, literals map[string]string, now boundClock) {
 	for _, term := range terms {
 		term = trimOuterParens(term)
 		lo, hi, isBound, safe := readBoundTerm(term, literals, now)
@@ -218,7 +229,7 @@ func (b *timeBounds) addTerms(terms []string, literals map[string]string, now ti
 // it returns is exclusive: an inclusive end (<=, BETWEEN) is moved one
 // microsecond (Arc's timestamp precision) past its literal, so the hour it
 // falls on is read.
-func readBoundTerm(term string, literals map[string]string, now time.Time) (lo, hi *time.Time, ok, proofSafe bool) {
+func readBoundTerm(term string, literals map[string]string, now boundClock) (lo, hi *time.Time, ok, proofSafe bool) {
 	lo, hi, ok, proofSafe = readBoundTermUnchecked(term, literals, now)
 	// The year limit applies to the bound as returned, after an inclusive
 	// end's microsecond and a to_timestamp bound's slack: either can carry
@@ -236,7 +247,7 @@ func inBoundYears(t *time.Time) bool {
 	return t == nil || (!t.Before(minEpochCallTime) && t.Before(maxEpochCallTime))
 }
 
-func readBoundTermUnchecked(term string, literals map[string]string, now time.Time) (lo, hi *time.Time, ok, proofSafe bool) {
+func readBoundTermUnchecked(term string, literals map[string]string, now boundClock) (lo, hi *time.Time, ok, proofSafe bool) {
 	if m := betweenRHS.FindStringSubmatch(term); m != nil {
 		a, okA := operandTime(m[1:6], literals, now)
 		z, okZ := operandTime(m[6:11], literals, now)
@@ -310,7 +321,8 @@ func flipOp(op string) string {
 
 // operandTime evaluates one operand capture: [whole, sign, quotedInterval,
 // amount, unit].
-func operandTime(m []string, literals map[string]string, now time.Time) (time.Time, bool) {
+func operandTime(m []string, literals map[string]string, clock boundClock) (time.Time, bool) {
+	now := clock.now
 	whole := strings.TrimSpace(m[0])
 	if strings.HasPrefix(whole, "__STR_") || strings.HasPrefix(strings.ToLower(whole), "timestamp") {
 		ph := placeholderIn(whole)
@@ -328,7 +340,9 @@ func operandTime(m []string, literals map[string]string, now time.Time) (time.Ti
 	}
 	// now() or current_timestamp, with at most one interval. Anything else
 	// is not a bound: reading an unknown operand as now() narrows the range.
-	if lw := strings.ToLower(whole); !strings.HasPrefix(lw, "now") && !strings.HasPrefix(lw, "current_timestamp") {
+	// A bare current_timestamp only when the caller proved no column has
+	// that name (boundClock).
+	if lw := strings.ToLower(whole); !strings.HasPrefix(lw, "now") && (!clock.ctNow || !strings.HasPrefix(lw, "current_timestamp")) {
 		return time.Time{}, false
 	}
 	if m[1] == "" {

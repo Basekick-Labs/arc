@@ -1550,6 +1550,12 @@ func (h *QueryHandler) pruneWithAnchor(ctx context.Context, path, originalSQL, k
 	// window may be answered from a single partition.
 	if anchor != "" && h.fieldSchema != nil && h.fieldSchema.IsComplete(database, measurement) {
 		ctx = pruning.WithCompleteSchemaAnchor(ctx)
+		// No file has a current_timestamp column: a bare one is the time,
+		// and may bound the read (pruning.boundClock). Without the anchor
+		// in memory (nil folds) it may not.
+		if folds := h.fieldSchema.KnownColumnFolds(database, measurement); folds != nil && folds["current_timestamp"] == "" {
+			ctx = pruning.WithCurrentTimestampAsNow(ctx)
+		}
 	}
 	if h.emptyRangeAnchor && anchor != "" && h.fieldSchema.IsComplete(database, measurement) {
 		optimized, was, empty := h.pruner.OptimizeTablePathVerdict(ctx, path, originalSQL)

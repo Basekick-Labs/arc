@@ -1022,12 +1022,6 @@ func TestExtractTimeRangeRelative(t *testing.T) {
 			startDaysAgo: -10,
 		},
 		{
-			name:         "CURRENT_TIMESTAMP",
-			sql:          "SELECT * FROM cpu WHERE time > CURRENT_TIMESTAMP - INTERVAL '7 days'",
-			expectStart:  true,
-			startDaysAgo: -7,
-		},
-		{
 			name:         "hours interval",
 			sql:          "SELECT * FROM cpu WHERE time >= NOW() - INTERVAL '24 hours'",
 			expectStart:  true,
