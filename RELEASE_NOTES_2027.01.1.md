@@ -22,6 +22,9 @@
 - **±0 for float min / max:** shadow compares numerically, so -0 equals +0. DuckDB picks the sign of a zero by encounter order, and its two supported versions differ.
 ## New: the arcx engine answers grouped queries with LIMIT or OFFSET and no ORDER BY (ClickBench Q18)
 
+**Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) and run
+with `ARC_ROUTER=shadow` (the default for that build) or `serve`. Stock builds are unchanged.
+
 A grouped query with `LIMIT` and/or `OFFSET` but no `ORDER BY` is now eligible for the arcx engine
 (arcX gl-1). For example: `SELECT UserID, SearchPhrase, count(*) FROM hits GROUP BY UserID,
 SearchPhrase LIMIT 10`. Until now it always ran on DuckDB.
@@ -37,8 +40,8 @@ SearchPhrase LIMIT 10`. Until now it always ran on DuckDB.
 
 **Faster on many groups:**
 - When a query has more groups than fit in memory at once, arcx works through them in passes.
-- With a LIMIT and no ORDER BY, it stops as soon as the LIMIT is filled. ClickBench Q18 runs one
-  pass instead of about twelve.
+- With a LIMIT and no ORDER BY, it stops as soon as the LIMIT is filled. On ClickBench's 100 M
+  rows, Q18 ran 1 pass and skipped the other 11.
 - Intended consequence: a later pass that would have failed (too many passes, or a file that
   changed during the query) never runs, so the query answers instead of failing.
 
@@ -48,16 +51,25 @@ arbitrary. Instead it checks what SQL promises:
 - re-aggregating only the groups arcx returned, in DuckDB, gives exactly arcx's rows. So every
   group exists, its aggregates are right, and none appears twice.
 
-The check passes the returned key values as bound query parameters, never as SQL text, and NULL
-keys are matched with `IS NULL`. It reads the same files the engine read. With more than 1,000
-returned groups (for example an `OFFSET` with no `LIMIT`), the check is skipped and counted as a
-capped skip. A mismatch is logged and counted like any other shadow mismatch.
+How the check works:
+- The returned key values are passed as bound query parameters, never as SQL text, and NULL keys
+  are matched with `IS NULL`.
+- The re-aggregation reads the same files the engine read. The group count comes from DuckDB's own
+  run of the query.
+- With more than 100 returned groups (for example an `OFFSET` with no `LIMIT`), the count is still
+  checked in full, and the first 100 groups are re-aggregated and verified.
+
+**What to watch:**
+- A failure counts in `arcx_shadow.mismatch` and logs `arcx shadow: MISMATCH` with a diff starting
+  `unordered LIMIT`.
+- A failure of the check query itself counts in `arcx_shadow.oracle_error`. Its message is withheld,
+  because DuckDB's errors can quote data values.
 
 ## New: the arcx engine answers grouped queries with `OFFSET`, and shadow mode checks float-ordered top-N ties more strictly ([#2113](https://github.com/Basekick-Labs/arc/pull/2113))
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
 
-- **OFFSET routes to arcx.** A grouped query of the form `GROUP BY … ORDER BY … [LIMIT n] OFFSET m [ROW|ROWS]` is now eligible. LIMIT and OFFSET may come in either order. The offset must be an integer literal from 0 to 9223372036854775807, and the query must have an ORDER BY.
+- **OFFSET routes to arcx.** A grouped query of the form `GROUP BY … ORDER BY … [LIMIT n] OFFSET m [ROW|ROWS]` is now eligible. LIMIT and OFFSET may come in either order. The offset must be an integer literal from 0 to 9223372036854775807. (This entry needed an ORDER BY; the one above lifts that.)
   - Other spellings, such as `OFFSET +1`, `OFFSET NULL` or a decimal, keep going to DuckDB as before. (A grouped query with OFFSET and no ORDER BY routes since the entry above.)
   - Among the ClickBench queries this makes Q39, Q41 and Q42 eligible (Q41 and Q42 group by two columns, which multi-key routing, #2114, added).
 - **Shadow comparison at the OFFSET cut.** When rows tie on the ORDER BY value at the start of the window, DuckDB and arcx may return different members of the tie. Shadow mode treats that like the existing tie at the LIMIT cut. It logs `arcx shadow: top-N tie at the LIMIT/OFFSET cut` and counts it in the tie-divergence metric, but only after re-running the query in DuckDB with arcx's tie order and getting the same rows.

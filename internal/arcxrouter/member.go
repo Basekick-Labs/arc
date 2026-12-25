@@ -24,12 +24,56 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/memory"
 )
 
-// memberVerifyMaxKeys caps the keys one membership check binds: LIMIT may be up to
-// 2³¹−1, and an OFFSET without LIMIT returns every group past it. Past the cap the
-// check is a skip_cap, never a verdict.
-const memberVerifyMaxKeys = 1000
+// memberVerifyMaxKeys caps the keys one key-targeted query binds. Its cost is rows
+// scanned × keys (DuckDB pushes the OR into the scan), so the cap keeps it far from the
+// verification timeout on large data. Past it, verifyMembership still checks the full
+// count and every key's uniqueness, verifies a stride sample of this many rows, and
+// reports a skip_cap — never a match on partial evidence.
+const memberVerifyMaxKeys = 100
+
+// strideRows picks k row indices spread evenly over n rows (k < n): under gm-3 key
+// passes the first rows all come from pass 0, so a prefix would never sample the later
+// passes, where a pass-specific bug would show.
+func strideRows(n, k int) []int {
+	out := make([]int, k)
+	for i := range out {
+		out[i] = i * n / k
+	}
+	return out
+}
+
+// takeRows copies the given rows of rec into a new record (rows are few: ≤ the cap).
+func takeRows(rec arrow.Record, rows []int) (arrow.Record, error) {
+	cols := make([]arrow.Array, rec.NumCols())
+	release := func() {
+		for _, c := range cols {
+			if c != nil {
+				c.Release()
+			}
+		}
+	}
+	for c := range cols {
+		parts := make([]arrow.Array, len(rows))
+		for j, r := range rows {
+			parts[j] = array.NewSlice(rec.Column(c), int64(r), int64(r+1))
+		}
+		cat, err := array.Concatenate(parts, memory.DefaultAllocator)
+		for _, p := range parts {
+			p.Release()
+		}
+		if err != nil {
+			release()
+			return nil, err
+		}
+		cols[c] = cat
+	}
+	out := array.NewRecord(rec.Schema(), cols, int64(len(rows)))
+	release()
+	return out, nil
+}
 
 // memberQuery builds the key-targeted verification query over `base` — the engine SQL
 // with no LIMIT / OFFSET, reading with union_by_name — for the groups in `rec`.
@@ -52,6 +96,11 @@ func memberQuery(base string, nItems int, keyCols []int, bucketCols map[int]bool
 		b.WriteString(strconv.Itoa(i + 1))
 	}
 	b.WriteString(") WHERE ")
+	for _, kc := range keyCols {
+		if kc < 0 || kc >= int(rec.NumCols()) || kc >= nItems {
+			return "", nil, false
+		}
+	}
 	args := make([]any, 0, int(rec.NumRows())*len(keyCols))
 	for r := 0; r < int(rec.NumRows()); r++ {
 		if r > 0 {
@@ -59,9 +108,6 @@ func memberQuery(base string, nItems int, keyCols []int, bucketCols map[int]bool
 		}
 		b.WriteByte('(')
 		for j, kc := range keyCols {
-			if kc < 0 || kc >= int(rec.NumCols()) || kc >= nItems {
-				return "", nil, false
-			}
 			if j > 0 {
 				b.WriteString(" AND ")
 			}
@@ -125,7 +171,8 @@ func keyArg(col arrow.Array, i int, bucket bool) (v any, isNull, ok bool) {
 }
 
 // memberDiff is the membership verdict once the counts and the targeted oracle are
-// in: "" (verified), a mismatch, or a skip. arcxRows/duckRows are the two row counts;
+// in: "" (verified), a mismatch, or a WARN-class / skip result passed through
+// unchanged (argdiff, oraclediff, skip:). arcxRows/duckRows are the two row counts;
 // targeted is the comparator's result for arcx's rows against the key-targeted
 // oracle (compareGrouped), which fails on a group DuckDB lacks, a wrong cell, or a
 // repeated key (one oracle row, two arcx rows).

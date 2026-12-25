@@ -62,14 +62,15 @@ func (e memberEnv) run(t *testing.T, q string) (Decision, arrow.Record) {
 		t.Fatalf("should route as an unordered LIMIT: %s", q)
 	}
 	plan, ok := e.deps.planEngine(context.Background(), d)
-	if !ok || plan.memberSQL == "" {
-		t.Fatalf("planEngine: ok=%t memberSQL=%q", ok, plan.memberSQL)
+	member := memberSQLFor(d, plan)
+	if !ok || member == "" {
+		t.Fatalf("planEngine: ok=%t memberSQL=%q", ok, member)
 	}
-	if strings.Contains(plan.memberSQL, "LIMIT") || strings.Contains(plan.memberSQL, "OFFSET") ||
-		!strings.Contains(plan.memberSQL, "union_by_name=true") {
-		t.Fatalf("membership base must read every group with union_by_name: %s", plan.memberSQL)
+	if strings.Contains(member, "LIMIT") || strings.Contains(member, "OFFSET") ||
+		!strings.Contains(member, "union_by_name=true") || !strings.Contains(member, plan.pathArray) {
+		t.Fatalf("membership base must read the engine's files, every group, with union_by_name: %s", member)
 	}
-	d.memberSQL = plan.memberSQL
+	d.memberSQL = member
 	rec, err := arcxengine.Query(plan.sql, d.Ctx)
 	if err != nil {
 		t.Fatalf("engine did not serve (%v): %s", err, plan.sql)
@@ -129,6 +130,10 @@ func rebuild(t *testing.T, rec arrow.Record, idx []int, bumpCol, bumpRow int) ar
 			src := cat.(*array.Int64)
 			b := array.NewInt64Builder(memory.DefaultAllocator)
 			for r := 0; r < src.Len(); r++ {
+				if src.IsNull(r) && r != bumpRow {
+					b.AppendNull()
+					continue
+				}
 				v := src.Value(r)
 				if r == bumpRow {
 					v++
@@ -172,17 +177,59 @@ func TestUnorderedLimitMembershipCatchesWrongAnswers(t *testing.T) {
 		t.Fatalf("a short answer must be a count mismatch, got %q", diff)
 	}
 	short.Release()
+
+	// A key that is no group at all ("every group is real"): UserIDs are multiples of
+	// 1000003 in the fixture, so +1 exists nowhere. Pick a row whose UserID is not NULL.
+	row := -1
+	for i := 0; i < int(rec.NumRows()); i++ {
+		if !rec.Column(0).IsNull(i) {
+			row = i
+			break
+		}
+	}
+	ghost := rebuild(t, rec, all, 0, row)
+	if diff := e.verify(t, q, d, ghost); !strings.HasPrefix(diff, "unordered LIMIT membership: ") {
+		t.Fatalf("a key that is no group must be a membership mismatch, got %q", diff)
+	}
+	ghost.Release()
 }
 
-func TestUnorderedLimitMembershipSkipsPastTheKeyCap(t *testing.T) {
+// Above memberVerifyMaxKeys the first memberVerifyMaxKeys rows are verified exactly and
+// the full count is still checked: a wrong cell among the first rows, or a short answer
+// of any size, is caught.
+func TestUnorderedLimitMembershipAboveTheKeyCap(t *testing.T) {
 	e := memberFixture(t)
 	q := "SELECT UserID, SearchPhrase, COUNT(*) FROM hits GROUP BY UserID, SearchPhrase LIMIT 2000"
 	d, rec := e.run(t, q)
 	defer rec.Release()
-	if rec.NumRows() <= memberVerifyMaxKeys {
-		t.Fatalf("fixture too small: %d rows", rec.NumRows())
+	n := int(rec.NumRows())
+	if n <= memberVerifyMaxKeys {
+		t.Fatalf("fixture too small: %d rows", n)
 	}
-	if diff := e.verify(t, q, d, rec); !strings.HasPrefix(diff, skipCapPrefix) {
-		t.Fatalf("past the key cap the check must skip_cap, got %q", diff)
+	if diff := e.verify(t, q, d, rec); !strings.HasPrefix(diff, skipCapPrefix) || !strings.Contains(diff, "stride sample") {
+		t.Fatalf("a correct large window is verified on a sample: a skip_cap, never a match; got %q", diff)
 	}
+	idx := make([]int, n)
+	for i := range idx {
+		idx[i] = i
+	}
+	// A wrong cell on a sampled row (stride sampling picks row 0 first).
+	wrong := rebuild(t, rec, idx, 2, 0)
+	if diff := e.verify(t, q, d, wrong); !strings.HasPrefix(diff, "unordered LIMIT membership: ") {
+		t.Fatalf("a wrong cell among the verified rows must mismatch, got %q", diff)
+	}
+	wrong.Release()
+	short := rebuild(t, rec, idx[:n-1], -1, -1)
+	if diff := e.verify(t, q, d, short); !strings.Contains(diff, "arcx returned") {
+		t.Fatalf("a short large answer must be a count mismatch, got %q", diff)
+	}
+	short.Release()
+	// A repeated key far from the sample still alarms: uniqueness is checked over every
+	// row. Row n-1 duplicates row 1 (the count is unchanged).
+	dupIdx := append(append([]int{}, idx[:n-1]...), 1)
+	dup := rebuild(t, rec, dupIdx, -1, -1)
+	if diff := e.verify(t, q, d, dup); !strings.Contains(diff, "repeats") {
+		t.Fatalf("a repeated key outside the sample must mismatch, got %q", diff)
+	}
+	dup.Release()
 }

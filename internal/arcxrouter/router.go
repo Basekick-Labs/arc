@@ -25,9 +25,11 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	sqlutil "github.com/basekick-labs/arc/internal/sql"
 	"runtime"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -175,8 +177,10 @@ type Decision struct {
 	// member.go wraps to re-aggregate only arcx's returned keys.
 	memberOracle bool
 	// memberSQL (shadow only): that base, built by planEngine over the SAME path
-	// array the engine read, so an ingest between the two reads cannot raise a false
-	// alarm. "" when the decision is not an unordered grouped LIMIT / OFFSET.
+	// array the engine read, so the key-targeted check reads the engine's files. (The
+	// row COUNT comes from the user query, DuckDB's own file expansion, so an ingest
+	// between the reads can still move it — the race every shadow comparison has.)
+	// "" when the decision is not an unordered grouped LIMIT / OFFSET.
 	memberSQL string
 	// fullOracle (shadow only, with tieBreakOracle): replace LIMIT and OFFSET with a
 	// row cap (fullVerifyMaxRows + 1) so the verification sees every group's DuckDB
@@ -281,7 +285,7 @@ func Run(c *fiber.Ctx, d Decision, h Handler, mode Mode, start time.Time) (handl
 
 	switch mode {
 	case ModeShadow:
-		d.memberSQL = plan.memberSQL
+		d.memberSQL = memberSQLFor(d, plan)
 		h.runShadowAsync(ctx, d, plan.sql)
 		return false // DuckDB always serves in shadow
 	case ModeServe:
@@ -308,7 +312,7 @@ func RunArrow(ctx context.Context, d Decision, h Handler, mode Mode) (reader arr
 	}
 	switch mode {
 	case ModeShadow:
-		d.memberSQL = plan.memberSQL
+		d.memberSQL = memberSQLFor(d, plan)
 		h.runShadowAsync(ctx, d, plan.sql)
 		return nil, false // DuckDB serves in shadow
 	case ModeServe:
@@ -349,8 +353,9 @@ type enginePlan struct {
 	sql      string
 	basePath string
 	entries  []string
-	// memberSQL: the gl-1 membership base over the same path array ("" otherwise).
-	memberSQL string
+	// pathArray: the quoted file list in sql, kept so a shadow verification query can
+	// read exactly the files the engine read (memberSQLFor).
+	pathArray string
 }
 
 // planEngine is buildEngineSQL keeping the file list.
@@ -394,18 +399,28 @@ func (h Deps) planEngine(ctx context.Context, d Decision) (enginePlan, bool) {
 	if !ok {
 		return enginePlan{}, false
 	}
-	plan := enginePlan{sql: sql, basePath: basePath, entries: entries}
-	if isUnorderedLimit(d) {
-		md := d
-		md.memberOracle = true
-		// "" on failure: the shadow then skips the membership check, never matches.
-		plan.memberSQL, _ = engineSQLFor(md, arr.String())
+	return enginePlan{sql: sql, basePath: basePath, entries: entries, pathArray: arr.String()}, true
+}
+
+// memberSQLFor is the gl-1 membership base for a shadow run over the plan's own path
+// array — the engine SQL with union_by_name=true and no LIMIT / OFFSET — or "" when the
+// decision is not an unordered LIMIT. Built at the shadow call sites only: serve never
+// runs the check, so it never pays for a second path-array-sized string. "" on failure
+// too: the shadow then skips the check, never matches.
+func memberSQLFor(d Decision, plan enginePlan) string {
+	if !isUnorderedLimit(d) {
+		return ""
 	}
-	return plan, true
+	md := d
+	md.memberOracle = true
+	s, _ := engineSQLFor(md, plan.pathArray)
+	return s
 }
 
 // isUnorderedLimit: a grouped LIMIT and/or OFFSET without ORDER BY (arcX gl-1),
-// whose shadow check is membership (member.go), not identity.
+// whose shadow check is membership (member.go), not identity. True for an OFFSET
+// alone too: the engine keeps every group then (its window has no LIMIT), but the
+// rows skipped are still its choice, so the shadow still checks membership.
 func isUnorderedLimit(d Decision) bool {
 	return d.Shape == ShapeScanAggGrouped && len(d.OrderKeys) == 0 && (d.HasLimit || d.Offset > 0)
 }
@@ -1060,7 +1075,7 @@ func (h Deps) runShadow(ctx context.Context, d Decision, engineSQL string) {
 			// go-1: the full tie verification read would exceed its row cap — a skip
 			// for size, like the drain's truncation above, not a host failure.
 			h.Logger.Debug().Str("shape", d.Shape).Str("reason", strings.TrimPrefix(diff, skipCapPrefix)).
-				Msg("arcx shadow: skipped, tie verification exceeds its row cap")
+				Msg("arcx shadow: skipped for size (a verification read past its cap)")
 			h.Metrics.ArcxShadowSkipped(d.Shape, metrics.ShadowSkippedCap)
 			return
 		}
@@ -1207,11 +1222,11 @@ func (h Deps) verifyTopNTieFull(ctx context.Context, d Decision, rec arrow.Recor
 // timeout is an oracle error; neither is ever a match.
 func (h Deps) verifyMembership(ctx context.Context, d Decision, rec arrow.Record, rows *sql.Rows) (string, error) {
 	n := int(rec.NumRows())
-	if n > memberVerifyMaxKeys {
-		return skipCapPrefix + "unordered LIMIT returned more keys than the membership check binds", nil
-	}
+	// The count is checked first and in full, at any size. Counting stops one past arcx's
+	// count: the mismatch is then known, and an arcx that returned too few rows must not
+	// make the shadow walk a huge DuckDB result.
 	duck := 0
-	for rows.Next() {
+	for duck <= n && rows.Next() {
 		duck++
 	}
 	if err := rows.Err(); err != nil {
@@ -1234,7 +1249,33 @@ func (h Deps) verifyMembership(ctx context.Context, d Decision, rec arrow.Record
 			buckets[i] = true // the one non-tag key item is the time bucket
 		}
 	}
-	q, args, ok := memberQuery(d.memberSQL, len(d.AggItems), keyCols, buckets, rec)
+	// No group may repeat — checked over EVERY row, locally: a repeated key leaves the
+	// count unchanged, and past the cap the targeted query only sees a sample.
+	all, err := groupedFromArcx(rec, keyCols)
+	if err != nil {
+		return skipPrefix + "arcx grouped decode error: " + err.Error(), nil
+	}
+	normalizeNullParts(all)
+	sort.Slice(all, func(i, j int) bool { return groupedLess(&all[i], &all[j]) })
+	for i := 1; i < len(all); i++ {
+		if groupedKeyEq(&all[i-1], &all[i]) {
+			return memberDiff(n, duck, "a group key repeats in arcx's answer (values withheld)"), nil
+		}
+	}
+	// The key-targeted query's cost is rows scanned × keys bound (DuckDB pushes the OR
+	// into the scan, not just above the aggregate), so it binds at most
+	// memberVerifyMaxKeys keys — past that, a stride sample across the whole answer
+	// (the first rows would all come from gm-3's pass 0).
+	sub, sampled := rec, false
+	if n > memberVerifyMaxKeys {
+		s, err := takeRows(rec, strideRows(n, memberVerifyMaxKeys))
+		if err != nil {
+			return skipPrefix + "could not sample the arcx result: " + err.Error(), nil
+		}
+		defer s.Release()
+		sub, sampled = s, true
+	}
+	q, args, ok := memberQuery(d.memberSQL, len(d.AggItems), keyCols, buckets, sub)
 	if !ok {
 		return skipPrefix + "a key value the membership check cannot bind", nil
 	}
@@ -1242,15 +1283,26 @@ func (h Deps) verifyMembership(ctx context.Context, d Decision, rec arrow.Record
 	defer cancel()
 	orows, err := h.DB.QueryContext(ctx, q, args...)
 	if err != nil {
-		return "", err
+		// Class only: DuckDB's conversion errors quote both column values and bound
+		// parameters, and shadow diffs and logs withhold values.
+		return "", errMembershipQuery
 	}
 	defer orows.Close()
 	oracle, err := groupedFromRows(orows, keyCols)
 	if err != nil {
-		return "", err
+		return "", errMembershipQuery
 	}
-	return memberDiff(n, duck, compareGrouped(rec, oracle, d.AggItems, keyCols, d.HavingUnstable)), nil
+	v := memberDiff(n, duck, compareGrouped(sub, oracle, d.AggItems, keyCols, d.HavingUnstable))
+	if v == "" && sampled {
+		// The count, every key's uniqueness and the sampled rows hold, but the other
+		// rows were not re-aggregated: a skip for size, never a match on partial evidence.
+		return skipCapPrefix + fmt.Sprintf("unordered LIMIT: count, unique keys and a stride sample of %d of %d groups verified (not a full membership proof)", memberVerifyMaxKeys, n), nil
+	}
+	return v, nil
 }
+
+// errMembershipQuery is the gl-1 membership query's failure, by class (see above).
+var errMembershipQuery = errors.New("unordered LIMIT membership query failed (driver message withheld: it can quote key values)")
 
 // groupedOracle runs one shadow verification query built from the decision. A
 // non-empty skip means the query could not be built (our side, never an alarm).
