@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -549,5 +550,55 @@ func TestDeleteTimeKeywordWalkThatSeesAChange(t *testing.T) {
 				t.Errorf("twice: %d %q events %v left %v; want 503, nothing recorded or deleted", code, out.Error, ev, got)
 			}
 		}
+	}
+}
+
+// ctNoSQL fails the test if anything is asked of DuckDB.
+type ctNoSQL struct{ t *testing.T }
+
+func (q ctNoSQL) QueryRowContext(_ context.Context, query string, _ ...any) *sql.Row {
+	q.t.Fatalf("SQL executed for a refused type: %s", query)
+	return nil
+}
+
+// CodeQL go/sql-injection: a type read from a footer reaches SQL only as an
+// engine-owned constant. Hostile spellings refuse before any SQL runs, alone
+// or beside a valid type; valid ones come back as the table's constant.
+func TestKeywordColumnTypeNamesAreConstants(t *testing.T) {
+	hostile := []string{
+		"VARCHAR'", `VARCHAR"`, "VARCHAR)", "VARCHAR;", "VARCHAR--", "VARCHAR/*",
+		"VARCHAR AS c FROM t", "VARCHAR) AS c FROM t --", "TIMESTAMP\nDROP", "VARCHAR\x00",
+		"ＶＡＲＣＨＡＲ", "TIMEЅTAMP", "TIMESTАMP", "TIME​STAMP", "VAR​CHAR",
+		"DECIMAL(999,2)", "DECIMAL(10,-2)", "DECIMAL(-1,0)", "DECIMAL(0,0)", "DECIMAL(10,11)",
+		"DECIMAL(10,2) OR 1=1", "DECIMAL(10, 2)", "DECIMAL(010,2)x", "DECIMAL(1e1,2)",
+		"STRUCT(x INTEGER)", "NESTED()", "ENUM('a')", "INTEGER[]", "MAP(VARCHAR, INTEGER)",
+		"time64[us]", "", " ", "TIMESTAMP WITH TIME ZONE; DROP TABLE x",
+	}
+	for _, h := range hostile {
+		if c, ok := canonicalType(h); ok {
+			t.Errorf("canonicalType(%q) = %q, accepted", h, c)
+		}
+		if _, err := unionType(context.Background(), ctNoSQL{t}, []string{"TIMESTAMP", h}); err == nil {
+			t.Errorf("unionType accepted %q", h)
+		}
+		if got := keywordColumnSpelling("current_timestamp", h); strings.Contains(got, h) && strings.TrimSpace(h) != "" {
+			t.Errorf("keywordColumnSpelling wrote %q into %q", h, got)
+		}
+	}
+	if got := keywordColumnSpelling("current_timestamp) OR (1", "VARCHAR"); strings.Contains(got, "OR") {
+		t.Errorf("a name outside the keyword table reached the clause: %q", got)
+	}
+	for in, want := range map[string]string{
+		"timestamp with time zone": "TIMESTAMPTZ", " TIME WITH TIME ZONE ": "TIMETZ", "uuid": "UUID",
+		"DECIMAL(18,3)": "DECIMAL(18,3)", "decimal(38,38)": "DECIMAL(38,38)", "DECIMAL(1,0)": "DECIMAL(1,0)",
+		"TIMESTAMP_NS": "TIMESTAMP_NS", "UBIGINT": "UBIGINT", "INTERVAL": "INTERVAL",
+	} {
+		if got, ok := canonicalType(in); !ok || got != want {
+			t.Errorf("canonicalType(%q) = %q %v, want %q", in, got, ok, want)
+		}
+	}
+	// One valid type asks nothing of DuckDB either.
+	if got, err := unionType(context.Background(), ctNoSQL{t}, []string{"timestamp with time zone"}); err != nil || got != "TIMESTAMPTZ" {
+		t.Errorf("single type: %q %v", got, err)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -51,6 +52,17 @@ const (
 // their name. current_localtimestamp and current_localtime are not among
 // them: bare, they are a Binder Error unless a column exists, so they are
 // ordinary column names.
+// keywordNames maps each keyword to its constant: a name reaches SQL
+// (keywordColumnSpelling) only as one of these, never as the text it was read
+// as.
+var keywordNames = map[string]string{
+	"current_timestamp": "current_timestamp",
+	"localtimestamp":    "localtimestamp",
+	"current_date":      "current_date",
+	"current_time":      "current_time",
+	"localtime":         "localtime",
+}
+
 var timeKeywords = map[string]timeKeywordFamily{
 	"current_timestamp": keywordTimestampTZ,
 	"localtimestamp":    keywordTimestamp,
@@ -75,8 +87,17 @@ const keywordColumnPrefix = `COALESCE(` + keywordQualifier + `."`
 // untyped NULL does not bind in `col + INTERVAL 1 HOUR`, date_trunc, epoch
 // or extract. typ is at most the column's union type, so on a file that has
 // the column the COALESCE returns its value unchanged.
+//
+// name and typ are re-read through keywordNames and canonicalType, so only
+// their constants reach the clause; anything else is a programming error and
+// yields a spelling that cannot bind rather than caller text.
 func keywordColumnSpelling(name, typ string) string {
-	return keywordColumnPrefix + name + `", CAST(NULL AS ` + typ + `))`
+	n, okN := keywordNames[name]
+	t, okT := canonicalType(typ)
+	if !okN || !okT {
+		return "NULL::\"<invalid keyword column>\""
+	}
+	return keywordColumnPrefix + n + `", CAST(NULL AS ` + t + `))`
 }
 
 // keywordColumnRef finds keywordColumnSpelling in a masked clause; group 1 is
@@ -110,8 +131,8 @@ func findTimeKeywords(masked string, idents map[string]string) []timeKeywordToke
 		if orig, ok := idents[name]; ok {
 			name = orig
 		}
-		kw := lowerASCII(name)
-		if _, ok := timeKeywords[kw]; !ok {
+		kw, ok := keywordNames[lowerASCII(name)]
+		if !ok {
 			continue
 		}
 		if next := skipSQLSpace(masked, i); next < len(masked) && (masked[next] == '(' || masked[next] == '.') {
@@ -540,15 +561,77 @@ func fileTypes(ctx context.Context, c *sql.Conn, paths []string, names map[strin
 	return rows.Err()
 }
 
-// plainTypeName is a type name that can be written into a clause as is:
-// words, and at most one parenthesised precision. Nested types are not.
-var plainTypeName = regexp.MustCompile(`^[A-Z][A-Z0-9_]*(?: [A-Z][A-Z0-9_]*)*(?:\(\d+(?:, ?\d+)?\))?$`)
+// keywordTypes maps every spelling of a scalar type a file footer
+// (parquet_schema's duckdb_type), the anchor (EngineTypeName) or DuckDB's
+// DESCRIBE can give for a keyword column to the one constant Arc writes into
+// SQL. A type reaches SQL only as one of these constants, never as the text it
+// was read as: footers are untrusted input. WITH TIME ZONE is written
+// TIMESTAMPTZ / TIMETZ: the window extractor reads no range from a clause
+// with "with" in it.
+var keywordTypes = map[string]string{
+	"BOOLEAN":                  "BOOLEAN",
+	"TINYINT":                  "TINYINT",
+	"SMALLINT":                 "SMALLINT",
+	"INTEGER":                  "INTEGER",
+	"BIGINT":                   "BIGINT",
+	"HUGEINT":                  "HUGEINT",
+	"UTINYINT":                 "UTINYINT",
+	"USMALLINT":                "USMALLINT",
+	"UINTEGER":                 "UINTEGER",
+	"UBIGINT":                  "UBIGINT",
+	"UHUGEINT":                 "UHUGEINT",
+	"FLOAT":                    "FLOAT",
+	"DOUBLE":                   "DOUBLE",
+	"VARCHAR":                  "VARCHAR",
+	"BLOB":                     "BLOB",
+	"DATE":                     "DATE",
+	"TIME":                     "TIME",
+	"TIMETZ":                   "TIMETZ",
+	"TIME WITH TIME ZONE":      "TIMETZ",
+	"TIMESTAMP":                "TIMESTAMP",
+	"TIMESTAMPTZ":              "TIMESTAMPTZ",
+	"TIMESTAMP WITH TIME ZONE": "TIMESTAMPTZ",
+	"TIMESTAMP_S":              "TIMESTAMP_S",
+	"TIMESTAMP_MS":             "TIMESTAMP_MS",
+	"TIMESTAMP_NS":             "TIMESTAMP_NS",
+	"INTERVAL":                 "INTERVAL",
+	"UUID":                     "UUID",
+}
+
+// decimalType is DECIMAL(p,s) exactly as DuckDB writes it, digits only.
+var decimalType = regexp.MustCompile(`^DECIMAL\(([0-9]{1,2}),([0-9]{1,2})\)$`)
+
+// canonicalType is t's constant from keywordTypes, or DECIMAL(p,s) re-rendered
+// from its parsed, bounds-checked integers. ok is false for anything else:
+// nested types, other spellings, and any text that is not exactly a type name.
+func canonicalType(t string) (string, bool) {
+	t = strings.ToUpper(strings.TrimSpace(t))
+	if c, ok := keywordTypes[t]; ok {
+		return c, true
+	}
+	m := decimalType.FindStringSubmatch(t)
+	if m == nil {
+		return "", false
+	}
+	p, err1 := strconv.Atoi(m[1])
+	sc, err2 := strconv.Atoi(m[2])
+	if err1 != nil || err2 != nil || p < 1 || p > 38 || sc < 0 || sc > p {
+		return "", false
+	}
+	return fmt.Sprintf("DECIMAL(%d,%d)", p, sc), true
+}
+
+// keywordQueryer is what unionType asks DuckDB through: the decision's one
+// connection.
+type keywordQueryer interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
 
 // unionType is the type union_by_name gives a column whose files hold it at
 // types: UNION ALL BY NAME resolves it the same way (checked for every pair of
-// the scalar types Arc writes, on 1.5.6). Written TIMESTAMPTZ / TIMETZ, not
-// WITH TIME ZONE: the window extractor reads no range from a clause with
-// "with" in it.
+// the scalar types Arc writes, on 1.5.6). Every type is canonicalType's
+// constant before any of it reaches SQL; one outside the table refuses the
+// DELETE without a query.
 //
 // Every type a file holds must then bind in COALESCE with it, which is what
 // keywordColumnSpelling asks of each file: union_by_name casts VARCHAR and
@@ -557,18 +640,21 @@ var plainTypeName = regexp.MustCompile(`^[A-Z][A-Z0-9_]*(?: [A-Z][A-Z0-9_]*)*(?:
 // rewrite and skip it on replay. Such a column is refused. CAST(col AS T)
 // instead is not equivalent either: DuckDB 1.5.6 folds CAST(tz AS VARCHAR)
 // differently from the union's cast.
-func unionType(ctx context.Context, c *sql.Conn, types []string) (string, error) {
+func unionType(ctx context.Context, c keywordQueryer, types []string) (string, error) {
 	seen := make(map[string]bool, len(types))
 	var distinct []string
-	for _, t := range types {
-		t = strings.ToUpper(strings.TrimSpace(t))
-		if !plainTypeName.MatchString(t) {
-			return "", fmt.Errorf("%s cannot be written into the clause", t)
+	for _, raw := range types {
+		t, ok := canonicalType(raw)
+		if !ok {
+			return "", fmt.Errorf("a type read from the files (%q) cannot be written into the clause", raw)
 		}
 		if !seen[t] {
 			seen[t] = true
 			distinct = append(distinct, t)
 		}
+	}
+	if len(distinct) == 0 {
+		return "", errors.New("no type")
 	}
 	typ := distinct[0]
 	if len(distinct) > 1 {
@@ -576,12 +662,13 @@ func unionType(ctx context.Context, c *sql.Conn, types []string) (string, error)
 		for i, t := range distinct {
 			parts[i] = "SELECT CAST(NULL AS " + t + ") AS c"
 		}
-		if err := c.QueryRowContext(ctx, "SELECT column_type FROM (DESCRIBE "+strings.Join(parts, " UNION ALL BY NAME ")+")").Scan(&typ); err != nil {
+		var resolved string
+		if err := c.QueryRowContext(ctx, "SELECT column_type FROM (DESCRIBE "+strings.Join(parts, " UNION ALL BY NAME ")+")").Scan(&resolved); err != nil {
 			return "", err
 		}
-		typ = strings.ToUpper(typ)
-		if !plainTypeName.MatchString(typ) {
-			return "", fmt.Errorf("%s cannot be written into the clause", typ)
+		var ok bool
+		if typ, ok = canonicalType(resolved); !ok {
+			return "", fmt.Errorf("the union of the files' types (%q) cannot be written into the clause", resolved)
 		}
 		for _, t := range distinct {
 			var x sql.NullString
@@ -589,12 +676,6 @@ func unionType(ctx context.Context, c *sql.Conn, types []string) (string, error)
 				return "", fmt.Errorf("the files hold it as %s, which do not combine with one meaning in every file (%s does not bind with %s); a DELETE naming it bare is refused", strings.Join(distinct, ", "), t, typ)
 			}
 		}
-	}
-	switch typ {
-	case "TIMESTAMP WITH TIME ZONE":
-		typ = "TIMESTAMPTZ"
-	case "TIME WITH TIME ZONE":
-		typ = "TIMETZ"
 	}
 	return typ, nil
 }
