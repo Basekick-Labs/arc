@@ -737,6 +737,22 @@ func (b *LocalBackend) AppendReader(ctx context.Context, path string, reader io.
 
 // List lists all objects with the given prefix
 func (b *LocalBackend) List(ctx context.Context, prefix string) ([]string, error) {
+	return b.list(ctx, prefix, "", nil)
+}
+
+// ListWithOddities is List that also reports, among entries whose name ends in
+// suffix, every one a glob reader may treat differently from List: one List drops
+// (a dot-prefixed name, a key ValidateKey refuses), a symlink of any kind, and a
+// directory or other non-regular file. The keys are exactly List's. The arcx router
+// uses it to refuse a read whose file set it cannot match to DuckDB's glob.
+func (b *LocalBackend) ListWithOddities(ctx context.Context, prefix, suffix string) (keys, odd []string, err error) {
+	keys, err = b.list(ctx, prefix, suffix, func(rel string) { odd = append(odd, rel) })
+	return keys, odd, err
+}
+
+// list is List's walk. With report set it also reports the entries
+// ListWithOddities documents; it never changes what is listed.
+func (b *LocalBackend) list(ctx context.Context, prefix, suffix string, report func(rel string)) ([]string, error) {
 	// Reject the prefix unless it names something inside the root
 	searchPath, err := b.validateListPath(prefix)
 	if err != nil {
@@ -762,8 +778,18 @@ func (b *LocalBackend) List(ctx context.Context, prefix string) ([]string, error
 			return err
 		}
 
+		// A symlink is reported whatever its name: a symlinked DIRECTORY (WalkDir does
+		// not follow it, a glob's `*` component does) can hold matching files.
+		if report != nil && path != searchPath && d.Type()&os.ModeSymlink != 0 {
+			report(b.relSlash(path))
+		}
+		odd := report != nil && strings.HasSuffix(d.Name(), suffix) && path != searchPath &&
+			d.Type()&os.ModeSymlink == 0
 		// Skip directories
 		if d.IsDir() {
+			if odd {
+				report(b.relSlash(path))
+			}
 			return nil
 		}
 
@@ -781,7 +807,14 @@ func (b *LocalBackend) List(ctx context.Context, prefix string) ([]string, error
 		// is found, and ListUnusable is how everything else dropped here is
 		// found (#756).
 		if omittedFromListing(d.Name(), relPath) != nil {
+			if odd {
+				report(relPath)
+			}
 			return nil
+		}
+		if odd && !d.Type().IsRegular() {
+			// A device, pipe or socket named like a data file.
+			report(relPath)
 		}
 
 		results = append(results, relPath)
@@ -797,6 +830,15 @@ func (b *LocalBackend) List(ctx context.Context, prefix string) ([]string, error
 	}
 
 	return results, nil
+}
+
+// relSlash is path relative to the root in slash form, or path itself if that fails.
+func (b *LocalBackend) relSlash(path string) string {
+	rel, err := filepath.Rel(b.basePath, path)
+	if err != nil {
+		return path
+	}
+	return filepath.ToSlash(rel)
 }
 
 // Delete deletes the object at the specified path

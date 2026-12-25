@@ -50,7 +50,7 @@ func TestEngineQueryEntries_ExcludesBeforePrunedOrFullListing(t *testing.T) {
 				write(output)
 				return []string{input}
 			}
-			actual, _, err := engineQueryEntries(ctx, local, shape, "db", "m", "time >= '2026-02-03T10:00:00Z' AND time < '2026-02-03T11:00:00Z'", nil, pruning.NewPartitionPruner(zerolog.Nop()), exclude)
+			actual, _, _, err := engineQueryEntries(ctx, local, shape, "db", "m", "time >= '2026-02-03T10:00:00Z' AND time < '2026-02-03T11:00:00Z'", nil, pruning.NewPartitionPruner(zerolog.Nop()), exclude, true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -67,7 +67,9 @@ func TestEngineQueryEntries_ExcludesBeforePrunedOrFullListing(t *testing.T) {
 	}
 }
 
-func TestEngineQueryEntries_SymlinkFallbackStillExcludesInputs(t *testing.T) {
+// entries-parity: a symlinked hour directory refuses (it used to fall back to the full
+// listing, which skips it while DuckDB's pattern reads it).
+func TestEngineQueryEntries_SymlinkedPartitionRefuses(t *testing.T) {
 	root, linked := t.TempDir(), t.TempDir()
 	local, err := storage.NewLocalBackend(root, zerolog.Nop())
 	if err != nil {
@@ -89,11 +91,11 @@ func TestEngineQueryEntries_SymlinkFallbackStillExcludesInputs(t *testing.T) {
 		t.Fatal(err)
 	}
 	exclude := func(context.Context, string) []string { return []string{"db/m/2026/02/03/in.parquet"} }
-	actual, _, err := engineQueryEntries(context.Background(), local, ShapeDateTruncCent, "db", "m", "time >= '2026-02-03T10:00:00Z' AND time < '2026-02-03T11:00:00Z'", nil, pruning.NewPartitionPruner(zerolog.Nop()), exclude)
+	actual, _, refuse, err := engineQueryEntries(context.Background(), local, ShapeDateTruncCent, "db", "m", "time >= '2026-02-03T10:00:00Z' AND time < '2026-02-03T11:00:00Z'", nil, pruning.NewPartitionPruner(zerolog.Nop()), exclude, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if expected := []string{"db/m/2026/02/03/out.parquet"}; !reflect.DeepEqual(actual, expected) {
-		t.Fatalf("entries = %v, want %v", actual, expected)
+	if refuse == "" {
+		t.Fatalf("entries = %v: a symlinked partition must refuse", actual)
 	}
 }

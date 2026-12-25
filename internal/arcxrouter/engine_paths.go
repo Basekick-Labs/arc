@@ -2,6 +2,8 @@ package arcxrouter
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -15,6 +17,13 @@ import (
 // engineQueryEntries applies open-compaction exclusions to either the pruned
 // list or the ordinary local listing. Exclusions must be snapshotted first:
 // inputs are excluded only once the replacement output is present in storage.
+//
+// entries-parity: refuse is non-empty when the list cannot be proven to be the files
+// DuckDB's glob reads (the query is then not planned). DuckDB's glob reads dot-files,
+// names the listing's key rules drop, and symlinked files and (under a `*` component)
+// directories; it skips files outside its pruned partition patterns. Arc writes none
+// of these, so they are refused rather than matched. duckUnpruned: DuckDB's read is
+// the measurement's whole `**` glob, so the engine's full listing reads the same tree.
 func engineQueryEntries(
 	ctx context.Context,
 	local *storage.LocalBackend,
@@ -22,7 +31,8 @@ func engineQueryEntries(
 	preds []scanPred,
 	pruner *pruning.PartitionPruner,
 	exclude func(context.Context, string) []string,
-) (entries []string, excluded int, err error) {
+	duckUnpruned bool,
+) (entries []string, excluded int, refuse string, err error) {
 	prefix := database + "/" + measurement + "/"
 	var skip map[string]struct{}
 	if exclude != nil {
@@ -33,11 +43,28 @@ func engineQueryEntries(
 			skip[key] = struct{}{}
 		}
 	}
-	entries, pruned := engineParquetEntries(ctx, local, shape, database, measurement, whereText, preds, pruner)
+	entries, pruned, refuse := engineParquetEntries(ctx, local, shape, database, measurement, whereText, preds, pruner)
+	if refuse != "" {
+		return nil, 0, refuse, nil
+	}
 	if !pruned {
-		entries, err = local.List(ctx, prefix)
+		var odd []string
+		entries, odd, err = local.ListWithOddities(ctx, prefix, ".parquet")
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, "", err
+		}
+		if len(odd) > 0 {
+			return nil, 0, "the measurement holds an entry DuckDB's glob may read differently (a symlink, a dot or invalid name, a non-regular file)", nil
+		}
+		if !duckUnpruned {
+			// The engine reads every file; DuckDB only its hour/day patterns (a start-only
+			// range: the pruner's patterns plus the open end). A data file outside Arc's
+			// layout would be read by the engine alone.
+			for _, e := range entries {
+				if strings.HasSuffix(e, ".parquet") && !inPartitionLayout(strings.TrimPrefix(e, prefix)) {
+					return nil, 0, "a data file sits outside Arc's partition layout, where DuckDB's pruned read skips it", nil
+				}
+			}
 		}
 	}
 	filtered := entries[:0]
@@ -51,7 +78,23 @@ func engineQueryEntries(
 		}
 		filtered = append(filtered, entry)
 	}
-	return filtered, excluded, nil
+	return filtered, excluded, "", nil
+}
+
+// inPartitionLayout reports whether rel (relative to the measurement) is where Arc
+// writes data: {YYYY}/{MM}/{DD}/{HH}/name (hourly) or {YYYY}/{MM}/{DD}/name (daily).
+func inPartitionLayout(rel string) bool {
+	segs := strings.Split(rel, "/")
+	if len(segs) != 4 && len(segs) != 5 {
+		return false
+	}
+	widths := []int{4, 2, 2, 2}
+	for i, seg := range segs[:len(segs)-1] {
+		if len(seg) != widths[i] || strings.Trim(seg, "0123456789") != "" {
+			return false
+		}
+	}
+	return true
 }
 
 // engineParquetEntries returns a fresh, range-limited file list when a routed
@@ -63,13 +106,13 @@ func engineParquetEntries(
 	shape, database, measurement, whereText string,
 	preds []scanPred,
 	pruner *pruning.PartitionPruner,
-) ([]string, bool) {
+) (entries []string, pruned bool, refuse string) {
 	if local == nil || pruner == nil {
-		return nil, false
+		return nil, false, ""
 	}
 	where := engineTimeWhere(shape, whereText, preds)
 	if where == "" {
-		return nil, false
+		return nil, false, ""
 	}
 
 	// The date-trunc matcher restricts its WHERE to AND-conjoined time comparisons.
@@ -77,7 +120,7 @@ func engineParquetEntries(
 	// boolean trees are represented by WhereText and are deliberately ignored.
 	timeRange := pruner.ExtractTimeRange("SELECT * FROM _ WHERE " + where)
 	if timeRange == nil {
-		return nil, false
+		return nil, false, ""
 	}
 	// Only a range the query bounds on both sides is pruned. A start-only
 	// predicate (`time > now() - INTERVAL '1 hour'`, the dashboard shape) gets
@@ -95,7 +138,7 @@ func engineParquetEntries(
 	// QueriesOptimized, which the DuckDB path does only on a partitionCache
 	// miss but this path does on every routed query.
 	if timeRange.EndAssumed {
-		return nil, false
+		return nil, false, ""
 	}
 	// GeneratePartitionPaths treats End as exclusive. Include its containing
 	// hour even when the SQL uses an inclusive upper bound; the engine's WHERE
@@ -105,56 +148,64 @@ func engineParquetEntries(
 	basePath := local.GetBasePath()
 	patterns := pruner.GeneratePartitionPaths(ctx, basePath, database, measurement, timeRange)
 	if len(patterns) == 0 {
-		return nil, false
+		return nil, false, ""
 	}
 
-	entries := make([]string, 0, len(patterns))
+	entries = make([]string, 0, len(patterns))
 	checkedDirs := make(map[string]bool)
 	for _, pattern := range patterns {
 		if err := ctx.Err(); err != nil {
-			return nil, false
+			return nil, false, ""
 		}
-		matches, err := filepath.Glob(pattern)
+		dir, name := filepath.Split(pattern)
+		dir = filepath.Clean(dir)
+		if name != "*.parquet" || strings.ContainsAny(dir, "*?[") {
+			// Not a shape this path knows: the ordinary listing.
+			return nil, false, ""
+		}
+		// One directory read per partition (the pruner's glob is always the last
+		// component): unlike filepath.Glob it surfaces an unreadable directory, which
+		// DuckDB's glob fails on while an empty match would let the engine answer.
+		dirEntries, err := os.ReadDir(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
 		if err != nil {
-			// Generated patterns should be valid, but a failed expansion must not
-			// turn into a partial answer. Let the caller use the normal full list.
-			return nil, false
+			return nil, false, "a partition directory cannot be read"
 		}
-		for _, match := range matches {
-			rel, err := filepath.Rel(basePath, match)
+		// DuckDB's explicit partition path follows a symlink on the way; the engine's
+		// sandbox resolves it elsewhere. Arc writes none: refuse.
+		for d := dir; d != basePath; d = filepath.Dir(d) {
+			if parent := filepath.Dir(d); parent == d {
+				return nil, false, ""
+			}
+			if checkedDirs[d] {
+				break
+			}
+			info, err := os.Lstat(d)
+			if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+				return nil, false, "a partition directory is a symlink"
+			}
+			checkedDirs[d] = true
+		}
+		for _, de := range dirEntries {
+			if ok, _ := filepath.Match("*.parquet", de.Name()); !ok {
+				continue
+			}
+			full := filepath.Join(dir, de.Name())
+			rel, err := filepath.Rel(basePath, full)
 			if err != nil {
-				return nil, false
+				return nil, false, ""
 			}
 			rel = filepath.ToSlash(rel)
-			// Match LocalBackend.List's listing contract: dot-prefixed entries and
-			// keys rejected by storage validation are not queryable objects.
-			if strings.HasPrefix(filepath.Base(match), ".") || storage.ValidateKey(rel) != nil {
-				continue
-			}
-			info, err := os.Lstat(match)
-			if err != nil {
-				return nil, false
-			}
-			if info.IsDir() {
-				continue
-			}
-			// Glob traverses directory symlinks; LocalBackend.List's WalkDir does
-			// not. Fall back rather than introduce files from a linked directory.
-			// Lstat preserves List's existing treatment of terminal file symlinks.
-			for dir := filepath.Dir(match); dir != basePath; dir = filepath.Dir(dir) {
-				// ValidateKey(rel) established containment; still decline if a
-				// root is reached unexpectedly instead of looping at that root.
-				if parent := filepath.Dir(dir); parent == dir {
-					return nil, false
-				}
-				if checkedDirs[dir] {
-					break
-				}
-				info, err := os.Lstat(dir)
-				if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-					return nil, false
-				}
-				checkedDirs[dir] = true
+			switch {
+			case de.Type()&os.ModeSymlink != 0:
+				return nil, false, "a partition holds a symlink"
+			case !de.Type().IsRegular():
+				return nil, false, "a partition holds a non-regular entry named like a data file"
+			case strings.HasPrefix(de.Name(), ".") || storage.ValidateKey(rel) != nil:
+				// DuckDB's `*.parquet` reads it; the listing's key rules drop it.
+				return nil, false, "a partition holds a data file the listing would drop"
 			}
 			entries = append(entries, rel)
 		}
@@ -162,11 +213,11 @@ func engineParquetEntries(
 	if len(entries) == 0 {
 		// A missing pruned match is not proof that the measurement is empty.
 		// Preserve the existing fallback behaviour for unusual layouts.
-		return nil, false
+		return nil, false, ""
 	}
 
 	sort.Strings(entries)
-	return entries, true
+	return entries, true, ""
 }
 
 // engineTimeWhere returns only time bounds that are necessary conditions for a
