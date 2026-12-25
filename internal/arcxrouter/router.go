@@ -1164,7 +1164,10 @@ func withScanTieBreak(userSQL string, ncols int) (string, bool) {
 // under the total order duplicates are identical adjacent rows. A failed re-run is the
 // oracle-error path, as for the grouped verifier.
 func (h Deps) verifyScanTie(ctx context.Context, d Decision, rec arrow.Record) (string, error) {
-	sql, ok := withScanTieBreak(h.ConvertedSQL, len(d.Cols))
+	// The result's own width, not len(d.Cols): a `*` (sel-1) is one Cols entry and
+	// every output column, and a tie-break short of the engine's leaves the rest of
+	// the order to DuckDB's whim.
+	sql, ok := withScanTieBreak(h.ConvertedSQL, int(rec.NumCols()))
 	if !ok {
 		return skipPrefix + "could not build the scan tie verification query", nil
 	}

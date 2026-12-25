@@ -30,6 +30,9 @@ type starFixture struct {
 
 func newStarFixture(t *testing.T, anchorUsage arrow.DataType) starFixture {
 	t.Helper()
+	// Time FALLS with row order, so DuckDB's leftover order among rows tied on a sort
+	// key (its read order) is not the engine's tie-break order (time ascending after
+	// host): a re-check that breaks ties on too few columns shows.
 	db, err := sql.Open("duckdb", "")
 	if err != nil {
 		t.Fatal(err)
@@ -44,7 +47,7 @@ func newStarFixture(t *testing.T, anchorUsage arrow.DataType) starFixture {
 		}
 		f := filepath.Join(dir, "f.parquet")
 		q := `COPY (SELECT ` + cols + ` FROM (SELECT
-			TIMESTAMPTZ '2026-02-03 ` + hour + `:00:00+00' + to_seconds(r) AS time,
+			TIMESTAMPTZ '2026-02-03 ` + hour + `:00:00+00' + to_seconds(40 - r) AS time,
 			'h' || (r % 3) AS host, ((r % 7) * 0.5)::DOUBLE AS usage, 'z' || (r % 2) AS zone
 			FROM range(40) t(r))) TO '` + f + `' (FORMAT parquet)`
 		if _, err := db.Exec(q); err != nil {
@@ -196,5 +199,30 @@ func TestSelectStarAnchorTypeHistoryDeclines(t *testing.T) {
 	_, err := arcxengine.QueryStream(plan.sql, d.Ctx)
 	if _, unsupported := err.(arcxengine.ErrUnsupported); !unsupported {
 		t.Fatalf("want the engine's typed decline, got %v", err)
+	}
+}
+
+// A LIMIT cutting inside a tie on the ORDER BY key: DuckDB's own pick among the tied
+// rows is arbitrary, so the shadow compare re-asks it with the engine's tie-break
+// over EVERY output column. For `*` that is the result's width, not the one Cols
+// entry (found on the real hits file: a one-column tie-break alarmed falsely).
+func TestSelectStarTieAtTheCut(t *testing.T) {
+	f := newStarFixture(t, arrow.PrimitiveTypes.Float64)
+	// zone has two values over 120 rows: the cut at 5 sits inside the 'z1' tie.
+	q, suffix := "SELECT * FROM cpu ORDER BY zone DESC LIMIT 5", " ORDER BY zone DESC LIMIT 5"
+	rec, d, deps := f.run(t, q, suffix)
+	got, err := deps.verifyScanTie(context.Background(), d, rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(got, "tiediff:") {
+		t.Fatalf("the engine's tie-broken answer must verify: %s", got)
+	}
+	diff, err := deps.compareToOracle(context.Background(), d, rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff != "" && !strings.HasPrefix(diff, "tiediff:") {
+		t.Fatalf("%s: %s", q, diff)
 	}
 }
