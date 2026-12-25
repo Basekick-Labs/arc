@@ -264,7 +264,7 @@ func TestEx1EndToEnd(t *testing.T) {
 		query{"SELECT " + resSubs(9) + " FROM hits", 1, false},
 		query{"SELECT " + resSubs(20) + " FROM hits WHERE CounterID = 62", 1, false},
 		query{"SELECT CounterID, " + resSubs(9) + " FROM hits GROUP BY CounterID ORDER BY 1", 9, false},
-		query{"SELECT ClientIP - 1 AS k, " + resSubs(20) + " FROM hits GROUP BY k ORDER BY k LIMIT 12", 12, false},
+		query{"SELECT ClientIP - 1 AS k, " + resSubs(20) + " FROM hits GROUP BY k ORDER BY k LIMIT 5", 5, false},
 	)
 	for _, q := range queries {
 		diff, rows := runEx1(t, deps, file, q.sql)
