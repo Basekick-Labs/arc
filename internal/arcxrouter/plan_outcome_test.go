@@ -52,13 +52,41 @@ func TestPlanOutcomeLabelsMatchTheMetricsSet(t *testing.T) {
 			t.Errorf("router label %q is not an arcx_plan cell (it would count as invalid)", o)
 		}
 	}
+	// Every Shape* constant the router declares (read from source, so a new shape
+	// fails here) plus `star` is an arcx_plan row.
 	shapes := map[string]bool{}
 	for _, s := range metrics.ArcxPlanShapes() {
 		shapes[s] = true
 	}
-	for _, s := range []string{ShapeCountStar, ShapeDateTruncCent, ShapeMinCol, ShapeMaxCol, ShapeCountCol, ShapeScan, ShapeScanAgg, ShapeScanAggGrouped, "star"} {
-		if !shapes[s] {
-			t.Errorf("shape %q is not an arcx_plan row", s)
+	ef, err := parser.ParseFile(gotoken.NewFileSet(), "eligibility.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := 0
+	for _, decl := range ef.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != gotoken.CONST {
+			continue
 		}
+		for _, spec := range gen.Specs {
+			vs := spec.(*ast.ValueSpec)
+			for i, name := range vs.Names {
+				if !strings.HasPrefix(name.Name, "Shape") || i >= len(vs.Values) {
+					continue
+				}
+				lit, ok := vs.Values[i].(*ast.BasicLit)
+				if !ok {
+					continue
+				}
+				v, _ := strconv.Unquote(lit.Value)
+				found++
+				if !shapes[v] {
+					t.Errorf("router shape %q (%s) is not an arcx_plan row", v, name.Name)
+				}
+			}
+		}
+	}
+	if found == 0 || !shapes["star"] {
+		t.Fatalf("found %d router shapes; star row present: %v", found, shapes["star"])
 	}
 }

@@ -29,6 +29,17 @@ func TestBuildScanSQLStar(t *testing.T) {
 
 // tier-guard plus sel-1's anchor: what ConvertedSQL must look like for the engine's
 // local list to answer, and for `*` to have its anchor.
+// The arcx_plan reason each refusal detail maps to.
+var reasonFor = map[string]string{
+	"no schema anchor first": planStarNoAnchor,
+	"does not parse":         planReadUnparsed,
+	"no local data file":     planNoLocalData,
+	"open-compaction":        planOpenCompactionSQL,
+	"outside":                planOutsideLocal,
+	"exactly one":            planNotOneRead,
+	"not canonical":          planNotCanonical,
+}
+
 func TestTierGuardAndStarAnchor(t *testing.T) {
 	const hot = "/data/db/m/"
 	isAnchor := func(p string) bool { return p == "/up/schema/abc.parquet" || p == "/up/schema/o'k.parquet" }
@@ -69,8 +80,11 @@ func TestTierGuardAndStarAnchor(t *testing.T) {
 		if anchor != c.anchor || (c.reason == "") != !why.refused() || !strings.Contains(why.detail, c.reason) {
 			t.Errorf("%s: got %q reason %+v, want %q reason ~%q", c.name, anchor, why, c.anchor, c.reason)
 		}
+		if want := reasonFor[c.reason]; c.reason != "" && why.reason != want {
+			t.Errorf("%s: arcx_plan reason %q, want %q", c.name, why.reason, want)
+		}
 	}
-	if _, why := starAnchor([][]string{{"/up/schema/abc.parquet", "/data/db/m/a.parquet"}}, nil); !why.refused() {
+	if _, why := starAnchor([][]string{{"/up/schema/abc.parquet", "/data/db/m/a.parquet"}}, nil); why.reason != planStarNoAnchor {
 		t.Error("no registry predicate: no anchor")
 	}
 }

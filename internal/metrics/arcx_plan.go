@@ -62,9 +62,10 @@ var arcxPlanOutcomes = [...]string{
 	"engine_sql",
 }
 
-// PlanPlanned is the denominator cell. The refusal labels are exported from the
-// arcxrouter package, where they are produced (a typo there must be a build error:
-// those call sites sit behind the arcx_engine tag Arc's CI never compiles).
+// PlanPlanned is the denominator cell. The refusal labels are constants in the
+// arcxrouter package, where they are produced; an untagged test there cross-checks
+// them, and the router's shapes, against these closed sets (the counting call sites
+// sit behind the arcx_engine tag, which Arc's CI never compiles).
 const PlanPlanned = "planned"
 
 var (

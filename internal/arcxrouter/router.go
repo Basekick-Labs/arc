@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	sqlutil "github.com/basekick-labs/arc/internal/sql"
+	"io/fs"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -446,8 +447,13 @@ func (h Deps) planEngineOutcome(ctx context.Context, d Decision) (enginePlan, st
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return decline(refuse(planCanceled, "the request ended while the router listed: "+err.Error()))
 		}
+		// The same unreadable directory refuses as `unreadable` on a partition read;
+		// keep one label for one cause.
+		if errors.Is(err, fs.ErrPermission) {
+			return decline(refuse(planUnreadable, "a directory under the measurement cannot be read: "+err.Error()))
+		}
 		h.Logger.Warn().Err(err).Str("prefix", prefix).Msg("arcx: storage list failed; declining")
-		return enginePlan{}, planListError
+		return decline(refuse(planListError, "the storage listing failed: "+err.Error()))
 	}
 	if why.refused() {
 		return decline(why)
