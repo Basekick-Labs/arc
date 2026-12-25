@@ -67,7 +67,7 @@ func TestCompareScalarTextAndFloat(t *testing.T) {
 		{"-inf vs +inf", floatScalarRec(ptr(math.Inf(-1))), scalarValue{isFloat: true, f: math.Inf(1)}, false},
 		{"float vs text kind", floatScalarRec(ptr(1.0)), scalarValue{isStr: true, s: "1"}, false},
 	} {
-		diff := compareScalar(c.rec, c.oracle)
+		diff := compareScalar(c.rec, c.oracle, ShapeMinCol)
 		c.rec.Release()
 		if c.match && diff != "" {
 			t.Errorf("%s: want match, got %q", c.name, diff)
@@ -98,7 +98,7 @@ func TestScalarTextAndFloatMatchDuckDB(t *testing.T) {
 		{"SELECT min(s) FROM (VALUES (NULL::VARCHAR)) t(s)", strScalarRec(nil)},
 		{"SELECT max(x) FROM (VALUES (1.5::DOUBLE), ('nan'::DOUBLE)) t(x)", floatScalarRec(ptr(math.NaN()))},
 		{"SELECT min(x) FROM (VALUES (1.5::DOUBLE), ('-inf'::DOUBLE)) t(x)", floatScalarRec(ptr(math.Inf(-1)))},
-		{"SELECT min(x) FROM (VALUES (0.0::DOUBLE), ((-0.0)::DOUBLE)) t(x)", floatScalarRec(ptr(math.Copysign(0, -1)))},
+		{"SELECT min(x) FROM (VALUES (0.0::DOUBLE), ('-0.0'::DOUBLE)) t(x)", floatScalarRec(ptr(math.Copysign(0, -1)))},
 	} {
 		rows, err := db.Query(c.sql)
 		if err != nil {
@@ -109,7 +109,7 @@ func TestScalarTextAndFloatMatchDuckDB(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: duckdb side: %v", c.sql, err)
 		}
-		if diff := compareScalar(c.rec, duck); diff != "" {
+		if diff := compareScalar(c.rec, duck, ShapeMaxCol); diff != "" {
 			t.Errorf("%s: %q", c.sql, diff)
 		}
 		c.rec.Release()
@@ -122,9 +122,25 @@ func TestScalarTextAndFloatMatchDuckDB(t *testing.T) {
 func TestCompareScalarFloatNaNVsStatsIsOracleDiff(t *testing.T) {
 	rec := floatScalarRec(ptr(math.NaN()))
 	defer rec.Release()
-	diff := compareScalar(rec, scalarValue{isFloat: true, f: 2.0})
+	diff := compareScalar(rec, scalarValue{isFloat: true, f: 2.0}, ShapeMaxCol)
 	if !strings.HasPrefix(diff, "oraclediff:") {
 		t.Fatalf("want oraclediff, got %q", diff)
+	}
+	// Review H1: everything else NaN-vs-number stays the ALARM — a min (never
+	// legitimately NaN-vs-finite) and a max against ±Inf (proof DuckDB scanned).
+	for _, c := range []struct {
+		name   string
+		oracle float64
+		shape  string
+	}{
+		{"min NaN vs finite", 2.0, ShapeMinCol},
+		{"max NaN vs +Inf", math.Inf(1), ShapeMaxCol},
+		{"max NaN vs -Inf", math.Inf(-1), ShapeMaxCol},
+	} {
+		d := compareScalar(rec, scalarValue{isFloat: true, f: c.oracle}, c.shape)
+		if d == "" || strings.Contains(d, "diff:") || strings.HasPrefix(d, skipPrefix) {
+			t.Errorf("%s: want the mismatch alarm, got %q", c.name, d)
+		}
 	}
 	if strings.Contains(diff, "2") {
 		t.Fatalf("the diff must withhold values, got %q", diff)

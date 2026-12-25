@@ -335,22 +335,32 @@ func scalarFromRows(rows *sql.Rows) (scalarValue, error) {
 }
 
 // compareScalar returns "" if arcx's scalar matches DuckDB's, else a short diff.
-func compareScalar(rec arrow.Record, oracle scalarValue) string {
+func compareScalar(rec arrow.Record, oracle scalarValue, shape string) string {
 	got, err := scalarFromArcx(rec)
 	if err != nil {
 		return skipPrefix + "arcx scalar decode error: " + err.Error()
 	}
-	// A float max where arcx says NaN and DuckDB a number: DuckDB answered a single
-	// stats-bearing file from Parquet stats, which EXCLUDE NaN, while its own scan
-	// (and arcx) order NaN largest. A recorded oracle difference (arcX tm-1), never
-	// the mismatch alarm.
-	if got.isFloat && oracle.isFloat && math.IsNaN(got.f) && !math.IsNaN(oracle.f) {
-		return "oraclediff:float min/max: arcx NaN vs DuckDB's NaN-free footer statistics (values withheld)"
+	// A float MAX where arcx says NaN and DuckDB a FINITE number: DuckDB answered a
+	// single stats-bearing file from Parquet stats, which EXCLUDE NaN, while its own
+	// scan (and arcx) order NaN largest — a recorded oracle difference (arcX tm-1).
+	// Narrow on purpose (review H1): a `min` is never legitimately NaN-vs-finite (an
+	// all-NaN file carries no stats, so DuckDB scans), and a ±Inf DuckDB answer proves
+	// it scanned; both stay the alarm. Accepted residual risk, as with the agg-8 shape
+	// statistics: an arcx max that INVENTS a NaN over NaN-free data is filed here too —
+	// the comparator sees neither the file count nor the stats, so it cannot confirm
+	// DuckDB's stats shortcut; the engine's differential fixtures are the guard.
+	if shape == ShapeMaxCol && got.isFloat && oracle.isFloat && math.IsNaN(got.f) &&
+		!math.IsNaN(oracle.f) && !math.IsInf(oracle.f, 0) {
+		return "oraclediff:float max: arcx NaN vs a finite DuckDB answer (DuckDB's NaN-free footer statistics; values withheld)"
 	}
 	if got.isNull != oracle.isNull || (!got.isNull && !scalarEqual(got, oracle)) {
 		// NO VALUES (see compareCanonical): report the divergence CLASS only.
 		if got.isNull != oracle.isNull {
 			return fmt.Sprintf("scalar differs (null-ness: arcx_null=%t duckdb_null=%t)", got.isNull, oracle.isNull)
+		}
+		if got.String() != oracle.String() {
+			// Kinds only (String never prints a value).
+			return fmt.Sprintf("scalar differs (kind: arcx=%s duckdb=%s)", got, oracle)
 		}
 		return "scalar differs (both non-null, values withheld from log)"
 	}
@@ -359,9 +369,10 @@ func compareScalar(rec arrow.Record, oracle scalarValue) string {
 
 // scalarEqual compares two non-NULL scalars of the same kind. Text compares exactly
 // (min/max return one stored value). A float min/max is also a stored value, so it is
-// exact too, with the multi-agg comparator's rules: two NaNs agree (NaN is a real
-// shared answer: DuckDB orders it largest), and -0 == +0 (DuckDB's ±0 pick is
-// first-encountered, so the sign is not part of the answer — agg-1 plan F2).
+// exact too, with the multi-agg comparator's equality rules: two NaNs agree (NaN is a
+// real shared answer: DuckDB orders it largest), and -0 == +0 (DuckDB's ±0 pick is
+// encounter-order dependent — first on 1.5.6, last on 2.0.0 — so the sign is not part
+// of the answer; agg-1 plan F2).
 func scalarEqual(a, d scalarValue) bool {
 	switch {
 	case a.isStr || d.isStr:

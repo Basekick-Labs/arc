@@ -11,11 +11,14 @@
   - Among the ClickBench queries this serves Q22 and Q23.
 - **Bare `SELECT min(col)` / `max(col)`.** When the Parquet footers cannot prove the answer (a text, small-integer or float column, missing statistics, or a column absent from some files), arcx now reads the data instead of declining.
   - Integer and timestamp columns with statistics are still answered from the footers.
-- **Shadow comparison** of a bare `min` / `max` now reads text and float results. Before, it skipped them on the arcx side and recorded an oracle error on the DuckDB side.
+- **Shadow comparison** of a bare `min` / `max` now reads text and float results. Before tm-1, arcx declined these shapes, so DuckDB answered them and shadow recorded a decline.
 - **Known DuckDB difference:** a bare float `max` on a single file with statistics and no infinities.
   - DuckDB answers that from Parquet statistics, which leave out NaN, so it returns the largest real value.
   - Its own full scan, and arcx, return NaN, because NaN sorts above every number.
-  - Shadow mode records this as an oracle divergence (`arcx shadow: divergence on an oracle-unstable aggregate`), not a mismatch.
+  - For a bare `max`, shadow mode records this as an oracle divergence (`arcx shadow: divergence on an oracle-unstable aggregate`), not a mismatch.
+    - A `min` where arcx says NaN and DuckDB a number, or a `max` where DuckDB says ±infinity, stays a mismatch: neither can come from that statistics shortcut.
+    - Accepted risk: an arcx `max` that wrongly returned NaN over NaN-free data would be recorded the same way. The comparator cannot see the statistics; the engine's differential tests guard this case.
+  - The same DuckDB shortcut applies when the float `max` sits beside other aggregates (`SELECT max(v), count(*)`). That multi-aggregate comparison still reports it as a mismatch. It is a known false alarm, tracked for a follow-up.
 - **±0 for float min / max:** shadow compares numerically, so -0 equals +0. DuckDB picks the sign of a zero by encounter order, and its two supported versions differ.
 
 ## New: the arcx engine answers grouped queries with `OFFSET`, and shadow mode checks float-ordered top-N ties more strictly ([#2113](https://github.com/Basekick-Labs/arc/pull/2113))
