@@ -609,7 +609,14 @@ func (h *DeleteHandler) handleDelete(c *fiber.Ctx) error {
 	// a file it lists that is not here yet (a compaction output on its way)
 	// is waited for.
 	if rec != nil {
-		if unreachable, err = h.waitLocalFiles(ctx, rec, req.Database, req.Measurement, req.AllowUnreachable, h.windowFor(req.Database, req.Measurement, scan.whereForWindow(where), scan.nowForWindow()), scan.track); err != nil {
+		window := h.windowFor(req.Database, req.Measurement, scan.whereForWindow(where), scan.nowForWindow())
+		if len(keywords) > 0 {
+			// The keyword is decided from every file of the measurement:
+			// one the manifest lists that is not here yet could hold the
+			// column, whatever the WHERE's other bounds say.
+			window = nil
+		}
+		if unreachable, err = h.waitLocalFiles(ctx, rec, req.Database, req.Measurement, req.AllowUnreachable, window, scan.track); err != nil {
 			return respondDeleteUnavailable(c, DeleteResponse{Error: "Delete rejected: " + err.Error() + "; retry, or set allow_unreachable=true to skip them", UnreachableFiles: unreachable})
 		}
 	}
@@ -625,6 +632,9 @@ func (h *DeleteHandler) handleDelete(c *fiber.Ctx) error {
 		verdicts, err := h.decideTimeKeywords(ctx, req.Database, req.Measurement, keywords)
 		if errors.Is(err, errTimeKeywordType) {
 			return c.Status(fiber.StatusBadRequest).JSON(DeleteResponse{Success: false, Error: "Delete rejected: " + err.Error() + "; " + timeKeywordHint})
+		}
+		if errors.Is(err, errTimeKeywordChanged) {
+			return respondDeleteUnavailable(c, DeleteResponse{Error: "Delete rejected: " + err.Error()})
 		}
 		if err != nil {
 			return respondDeleteUnavailable(c, DeleteResponse{Error: "Delete rejected: " + strings.Join(sortedKeys(keywords), ", ") + " means a column of that name if any file of the measurement has one, and the time otherwise, and that could not be decided (" + err.Error() + "); retry, or " + timeKeywordHint})

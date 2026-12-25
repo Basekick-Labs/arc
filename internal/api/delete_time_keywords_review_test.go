@@ -16,6 +16,7 @@ import (
 	"github.com/basekick-labs/arc/internal/fieldschema"
 	"github.com/basekick-labs/arc/internal/pruning"
 	sqlutil "github.com/basekick-labs/arc/internal/sql"
+	"github.com/basekick-labs/arc/internal/storage"
 	"github.com/basekick-labs/arc/internal/tiering"
 )
 
@@ -450,6 +451,103 @@ func TestDeleteTimeKeywordPeerPulledFileUnderACompleteAnchor(t *testing.T) {
 		code, out := r.delete(windowBody(where))
 		if got := ctAllIDs(t, r); code != 200 || fmt.Sprint(got) != fmt.Sprint(want) {
 			t.Errorf("%s: %d %q left %v, one statement leaves %v", where, code, out.Error, got, want)
+		}
+	}
+}
+
+// ctArrivingCoordinator is a takeover primary whose manifest lists a file
+// not on this node yet: waited for over the whole measurement (keep nil), it
+// arrives; a wait over a time range that leaves it out never brings it.
+type ctArrivingCoordinator struct {
+	ctGateCoordinator
+	arrive func()
+	never  string
+}
+
+func (c *ctArrivingCoordinator) WaitLocalFiles(_ context.Context, db, m string, _ time.Duration, keep func(string) bool) ([]string, error) {
+	*c.events = append(*c.events, "wait "+db+"/"+m)
+	if c.never != "" && (keep == nil || keep(c.never)) {
+		return []string{c.never}, nil
+	}
+	if keep == nil && c.arrive != nil {
+		c.arrive()
+		c.arrive = nil
+	}
+	return nil, nil
+}
+
+// P6 (final review): with stream takeover, a manifest-listed file outside the
+// WHERE's other bounds, not on this node yet, holds the column. The keyword
+// DELETE waits for the whole measurement, so the file is decided with: the
+// rows left are one statement's. A file that cannot arrive refuses it.
+func TestDeleteTimeKeywordTakeoverWaitsForTheWholeMeasurement(t *testing.T) {
+	now := time.Now().UTC()
+	fixedDeleteNow(t, now)
+	recent := now.Add(-10 * time.Minute)
+	local := ctFile{"db/cpu/" + recent.Format("2006/01/02/15") + "/a.parquet", fmt.Sprintf("SELECT 1 AS id, TIMESTAMP '%s' AS time, 'a' AS host", recent.Format("2006-01-02 15:04:05"))}
+	peer := ctFile{"db/cpu/2020/01/01/00/peer.parquet", "SELECT 9 AS id, TIMESTAMP '2020-01-01 00:00:00' AS time, 'p' AS host, TIMESTAMPTZ '2000-01-01 00:00:00+00' AS current_timestamp"}
+	where := "time > now() - INTERVAL 1 HOUR AND time < current_timestamp"
+
+	r := windowRig(t)
+	writeCT(t, r, []ctFile{local})
+	var ev []string
+	c := &ctArrivingCoordinator{ctGateCoordinator: ctGateCoordinator{recordingCoordinator: recordingCoordinator{active: true, events: &ev}}}
+	c.arrive = func() { writeCT(t, r, []ctFile{peer}) }
+	r.h.SetCoordinator(c)
+	code, out := r.delete(windowBody(where))
+	// One statement over both files (the peer file is on disk by now; its row
+	// is 2020, outside the DELETE's range, and the local row is before a NULL).
+	want := oneStatement(t, r, where)
+	if got := ctAllIDs(t, r); code != 200 || fmt.Sprint(got) != fmt.Sprint(want) || fmt.Sprint(want) != "[1 9]" {
+		t.Fatalf("arrives: %d %q left %v, one statement leaves %v", code, out.Error, got, want)
+	}
+
+	// It never arrives: 503, nothing recorded or deleted.
+	r = windowRig(t)
+	writeCT(t, r, []ctFile{local})
+	ev = nil
+	r.h.SetCoordinator(&ctArrivingCoordinator{ctGateCoordinator: ctGateCoordinator{recordingCoordinator: recordingCoordinator{active: true, events: &ev}}, never: peer.key})
+	code, out = r.delete(windowBody(where))
+	if code != 503 || len(out.UnreachableFiles) != 1 || strings.Contains(strings.Join(ev, "|"), "record") || fmt.Sprint(ctIDs(t, r, "db/cpu")) != "[1]" {
+		t.Fatalf("never arrives: %d %+v events %v", code, out, ev)
+	}
+}
+
+// F3 (final review): a walk that sees the measurement change is redone once;
+// a second such walk refuses the DELETE (503), nothing recorded or deleted.
+// A vanished directory is never read as "fewer files".
+func TestDeleteTimeKeywordWalkThatSeesAChange(t *testing.T) {
+	fixedDeleteNow(t, ctNow)
+	where := "time < current_timestamp OR host = 'b'"
+	for _, n := range []int{1, 2} {
+		r := windowRig(t)
+		writeCT(t, r, ctMixed)
+		want := ctOracle(t, r, ctMixed, where)
+		left := n
+		old := keywordHotList
+		keywordHotList = func(ctx context.Context, b storage.Backend, prefix string) ([]string, error) {
+			// As a vanished directory does: an error only to a strict
+			// listing, which the decision must ask for.
+			if left > 0 && storage.IsStrictListing(ctx) {
+				left--
+				return nil, fmt.Errorf("failed to list files: %w", storage.ErrListingChanged)
+			}
+			return old(ctx, b, prefix)
+		}
+		t.Cleanup(func() { keywordHotList = old })
+		var ev []string
+		r.h.SetCoordinator(&ctGateCoordinator{recordingCoordinator: recordingCoordinator{active: true, events: &ev}})
+		code, out := r.delete(windowBody(where))
+		got := ctIDs(t, r, "db/cpu")
+		switch n {
+		case 1:
+			if code != 200 || fmt.Sprint(got) != fmt.Sprint(want) {
+				t.Errorf("once: %d %q left %v, one statement leaves %v", code, out.Error, got, want)
+			}
+		case 2:
+			if code != 503 || !strings.Contains(out.Error, "measurement changed during the delete; retry") || strings.Contains(strings.Join(ev, "|"), "record") || fmt.Sprint(got) != "[1 2 3 4 5 6]" {
+				t.Errorf("twice: %d %q events %v left %v; want 503, nothing recorded or deleted", code, out.Error, ev, got)
+			}
 		}
 	}
 }

@@ -358,48 +358,9 @@ func (h *DeleteHandler) decideTimeKeywords(ctx context.Context, database, measur
 		}
 	}
 	out := make(map[string]timeKeywordVerdict, len(names))
-	prefix := database + "/" + measurement + "/"
-	listed, err := h.storage.List(ctx, prefix)
+	paths, err := h.keywordFiles(ctx, database+"/"+measurement+"/")
 	if err != nil {
-		return nil, fmt.Errorf("%w: listing files: %v", errTimeKeywordUnreadable, err)
-	}
-	var paths []string
-	for _, p := range listed {
-		if !strings.HasSuffix(strings.ToLower(p), ".parquet") {
-			continue
-		}
-		qp, err := readParquetPath(h.storage, p)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %s: %v", errTimeKeywordUnreadable, p, err)
-		}
-		paths = append(paths, qp)
-	}
-	if tier := h.coldTier; tier != nil && tier.ColdConfigured() {
-		backend := tier.ColdBackend()
-		if backend == nil {
-			return nil, fmt.Errorf("%w: cold storage is enabled but not usable on this node", errTimeKeywordUnreadable)
-		}
-		lister, ok := backend.(storage.ObjectLister)
-		if !ok {
-			return nil, fmt.Errorf("%w: the cold storage backend cannot list its objects", errTimeKeywordUnreadable)
-		}
-		objects, err := lister.ListObjects(ctx, prefix)
-		if err != nil {
-			return nil, fmt.Errorf("%w: listing cold storage: %v", errTimeKeywordUnreadable, err)
-		}
-		for _, o := range objects {
-			if !strings.HasSuffix(strings.ToLower(o.Path), ".parquet") {
-				continue
-			}
-			if first, _, _ := strings.Cut(o.Path, "/"); storage.IsReservedRootDir(first) {
-				continue
-			}
-			qp, err := readParquetPath(backend, o.Path)
-			if err != nil {
-				return nil, fmt.Errorf("%w: cold file %s: %v", errTimeKeywordUnreadable, o.Path, err)
-			}
-			paths = append(paths, qp)
-		}
+		return nil, err
 	}
 	// countConn's release discards the connection: closed instead, it went
 	// back to the pool with parquet_metadata_cache off for whoever took it
@@ -446,6 +407,86 @@ func (h *DeleteHandler) decideTimeKeywords(ctx context.Context, database, measur
 		out[n] = timeKeywordVerdict{present: true, typ: typ}
 	}
 	return out, nil
+}
+
+// errTimeKeywordChanged: the measurement's files changed under the
+// decision's walk twice running. Retryable.
+var errTimeKeywordChanged = errors.New("measurement changed during the delete; retry")
+
+// errListingFailed marks a walk's listing failure: the walk is tried again.
+var errListingFailed = errors.New("listing failed")
+
+// keywordFiles lists every file of the measurement, hot then cold, as DuckDB
+// paths, for the decision. A walk that sees a directory vanish (a compaction
+// can remove the hour directories it has yet to enter after it read their day
+// directory, before its output there was listed, hiding both) or that fails to
+// list is never read as "fewer files": it is walked again once, and a second
+// such walk refuses the DELETE (errTimeKeywordChanged). Hot first: a tier
+// move copies to cold before it removes the hot file, so a file moved during
+// the walk is in one listing or the other.
+func (h *DeleteHandler) keywordFiles(ctx context.Context, prefix string) ([]string, error) {
+	paths, err := h.keywordWalk(ctx, prefix)
+	if errors.Is(err, errListingFailed) {
+		if paths, err = h.keywordWalk(ctx, prefix); errors.Is(err, errListingFailed) {
+			return nil, fmt.Errorf("%w (%v)", errTimeKeywordChanged, err)
+		}
+	}
+	return paths, err
+}
+
+// keywordHotList is the decision's hot listing; a var so a test can make it
+// see the measurement change.
+var keywordHotList = func(ctx context.Context, b storage.Backend, prefix string) ([]string, error) {
+	return b.List(ctx, prefix)
+}
+
+func (h *DeleteHandler) keywordWalk(ctx context.Context, prefix string) ([]string, error) {
+	strict := storage.WithStrictListing(ctx)
+	listed, err := keywordHotList(strict, h.storage, prefix)
+	if err != nil {
+		return nil, fmt.Errorf("%w: hot storage: %v", errListingFailed, err)
+	}
+	var paths []string
+	for _, p := range listed {
+		if !strings.HasSuffix(strings.ToLower(p), ".parquet") {
+			continue
+		}
+		qp, err := readParquetPath(h.storage, p)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s: %v", errTimeKeywordUnreadable, p, err)
+		}
+		paths = append(paths, qp)
+	}
+	tier := h.coldTier
+	if tier == nil || !tier.ColdConfigured() {
+		return paths, nil
+	}
+	backend := tier.ColdBackend()
+	if backend == nil {
+		return nil, fmt.Errorf("%w: cold storage is enabled but not usable on this node", errTimeKeywordUnreadable)
+	}
+	lister, ok := backend.(storage.ObjectLister)
+	if !ok {
+		return nil, fmt.Errorf("%w: the cold storage backend cannot list its objects", errTimeKeywordUnreadable)
+	}
+	objects, err := lister.ListObjects(strict, prefix)
+	if err != nil {
+		return nil, fmt.Errorf("%w: cold storage: %v", errListingFailed, err)
+	}
+	for _, o := range objects {
+		if !strings.HasSuffix(strings.ToLower(o.Path), ".parquet") {
+			continue
+		}
+		if first, _, _ := strings.Cut(o.Path, "/"); storage.IsReservedRootDir(first) {
+			continue
+		}
+		qp, err := readParquetPath(backend, o.Path)
+		if err != nil {
+			return nil, fmt.Errorf("%w: cold file %s: %v", errTimeKeywordUnreadable, o.Path, err)
+		}
+		paths = append(paths, qp)
+	}
+	return paths, nil
 }
 
 // fileTypes adds the type each of names has in each file of paths to types,

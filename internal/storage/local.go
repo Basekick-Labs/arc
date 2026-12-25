@@ -769,11 +769,14 @@ func (b *LocalBackend) list(ctx context.Context, prefix, suffix string, report f
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if onLocalListingEntry != nil {
+			onLocalListingEntry(path)
+		}
 
 		if err != nil {
 			// Skip directories that don't exist
 			if os.IsNotExist(err) {
-				return nil
+				return vanishedDuringListing(ctx, path, searchPath)
 			}
 			return err
 		}
@@ -1019,10 +1022,13 @@ func (b *LocalBackend) ListObjects(ctx context.Context, prefix string) ([]Object
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if onLocalListingEntry != nil {
+			onLocalListingEntry(path)
+		}
 
 		if err != nil {
 			if os.IsNotExist(err) {
-				return nil
+				return vanishedDuringListing(ctx, path, searchPath)
 			}
 			return err
 		}
@@ -1050,7 +1056,7 @@ func (b *LocalBackend) ListObjects(ctx context.Context, prefix string) ([]Object
 			// Race: the file was removed between the dir read and Info().
 			// Skip it rather than failing the whole listing.
 			if os.IsNotExist(err) {
-				return nil
+				return vanishedDuringListing(ctx, path, searchPath)
 			}
 			return err
 		}

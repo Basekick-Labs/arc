@@ -10,9 +10,9 @@ import (
 
 // pr-ct: a DELETE record holding a time-keyword column spelling may be written
 // only once the cluster's one-way flag is on; the flag is on only once every
-// node advertises the capability, and from then on a join without it is
-// refused.
-func TestDeleteKeywordColumnsFlagAndJoinGate(t *testing.T) {
+// node advertises the capability, and from then on the join gate refuses a
+// join without it.
+func TestDeleteKeywordColumnsFlagAndJoinGateRefusesOlderBuilds(t *testing.T) {
 	c := originRig(t, "writer-1", RoleWriter)
 	if !hasCapability(c.localCapabilities(), raft.CapabilityDeleteKeywordColumns) {
 		t.Fatalf("capabilities %v lack %s", c.localCapabilities(), raft.CapabilityDeleteKeywordColumns)
@@ -42,13 +42,14 @@ func TestDeleteKeywordColumnsFlagAndJoinGate(t *testing.T) {
 		t.Fatalf("blockers %v after the flag", b)
 	}
 
-	// writer-2 crashes; while it is down it is rolled back to an older
-	// build; on restart it recovers its WAL and joins again, advertising
-	// what the older build advertises. It is refused at the join, before it
-	// re-enters the Raft configuration and could replay a record.
+	// writer-2 is rolled back to an older build while it is down and joins
+	// again, advertising what the older build advertises: the join gate
+	// refuses it. (The gate is all this checks: a member never leaves the
+	// Raft configuration by going down, so a refused join does not stop its
+	// replay; see raft/delete_keyword_columns.go.)
 	why, _ := c.policyKindsJoinGate(&protocol.JoinRequest{NodeID: "writer-2", Capabilities: old})
 	if why == "" {
-		t.Fatal("a node rolled back to an older build rejoined")
+		t.Fatal("the join gate let an older build join")
 	}
 	// The flag is one-way: the refusal holds whatever the node table says.
 	if !c.raftNode.FSM().DeleteKeywordColumnsEnabled() {
