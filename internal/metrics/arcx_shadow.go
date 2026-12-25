@@ -34,7 +34,9 @@ import "sync/atomic"
 //	                counts (agg-6b covar_pop/covar_samp/regr_sxy/regr_intercept,
 //	                agg-6b' Kahan sums), or ANY difference — value, NULL-ness,
 //	                NaN-ness — on the agg-8 shape statistics (skewness, kurtosis,
-//	                kurtosis_pop), where 1.5.6's raw power sums are unreliable
+//	                kurtosis_pop), where 1.5.6's raw power sums are unreliable;
+//	                and (arcx tm-1, both pins) a bare float max where arcx says NaN
+//	                and DuckDB a finite number read from NaN-free footer statistics
 //	tiediff       — a grouped top-N (ORDER BY … LIMIT) whose cut fell inside a tie
 //	                class returned a different, equally valid member of it: DuckDB
 //	                picks among tied groups arbitrarily, arcx by group key (res-2)
@@ -48,7 +50,9 @@ import "sync/atomic"
 //
 //	skipped_shed  — no shadow slot (sampling under load). THIS is the one that
 //	                made a deterministic bug look intermittent.
-//	skipped_cap   — result exceeded ShadowMaxRows
+//	skipped_cap   — a size cap: the result exceeded ShadowMaxRows, a verification read
+//	                passed its row cap (go-1), or an unordered LIMIT was verified only
+//	                on a sample (gl-1: count, unique keys, stride samples)
 //	skipped_host  — host-side assembly or render failure (our bug, not arcx's)
 var arcxShadowOutcomes = [...]string{
 	"match",

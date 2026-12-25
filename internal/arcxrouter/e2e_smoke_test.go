@@ -45,7 +45,7 @@ func smokeDepsRootedAtArc(t *testing.T) (Deps, bool) {
 	if err != nil {
 		t.Fatalf("NewLocalBackend: %v", err)
 	}
-	return Deps{Storage: be, Logger: zerolog.Nop(), Mode: ModeShadow}, true
+	return withLocalRead(t, Deps{Storage: be, Logger: zerolog.Nop(), Mode: ModeShadow}, "agent_memory", "agent_events"), true
 }
 
 func TestE2E_CountStar_ExecutesOnEngine(t *testing.T) {

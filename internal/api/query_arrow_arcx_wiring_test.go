@@ -85,6 +85,11 @@ func TestArcxArrowSourceWiring(t *testing.T) {
 	if !args["onRows"] || !args["onDisconnect"] || !args["onComplete"] || !args["onFail"] {
 		t.Fatal("native arcx Arrow hook does not pass row, disconnect, completion and failure callbacks")
 	}
+	// RunArrow leaves served/canceled to this hook, the only place that knows
+	// whether the IPC helper took the reader.
+	if !calls["ArcxServeOutcome"] {
+		t.Fatal("native arcx Arrow hook does not count the serve outcome (served / canceled)")
+	}
 
 	helper, _ := load("query_arrow.go", "serveArcxArrowIPCResult")
 	helperCalls := make(map[string]bool)
@@ -168,19 +173,41 @@ func TestArcxArrowSourceWiring(t *testing.T) {
 		}
 		return true
 	})
+	// The hook returns the helper's served/declined answer: either directly
+	// (`return h.serveArcxArrowIPCResult(...)`) or through one variable it then
+	// returns, so it can count the serve outcome first.
+	isHelperCall := func(e ast.Expr) bool {
+		call, ok := e.(*ast.CallExpr)
+		if !ok {
+			return false
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "serveArcxArrowIPCResult" {
+			return false
+		}
+		if len(call.Args) < 6 || !isIdent(call.Args[5], "start") {
+			t.Error("native arcx Arrow hook does not hand the handler's start to the helper")
+		}
+		return true
+	}
+	helperVar := ""
+	ast.Inspect(real.Body, func(node ast.Node) bool {
+		as, ok := node.(*ast.AssignStmt)
+		if ok && len(as.Lhs) == 1 && len(as.Rhs) == 1 && isHelperCall(as.Rhs[0]) {
+			if id, ok := as.Lhs[0].(*ast.Ident); ok {
+				helperVar = id.Name
+			}
+		}
+		return true
+	})
 	returnsHelper := false
 	ast.Inspect(real.Body, func(node ast.Node) bool {
 		ret, ok := node.(*ast.ReturnStmt)
 		if !ok || len(ret.Results) != 1 {
 			return true
 		}
-		if call, ok := ret.Results[0].(*ast.CallExpr); ok {
-			if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "serveArcxArrowIPCResult" {
-				returnsHelper = true
-				if len(call.Args) < 6 || !isIdent(call.Args[5], "start") {
-					t.Error("native arcx Arrow hook does not hand the handler's start to the helper")
-				}
-			}
+		if isHelperCall(ret.Results[0]) || (helperVar != "" && isIdent(ret.Results[0], helperVar)) {
+			returnsHelper = true
 		}
 		return true
 	})

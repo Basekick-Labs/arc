@@ -68,6 +68,48 @@ func compareScan(rec arrow.Record, oracle []scanRow) string {
 	return ""
 }
 
+// compareScanOrdered: arcX st-1 — an ordered scan with a LIMIT, compared IN ORDER, cell
+// by cell (values withheld). On a FLOAT column the sign of zero is not part of the answer
+// (DuckDB ties ±0, and its pick between tied rows is arbitrary), so "-0" equals "0"
+// there — and only there: a text "-0" is a different value from "0". Go prints every NaN
+// as "NaN" already.
+func compareScanOrdered(rec arrow.Record, oracle []scanRow) string {
+	arcx, err := scanRowsFromArcx(rec)
+	if err != nil {
+		return skipPrefix + "arcx decode error: " + err.Error()
+	}
+	if len(arcx) != len(oracle) {
+		return fmt.Sprintf("row count: arcx=%d duckdb=%d", len(arcx), len(oracle))
+	}
+	fields := rec.Schema().Fields()
+	isFloat := make([]bool, len(fields))
+	for i, f := range fields {
+		isFloat[i] = f.Type.ID() == arrow.FLOAT64
+	}
+	for i := range arcx {
+		a, o := arcx[i], oracle[i]
+		if len(a) != len(o) || len(a) != len(fields) {
+			return fmt.Sprintf("row %d of %d differs (column count; values withheld)", i, len(arcx))
+		}
+		for c := range a {
+			if a[c] == o[c] || (isFloat[c] && signlessZero(a[c]) == signlessZero(o[c])) {
+				continue
+			}
+			return fmt.Sprintf("row %d of %d differs in order (first differing column: %s; values withheld)",
+				i, len(arcx), logColumnName(fields[c].Name))
+		}
+	}
+	return ""
+}
+
+// signlessZero maps a rendered float cell "name=-0" to "name=0".
+func signlessZero(cell string) string {
+	if strings.HasSuffix(cell, "=-0") {
+		return cell[:len(cell)-2] + "0"
+	}
+	return cell
+}
+
 // firstDiffColumn names the first column whose cell differs, or "(row length)"
 // when the rows differ only in length. Returns a NAME, never a value.
 //
@@ -132,6 +174,12 @@ func arcxCell(col arrow.Array, row int) (string, error) {
 	switch a := col.(type) {
 	case *array.Int64:
 		return fmt.Sprintf("%d", a.Value(row)), nil
+	case *array.Int16, *array.Int32, *array.Uint16: // arcx ni-1 projected narrow columns
+		v, err := narrowIntValue(a, row)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("%d", v), nil
 	case *array.Float64:
 		return fmt.Sprintf("%v", a.Value(row)), nil
 	case *array.String:
@@ -157,13 +205,19 @@ func arcxCell(col arrow.Array, row int) (string, error) {
 
 // scanRowsFromRows renders DuckDB's *sql.Rows to the same name-keyed form. It reads
 // column names from the result and dynamically Scans each row into []interface{}.
-func scanRowsFromRows(rows *sql.Rows) ([]scanRow, error) {
+func scanRowsFromRows(rows *sql.Rows, maxRows int) ([]scanRow, error) {
 	cols, err := rows.Columns()
 	if err != nil {
 		return nil, err
 	}
 	var out []scanRow
 	for rows.Next() {
+		// The caller compares against an arcx result of maxRows-1 rows: one more
+		// already decides "row count" and reading the rest only holds memory the
+		// shadow cap exists to bound (a wide `*`, sel-1). 0: no bound.
+		if maxRows > 0 && len(out) >= maxRows {
+			break
+		}
 		holders := make([]interface{}, len(cols))
 		for i := range holders {
 			holders[i] = new(interface{})
@@ -189,6 +243,10 @@ func duckCell(v interface{}) string {
 	case int64:
 		return fmt.Sprintf("%d", x)
 	case int32:
+		return fmt.Sprintf("%d", int64(x))
+	case int16: // arcx ni-1: SMALLINT / USMALLINT columns
+		return fmt.Sprintf("%d", int64(x))
+	case uint16:
 		return fmt.Sprintf("%d", int64(x))
 	case float64:
 		return fmt.Sprintf("%v", x)

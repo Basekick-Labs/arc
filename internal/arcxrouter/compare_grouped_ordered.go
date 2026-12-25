@@ -186,9 +186,10 @@ func ordCols(items []string, keyCols []int, keys []OrderKey) ([]ordCol, bool) {
 
 // compareGroupedKeyOrdered: res-3 — a HAVING over an unstable item (oneSided =
 // Decision.HavingUnstable) with an ORDER BY over GROUP KEYS only and no LIMIT (the
-// recognizer refuses anything else). Unique keys leave no tie to reconcile, so the
-// engine's order is checked on its own rows and the row sets are then merged as in
-// the unordered comparison, where a one-sided group is a WARN.
+// recognizer refuses anything else). With no LIMIT the row set does not depend on
+// the order, so the engine's order is checked on its own rows — non-strictly, since
+// ordering by a subset of several keys can tie (mk-1) — and the row sets are then
+// merged as in the unordered comparison, where a one-sided group is a WARN.
 func compareGroupedKeyOrdered(rec arrow.Record, oracle []groupedRow, items []string, keyCols []int,
 	keys []OrderKey, oneSided string) string {
 	got, err := groupedFromArcx(rec, keyCols)
@@ -234,9 +235,13 @@ func compareGroupedKeyOrdered(rec arrow.Record, oracle []groupedRow, items []str
 //     with each other. The caller (verifyTopNTie) confirms it against a
 //     deterministic oracle before filing it. Anywhere else a one-sided row
 //     alarms.
+//  5. arcX go-1: with an OFFSET the FIRST class may straddle the head cut the same
+//     way (the window's row 0 can be any member of a class that began before it):
+//     a one-sided row tied with its side's row 0, both sides' row 0 tied, is a
+//     candidate under the same verification.
 func compareGroupedOrdered(rec arrow.Record, oracle []groupedRow, items []string, keyCols []int,
-	keys []OrderKey, hasLimit bool, limit int) string {
-	return compareGroupedOrderedMode(rec, oracle, items, keyCols, keys, hasLimit, limit, false)
+	keys []OrderKey, hasLimit bool, limit int, offset int64) string {
+	return compareGroupedOrderedMode(rec, oracle, items, keyCols, keys, hasLimit, limit, offset, false)
 }
 
 // compareGroupedOrderedMode: strict is the verification pass against an oracle
@@ -244,7 +249,7 @@ func compareGroupedOrdered(rec arrow.Record, oracle []groupedRow, items []string
 // same on both sides, so a one-sided row is tolerated only when the last ORDER
 // key is a tolerant float (a near-tie the engines may round apart).
 func compareGroupedOrderedMode(rec arrow.Record, oracle []groupedRow, items []string, keyCols []int,
-	keys []OrderKey, hasLimit bool, limit int, strict bool) string {
+	keys []OrderKey, hasLimit bool, limit int, offset int64, strict bool) string {
 	got, err := groupedFromArcx(rec, keyCols)
 	if err != nil {
 		return skipPrefix + "arcx grouped decode error: " + err.Error()
@@ -283,6 +288,8 @@ func compareGroupedOrderedMode(rec arrow.Record, oracle []groupedRow, items []st
 	gc := newGroupedCmp(items, keyCols, n)
 	// The cut can only fall inside a tie when both sides' last rows are tied.
 	truncated := hasLimit && n == limit && n > 0 && !tupleClearlyDiffers(cols, &got[n-1], &oracle[n-1])
+	// go-1: the head cut, symmetric — it exists whenever rows were skipped.
+	headCut := offset > 0 && n > 0 && !tupleClearlyDiffers(cols, &got[0], &oracle[0])
 	tieDiff := ""
 	ai := make([]int, 0, n)
 	di := make([]int, 0, n)
@@ -292,7 +299,8 @@ func compareGroupedOrderedMode(rec arrow.Record, oracle []groupedRow, items []st
 			tupleClearlyDiffers(cols, &oracle[end-1], &oracle[end])) {
 			end++
 		}
-		cut := end == n && truncated
+		tailCut := end == n && truncated
+		headClass := start == 0 && headCut
 		// Match the class by group key: sort both index sets by key and merge —
 		// O(k log k) per class (review H3; a bucket-ordered composite result is
 		// often ONE class of every row).
@@ -307,9 +315,11 @@ func compareGroupedOrderedMode(rec arrow.Record, oracle []groupedRow, items []st
 		// with its own side's last row it is a tiediff candidate (verified by the
 		// caller against a deterministic oracle); anywhere else it alarms.
 		oneSided := func(r *groupedRow, side []groupedRow, idx int) string {
-			if cut && !tupleClearlyDiffers(cols, r, &side[n-1]) && (!strict || cols[len(cols)-1].tolerant) {
+			atCut := (tailCut && !tupleClearlyDiffers(cols, r, &side[n-1])) ||
+				(headClass && !tupleClearlyDiffers(cols, r, &side[0]))
+			if atCut && (!strict || cols[len(cols)-1].tolerant) {
 				if tieDiff == "" {
-					tieDiff = fmt.Sprintf("grouped row %d of %d: a different group tied at the LIMIT cut (values withheld)", idx, n)
+					tieDiff = fmt.Sprintf("grouped row %d of %d: a different group tied at the LIMIT/OFFSET cut (values withheld)", idx, n)
 				}
 				return ""
 			}
@@ -343,6 +353,83 @@ func compareGroupedOrderedMode(rec arrow.Record, oracle []groupedRow, items []st
 	// (which re-runs the cell rules against a deterministic oracle) can.
 	if tieDiff != "" {
 		return "tiediff:" + tieDiff
+	}
+	return gc.deferred()
+}
+
+// verifyWindowFull: arcX go-1 M-B. In the strict pass a tolerant (float) last ORDER key
+// still lets a one-sided row through (the engines may round a near-tie apart), so a
+// wrong value or a shifted window could be filed as a verified tie. Here `full` is
+// DuckDB's ENTIRE ordered result under the engine's tie-break (no LIMIT, no OFFSET),
+// and the arcx window must (0) have the window's length, then every row must (1) be a
+// group DuckDB has, with cells passing the shared rules, (2) carry ORDER values tied
+// with DuckDB's row at the same GLOBAL position (offset + i) — a shift across distinct
+// values fails here — and (3) appear once.
+func verifyWindowFull(rec arrow.Record, full []groupedRow, items []string, keyCols []int,
+	keys []OrderKey, hasLimit bool, limit int, offset int64) string {
+	got, err := groupedFromArcx(rec, keyCols)
+	if err != nil {
+		return skipPrefix + "arcx grouped decode error: " + err.Error()
+	}
+	nCells := len(items) - len(keyCols)
+	for i := range got {
+		if len(got[i].keys) != len(keyCols) || len(got[i].cells) != nCells {
+			return fmt.Sprintf("grouped row %d differs (arcx column arity)", i)
+		}
+	}
+	for i := range full {
+		if len(full[i].keys) != len(keyCols) || len(full[i].cells) != nCells {
+			return skipPrefix + "duckdb grouped result has an unexpected column arity"
+		}
+	}
+	cols, ok := ordCols(items, keyCols, keys)
+	if !ok {
+		return skipPrefix + "ORDER BY position out of range"
+	}
+	normalizeNullParts(got)
+	normalizeNullParts(full)
+	// The position check trusts DuckDB's order; outside the comparator's model of it
+	// (a setting, a collation) it says nothing about arcx — skip, as res-2 M4 does.
+	for i := 1; i < len(full); i++ {
+		if c, ok := tupleCmp(cols, &full[i-1], &full[i]); !ok || c > 0 {
+			return skipPrefix + "duckdb rows not in the modelled ORDER BY order"
+		}
+	}
+	want := int64(len(full)) - offset
+	if want < 0 {
+		want = 0
+	}
+	if hasLimit && int64(limit) < want {
+		want = int64(limit)
+	}
+	n := len(got)
+	if int64(n) != want {
+		return fmt.Sprintf("grouped row count differs (arcx=%d, DuckDB's window=%d)", n, want)
+	}
+	byKey := make([]int, len(full))
+	for i := range byKey {
+		byKey[i] = i
+	}
+	sort.Slice(byKey, func(x, y int) bool { return groupedLess(&full[byKey[x]], &full[byKey[y]]) })
+	gc := newGroupedCmp(items, keyCols, n)
+	seen := make([]bool, len(full))
+	for i := range got {
+		pos := offset + int64(i)
+		j := sort.Search(len(byKey), func(x int) bool { return !groupedLess(&full[byKey[x]], &got[i]) })
+		if j == len(byKey) || !groupedKeyEq(&full[byKey[j]], &got[i]) {
+			return fmt.Sprintf("grouped row %d of %d differs (group absent from DuckDB, values withheld)", i, n)
+		}
+		o := byKey[j]
+		if seen[o] {
+			return fmt.Sprintf("grouped row %d of %d repeats a group (values withheld)", i, n)
+		}
+		seen[o] = true
+		if msg := gc.rowCells(i, &got[i], &full[o]); msg != "" {
+			return msg
+		}
+		if tupleClearlyDiffers(cols, &full[o], &full[pos]) {
+			return fmt.Sprintf("grouped row %d of %d is not tied with DuckDB's row at that position (values withheld)", i, n)
+		}
 	}
 	return gc.deferred()
 }

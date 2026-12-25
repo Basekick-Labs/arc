@@ -5,6 +5,7 @@ package arcxrouter
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -136,8 +137,8 @@ func TestGroupedAggRecognized(t *testing.T) {
 			"SELECT host, sum(f), min(f) FROM cpu WHERE f > 1.5 OR host = 'b' GROUP BY 1",
 			[]string{"host", "sum(f)", "min(f)"}, "host", "f > 1.5 OR host = 'b'",
 		},
-		// agg-3: the time-bucket key + ORDER BY on the key. Since agg-3c,
-		// groupKey carries only the TAG key — "" for bucket-only queries (the
+		// agg-3: the time-bucket key + ORDER BY on the key. Since agg-3c the
+		// key column carries only TAG keys — "" for bucket-only queries (the
 		// bucket travels as validated parts).
 		{
 			"SELECT date_trunc('minute', time), count(*), avg(cpu_user) FROM cpu WHERE time >= '2026-01-01T00:00:00Z' GROUP BY 1 ORDER BY 1",
@@ -175,33 +176,29 @@ func TestGroupedAggRecognized(t *testing.T) {
 		if !ok || m.shape != ShapeScanAggGrouped {
 			t.Fatalf("should be scan_agg_grouped: %s (got %q, %t)", c.sql, m.shape, ok)
 		}
-		if !reflect.DeepEqual(m.aggItems, c.items) || m.groupKey != c.key || m.whereText != c.whereText {
-			t.Fatalf("items/key/where = %v/%q/%q, want %v/%q/%q: %s",
-				m.aggItems, m.groupKey, m.whereText, c.items, c.key, c.whereText, c.sql)
+		if !reflect.DeepEqual(m.aggItems, c.items) || strings.Join(m.tagKeys, ",") != c.key || m.whereText != c.whereText {
+			t.Fatalf("items/keys/where = %v/%q/%q, want %v/%q/%q: %s",
+				m.aggItems, m.tagKeys, m.whereText, c.items, c.key, c.whereText, c.sql)
 		}
 	}
 }
 
 func TestGroupedAggDeclines(t *testing.T) {
 	for _, sql := range []string{
-		// Outside the allow-listed subclass — the engine serves wider grouped
-		// shapes but they have NOT cleared the perf gate.
-		"SELECT host, sum(a * b) FROM cpu GROUP BY host",               // expression arg
-		"SELECT host, sum(DISTINCT x) FROM cpu GROUP BY host",          // DISTINCT (cd-1 is count only)
-		"SELECT host, region, count(*) FROM cpu GROUP BY host, region", // multi-key
-		"SELECT host FROM cpu GROUP BY host",                           // no count
-		"SELECT count(*) FROM cpu GROUP BY host",                       // key not projected
-		"SELECT host, count(*) FROM cpu GROUP BY region",               // wrong key
-		"SELECT host, count(*) FROM cpu GROUP BY 2",                    // position at count
+		// Outside the routed subclass: forms the router does not admit.
+		"SELECT host, sum(a * b) FROM cpu GROUP BY host",      // expression arg
+		"SELECT host, sum(DISTINCT x) FROM cpu GROUP BY host", // DISTINCT (cd-1 is count only)
+		"SELECT host FROM cpu GROUP BY host",                  // no count
+		"SELECT count(*) FROM cpu GROUP BY host",              // key not projected
+		"SELECT host, count(*) FROM cpu GROUP BY region",      // wrong key
+		"SELECT host, count(*) FROM cpu GROUP BY 2",           // position at count
 		// ORDER BY keys / aggregates and DESC are served since res-2 (see
-		// topn_test.go); LIMIT without ORDER BY still declines.
-		"SELECT host, count(*) FROM cpu GROUP BY host LIMIT 5",
+		// topn_test.go); LIMIT without ORDER BY since gl-1 (member_test.go).
 		// WHERE joined the class (mimalloc slice) — but ONLY through the shared
 		// reserializeWhere vocabulary; anything it declines stays declined here.
 		"SELECT host, count(*) FROM cpu WHERE GROUP BY host",                   // empty WHERE
 		"SELECT host, count(*) FROM cpu WHERE x > GROUP BY host",               // dangling atom
 		"SELECT host, count(*) FROM cpu WHERE lower(host) = 'a' GROUP BY host", // fn call in WHERE
-		"SELECT host, count(*) FROM cpu WHERE x > 1 GROUP BY host LIMIT 5",     // trailing after GROUP BY
 	} {
 		if m, ok := eligibleShape(sql); ok && m.shape == ShapeScanAggGrouped {
 			t.Fatalf("must not match scan_agg_grouped: %s", sql)
@@ -272,9 +269,8 @@ func TestEpochMathBucketDeclines(t *testing.T) {
 
 func TestCompositeKeyDeclines(t *testing.T) {
 	for _, sql := range []string{
-		// Two TAG keys ride the generic engine path that measured 1.4-2.4x
-		// BEHIND at corpus scale — off the list until its own bench (agg-3c).
-		"SELECT host, region, count(*) FROM cpu GROUP BY 1, 2",
+		// A bucket composes with ONE tag only: bucket + 2 tags is outside mk-1's
+		// evidence (multi_tag_test.go covers tag-only keys).
 		"SELECT date_trunc('hour', time), host, region, count(*) FROM cpu GROUP BY 1, 2, 3",
 		// Two buckets.
 		"SELECT date_trunc('hour', time), date_trunc('minute', time), count(*) FROM cpu GROUP BY 1, 2",

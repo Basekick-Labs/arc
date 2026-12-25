@@ -17,6 +17,7 @@ package arcxrouter
 import (
 	"database/sql"
 	"fmt"
+	"math"
 	"sort"
 	"time"
 
@@ -210,22 +211,35 @@ func toMicros(v int64, unit arrow.TimeUnit) int64 {
 // reduced to a nullable int64 (count and int-min/max are already int64;
 // timestamps become µs epoch; NULL is represented explicitly).
 
-// scalarValue is one comparable cell: an int64 (or µs epoch for a timestamp), or
-// NULL. Everything the scalar shapes produce reduces to this.
+// scalarValue is one comparable cell: an int64 (or µs epoch for a timestamp), a
+// string (arcX tm-1 text min/max), a float (the bare min/max over a DOUBLE that tm-1's
+// footer fall-through now serves), or NULL.
 type scalarValue struct {
-	isNull bool
-	v      int64
+	isNull  bool
+	v       int64
+	isStr   bool
+	s       string
+	isFloat bool
+	f       float64
 }
 
+// String names the KIND only: a scalar may be tenant text, and shadow diagnostics never
+// carry values (a stray %v on a scalarValue must not leak one).
 func (s scalarValue) String() string {
-	if s.isNull {
+	switch {
+	case s.isNull:
 		return "NULL"
+	case s.isStr:
+		return "text"
+	case s.isFloat:
+		return "float"
 	}
-	return fmt.Sprintf("%d", s.v)
+	return "int"
 }
 
-// scalarFromArcx extracts the single cell from arcx's 1x1 result. Accepts Int64
-// (count(col), int min/max) or Timestamp (min/max(time)); NULL is honored.
+// scalarFromArcx extracts the single cell from arcx's 1x1 result: Int64 (count(col),
+// int min/max), a narrow int (ni-1), Timestamp (min/max(time)), Utf8 (tm-1 text
+// min/max) or Float64 (tm-1's bare float min/max); NULL is honored.
 func scalarFromArcx(rec arrow.Record) (scalarValue, error) {
 	if rec.NumCols() != 1 {
 		return scalarValue{}, fmt.Errorf("arcx scalar expected 1 col, got %d", rec.NumCols())
@@ -239,12 +253,31 @@ func scalarFromArcx(rec arrow.Record) (scalarValue, error) {
 			return scalarValue{isNull: true}, nil
 		}
 		return scalarValue{v: col.Value(0)}, nil
+	case *array.Int16, *array.Int32, *array.Uint16: // arcx ni-1 narrow min/max
+		if col.IsNull(0) {
+			return scalarValue{isNull: true}, nil
+		}
+		v, err := narrowIntValue(col, 0)
+		if err != nil {
+			return scalarValue{}, err
+		}
+		return scalarValue{v: v}, nil
 	case *array.Timestamp:
 		if col.IsNull(0) {
 			return scalarValue{isNull: true}, nil
 		}
 		unit := col.DataType().(*arrow.TimestampType).Unit
 		return scalarValue{v: toMicros(int64(col.Value(0)), unit)}, nil
+	case *array.String: // arcX tm-1 text min/max
+		if col.IsNull(0) {
+			return scalarValue{isNull: true}, nil
+		}
+		return scalarValue{isStr: true, s: col.Value(0)}, nil
+	case *array.Float64: // arcX tm-1 / ni-fall: bare float min/max
+		if col.IsNull(0) {
+			return scalarValue{isNull: true}, nil
+		}
+		return scalarValue{isFloat: true, f: col.Value(0)}, nil
 	default:
 		return scalarValue{}, fmt.Errorf("arcx scalar unexpected col type %T", rec.Column(0))
 	}
@@ -284,27 +317,76 @@ func scalarFromRows(rows *sql.Rows) (scalarValue, error) {
 		return scalarValue{isNull: true}, nil
 	case int64:
 		return scalarValue{v: x}, nil
+	case int16: // arcx ni-1: narrow min/max keep the column type
+		return scalarValue{v: int64(x)}, nil
+	case int32:
+		return scalarValue{v: int64(x)}, nil
+	case uint16:
+		return scalarValue{v: int64(x)}, nil
 	case time.Time:
 		return scalarValue{v: x.UnixMicro()}, nil
+	case string: // arcX tm-1 text min/max
+		return scalarValue{isStr: true, s: x}, nil
+	case float64:
+		return scalarValue{isFloat: true, f: x}, nil
 	default:
 		return scalarValue{}, fmt.Errorf("duckdb scalar unexpected type %T", raw)
 	}
 }
 
 // compareScalar returns "" if arcx's scalar matches DuckDB's, else a short diff.
-func compareScalar(rec arrow.Record, oracle scalarValue) string {
+func compareScalar(rec arrow.Record, oracle scalarValue, shape string) string {
 	got, err := scalarFromArcx(rec)
 	if err != nil {
 		return skipPrefix + "arcx scalar decode error: " + err.Error()
 	}
-	if got.isNull != oracle.isNull || (!got.isNull && got.v != oracle.v) {
+	// A float MAX where arcx says NaN and DuckDB a FINITE number: DuckDB answered a
+	// single stats-bearing file from Parquet stats, which EXCLUDE NaN, while its own
+	// scan (and arcx) order NaN largest — a recorded oracle difference (arcX tm-1).
+	// Narrow on purpose (review H1): a `min` is never legitimately NaN-vs-finite (an
+	// all-NaN file carries no stats, so DuckDB scans), and a ±Inf DuckDB answer proves
+	// it scanned; both stay the alarm. Accepted residual risk, as with the agg-8 shape
+	// statistics: an arcx max that INVENTS a NaN over NaN-free data is filed here too —
+	// the comparator sees neither the file count nor the stats, so it cannot confirm
+	// DuckDB's stats shortcut; the engine's differential fixtures are the guard.
+	if shape == ShapeMaxCol && got.isFloat && oracle.isFloat && math.IsNaN(got.f) &&
+		!math.IsNaN(oracle.f) && !math.IsInf(oracle.f, 0) {
+		return "oraclediff:float max: arcx NaN vs a finite DuckDB answer (DuckDB's NaN-free footer statistics; values withheld)"
+	}
+	if got.isNull != oracle.isNull || (!got.isNull && !scalarEqual(got, oracle)) {
 		// NO VALUES (see compareCanonical): report the divergence CLASS only.
 		if got.isNull != oracle.isNull {
 			return fmt.Sprintf("scalar differs (null-ness: arcx_null=%t duckdb_null=%t)", got.isNull, oracle.isNull)
 		}
+		if got.String() != oracle.String() {
+			// Kinds only (String never prints a value).
+			return fmt.Sprintf("scalar differs (kind: arcx=%s duckdb=%s)", got, oracle)
+		}
 		return "scalar differs (both non-null, values withheld from log)"
 	}
 	return ""
+}
+
+// scalarEqual compares two non-NULL scalars of the same kind. Text compares exactly
+// (min/max return one stored value). A float min/max is also a stored value, so it is
+// exact too, with the multi-agg comparator's equality rules: two NaNs agree (NaN is a
+// real shared answer: DuckDB orders it largest), and -0 == +0 (DuckDB's ±0 pick is
+// encounter-order dependent — first on 1.5.6, last on 2.0.0 — so the sign is not part
+// of the answer; agg-1 plan F2).
+func scalarEqual(a, d scalarValue) bool {
+	switch {
+	case a.isStr || d.isStr:
+		return a.isStr && d.isStr && a.s == d.s
+	case a.isFloat || d.isFloat:
+		if !(a.isFloat && d.isFloat) {
+			return false
+		}
+		if math.IsNaN(a.f) || math.IsNaN(d.f) {
+			return math.IsNaN(a.f) && math.IsNaN(d.f)
+		}
+		return a.f == d.f
+	}
+	return a.v == d.v
 }
 
 // isScalarShape reports whether a shape produces a single-cell result compared via
@@ -316,4 +398,21 @@ func isScalarShape(shape string) bool {
 	default:
 		return false
 	}
+}
+
+// narrowIntValue widens one non-null cell of an arcx SMALLINT / INTEGER / USMALLINT
+// column (arcx ni-1: group keys, min/max and projections over those columns keep the
+// column type, as DuckDB's do) to int64, which every comparator form already holds.
+// Callers type-switch to exactly these three array types first; any other type is an
+// error (a comparison failure), never a panic on the shadow path.
+func narrowIntValue(col arrow.Array, row int) (int64, error) {
+	switch a := col.(type) {
+	case *array.Int16:
+		return int64(a.Value(row)), nil
+	case *array.Int32:
+		return int64(a.Value(row)), nil
+	case *array.Uint16:
+		return int64(a.Value(row)), nil
+	}
+	return 0, fmt.Errorf("narrowIntValue: unexpected column type %T", col)
 }

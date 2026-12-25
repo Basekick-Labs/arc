@@ -40,6 +40,19 @@ var errShadowAssembly = errors.New("arcx shadow: could not assemble the arcx res
 // comparison, not the engine work already done.
 const ShadowMaxRows = 1_000_000
 
+// ShadowMaxCells bounds the same memory for a WIDE result: the comparison's cost is per
+// cell, and the sizing above is 5 columns at the row cap. A 105-column `SELECT *`
+// (sel-1) at the row cap would be ~20× that.
+const ShadowMaxCells = 5 * ShadowMaxRows
+
+// shadowRowCap is the row cap for a result of ncols columns.
+func shadowRowCap(ncols int) int {
+	if ncols <= 0 {
+		return ShadowMaxRows
+	}
+	return min(ShadowMaxRows, ShadowMaxCells/ncols)
+}
+
 // skipPrefix marks a comparator result that is a HOST-side failure to produce the
 // comparison input — not an engine disagreement. runShadow reports these as a SKIP
 // with a warning, never as ArcxShadowMismatch. Mirrors the existing "argdiff:"
@@ -52,6 +65,12 @@ const ShadowMaxRows = 1_000_000
 // the gotcha-#4 violation this slice exists to close; closing it on one comparator
 // and not the other four would have left it live on most shapes.
 const skipPrefix = "skip:"
+
+// skipCapPrefix is a skip for SIZE (go-1: the full tie verification read past its row
+// cap), reported as skipped_cap like the drain's truncation, not as a host failure.
+// It starts with skipPrefix, so every caller that only knows skipPrefix still treats
+// it as a skip.
+const skipCapPrefix = skipPrefix + "cap:"
 
 // drainReaderToRecord pulls every batch from a streaming reader and concatenates them into
 // ONE arrow.Record (the shadow comparators take a single Record). Each batch is Retained on

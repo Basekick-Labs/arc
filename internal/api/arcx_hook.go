@@ -75,6 +75,7 @@ func (h *QueryHandler) tryArcxRouter(
 		Metrics:      arcxMetrics{logger: h.logger},
 		Mode:         mode,
 		ConvertedSQL: convertedSQL,
+		IsAnchorFor:  h.fieldSchema.IsLocalAnchorFor,
 		// Capture the per-request governance cap, timeout ctx/cancel, and registry
 		// callbacks in the streamer closure so the arcx serve path enforces the SAME
 		// cap/timeout and records the SAME metrics as the DuckDB path (a hardcoded 0
@@ -135,6 +136,7 @@ func (h *QueryHandler) tryArcxRouterArrow(
 		Metrics:      arcxMetrics{logger: h.logger},
 		Mode:         mode,
 		ConvertedSQL: convertedSQL,
+		IsAnchorFor:  h.fieldSchema.IsLocalAnchorFor,
 		AllowedDirs:  h.db.AllowedDirectories(),
 	}
 	d := arcxrouter.Decide(rawSQL, headerDB, deps)
@@ -153,11 +155,19 @@ func (h *QueryHandler) tryArcxRouterArrow(
 	// reader and keeps it reachable until the final read, applies the
 	// governance cap and publishes the DuckDB Arrow path's trailers. It
 	// declines, with the reader released, when execCtx ended while the engine
-	// ran; DuckDB then answers 504 or 500 before any body.
-	return h.serveArcxArrowIPCResult(
+	// ran; DuckDB then answers 504 or 500 before any body. Only here is it known
+	// whether arcx answered, so the serve outcome is counted here (RunArrow
+	// leaves it to its caller): a too-slow engine is `canceled`, not `served`.
+	served = h.serveArcxArrowIPCResult(
 		c.Context(), execCtx, cancel, reader, governanceMaxRows, start,
 		onRows, onDisconnect, onComplete, onFail,
 	)
+	outcome := metrics.ServeServed
+	if !served {
+		outcome = metrics.ServeCanceled
+	}
+	deps.Metrics.ArcxServeOutcome(d.Shape, outcome)
+	return served
 }
 
 // serveArcxResult streams a single arcx arrow.Record to the response in the
@@ -358,11 +368,9 @@ func (h *QueryHandler) serveArcxResult(
 	return true
 }
 
-// arcxMetrics is a logger-backed implementation of the router's Metrics interface.
-// Phase 1 shadow observability rides on structured logs (the ERROR-level mismatch
-// alarm is the load-bearing signal); wiring dedicated Prometheus counters into
-// internal/metrics is a follow-up that would touch the shared metrics struct, so
-// it's deliberately deferred to keep this change isolated.
+// arcxMetrics implements the router's Metrics interface on the closed-label
+// counter tables in internal/metrics (arcx_shadow, arcx_serve — JSON metrics only,
+// no Prometheus exposition yet) plus structured logs.
 type arcxMetrics struct {
 	logger zerolog.Logger
 }
@@ -395,10 +403,14 @@ func (m arcxMetrics) ArcxShadowError(shape string) {
 	metrics.Get().IncArcxShadowOutcome(metrics.ShadowError)
 	m.logger.Warn().Str("shape", shape).Msg("arcx shadow: error metric")
 }
-func (m arcxMetrics) ArcxServeError(shape string) {
-	// SERVE-path engine failure. Kept out of the shadow counters so a serve-mode
-	// dashboard does not report "shadow errors" while no shadow run exists.
-	m.logger.Warn().Str("shape", shape).Msg("arcx serve: error metric")
+func (m arcxMetrics) ArcxServeOutcome(shape, outcome string) {
+	// Kept out of the shadow counters so a serve-mode dashboard does not report
+	// "shadow errors" while no shadow run exists. Only the alarm bucket logs: the
+	// router already logged the cause, and `served` fires on every served query.
+	metrics.Get().IncArcxServeOutcome(outcome)
+	if outcome == metrics.ServeError {
+		m.logger.Warn().Str("shape", shape).Msg("arcx serve: error metric")
+	}
 }
 func (m arcxMetrics) ArcxShadowOracleError(shape string) {
 	metrics.Get().IncArcxShadowOutcome(metrics.ShadowOracleError)

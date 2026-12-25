@@ -57,7 +57,7 @@ func TestBuildGroupedSQL(t *testing.T) {
 	paths := "['/p.parquet']"
 	got, ok := buildGroupedSQL(Decision{
 		AggItems: []string{"count(*)", "host"},
-		GroupKey: "host",
+		TagKeys:  []string{"host"},
 	}, paths)
 	// agg-3: GROUP BY (and ORDER BY) emit by POSITION — valid for bare keys and
 	// bucket keys alike, and no identifier text reaches the emitted clause.
@@ -69,7 +69,7 @@ func TestBuildGroupedSQL(t *testing.T) {
 	// path array and GROUP BY, mirroring buildScanAggSQL.
 	got, ok = buildGroupedSQL(Decision{
 		AggItems:  []string{"host", "count(*)", "avg(cpu_user)"},
-		GroupKey:  "host",
+		TagKeys:   []string{"host"},
 		WhereText: "cpu_user > 90",
 	}, paths)
 	want = "SELECT host, count(*), avg(cpu_user) FROM read_parquet(['/p.parquet']) WHERE cpu_user > 90 GROUP BY 1"
@@ -77,7 +77,7 @@ func TestBuildGroupedSQL(t *testing.T) {
 		t.Fatalf("got (%q, %t), want %q", got, ok, want)
 	}
 	// agg-3 bucket key + ORDER BY: the bucket text is REBUILT from the validated
-	// parts (BucketUnit/BucketCol), never taken from GroupKey.
+	// parts (BucketUnit/BucketCol), never taken from an item's text.
 	got, ok = buildGroupedSQL(Decision{
 		AggItems:   []string{"date_trunc('minute', time)", "count(*)", "avg(cpu_user)"},
 		BucketUnit: "minute",
@@ -118,10 +118,10 @@ func TestBuildGroupedSQL(t *testing.T) {
 			AggItems:   []string{"date_trunc('minute', x)", "count(*)"},
 			BucketUnit: "minute", BucketCol: "x; DROP",
 		},
-		{AggItems: []string{"count(*)"}, GroupKey: "host"},                         // no key item
-		{AggItems: []string{"host", "count(*)"}, GroupKey: "h; DROP"},              // unsafe key
-		{AggItems: []string{"host", "approx_count_distinct(x)"}, GroupKey: "host"}, // unknown fn item
-		{AggItems: []string{"host", "host", "count(*)"}, GroupKey: "host"},         // repeated key
+		{AggItems: []string{"count(*)"}, TagKeys: []string{"host"}},                         // no key item
+		{AggItems: []string{"host", "count(*)"}, TagKeys: []string{"h; DROP"}},              // unsafe key
+		{AggItems: []string{"host", "approx_count_distinct(x)"}, TagKeys: []string{"host"}}, // unknown fn item
+		{AggItems: []string{"host", "host", "count(*)"}, TagKeys: []string{"host"}},         // repeated key
 	} {
 		if got, ok := buildGroupedSQL(d, paths); ok {
 			t.Fatalf("must decline unsafe decision %v, got %q", d, got)
@@ -137,7 +137,7 @@ func TestBuildGroupedSQLComposite(t *testing.T) {
 			"to_timestamp((epoch_ns(time) // 1000000000 // 300) * 300) AS time",
 			"host", "avg(cpu_user)",
 		},
-		GroupKey:       "host",
+		TagKeys:        []string{"host"},
 		EpochWidthSecs: 300,
 		BucketCol:      "time",
 		BucketAlias:    "time",
@@ -151,7 +151,7 @@ func TestBuildGroupedSQLComposite(t *testing.T) {
 	// an explicit LIMIT (LIMIT 0 included — adversarial B2).
 	got, ok = buildGroupedSQL(Decision{
 		AggItems:   []string{"date_trunc('hour', time)", "host", "count(*)"},
-		GroupKey:   "host",
+		TagKeys:    []string{"host"},
 		BucketUnit: "hour",
 		BucketCol:  "time",
 		OrderKeys:  []OrderKey{{Pos: 3, Desc: true}, {Pos: 2, NullsFirst: true}},
@@ -167,7 +167,7 @@ func TestBuildGroupedSQLComposite(t *testing.T) {
 	// LIMIT and reads with union_by_name like Arc's own queries.
 	got, ok = buildGroupedSQL(Decision{
 		AggItems:       []string{"date_trunc('hour', time)", "host", "count(*)"},
-		GroupKey:       "host",
+		TagKeys:        []string{"host"},
 		BucketUnit:     "hour",
 		BucketCol:      "time",
 		OrderKeys:      []OrderKey{{Pos: 3, Desc: true}},
@@ -179,17 +179,45 @@ func TestBuildGroupedSQLComposite(t *testing.T) {
 	if !ok || got != want {
 		t.Fatalf("got (%q, %t), want %q", got, ok, want)
 	}
+	// arcX go-1: OFFSET after the LIMIT (and alone), in the tie-break variant too; the
+	// full variant (M-B) drops both so it sees every group.
+	og := Decision{
+		AggItems:  []string{"host", "count(*)"},
+		TagKeys:   []string{"host"},
+		OrderKeys: []OrderKey{{Pos: 2, Desc: true}},
+		HasLimit:  true,
+		Limit:     10,
+		Offset:    1000,
+	}
+	for _, c := range []struct {
+		mut  func(*Decision)
+		want string
+	}{
+		{func(*Decision) {}, "SELECT host, count(*) FROM read_parquet(['/p.parquet']) GROUP BY 1 ORDER BY 2 DESC NULLS LAST LIMIT 10 OFFSET 1000"},
+		{func(d *Decision) { d.HasLimit, d.Limit = false, 0 }, "SELECT host, count(*) FROM read_parquet(['/p.parquet']) GROUP BY 1 ORDER BY 2 DESC NULLS LAST OFFSET 1000"},
+		{func(d *Decision) { d.Offset = 0 }, "SELECT host, count(*) FROM read_parquet(['/p.parquet']) GROUP BY 1 ORDER BY 2 DESC NULLS LAST LIMIT 10"},
+		{func(d *Decision) { d.tieBreakOracle = true }, "SELECT host, count(*) FROM read_parquet(['/p.parquet'], union_by_name=true) GROUP BY 1 ORDER BY 2 DESC NULLS LAST, 1 ASC NULLS LAST LIMIT 10 OFFSET 1000"},
+		{func(d *Decision) { d.tieBreakOracle, d.fullOracle = true, true }, "SELECT host, count(*) FROM read_parquet(['/p.parquet'], union_by_name=true) GROUP BY 1 ORDER BY 2 DESC NULLS LAST, 1 ASC NULLS LAST LIMIT 200001"},
+	} {
+		d := og
+		c.mut(&d)
+		if got, ok := buildGroupedSQL(d, paths); !ok || got != c.want {
+			t.Fatalf("got (%q, %t), want %q", got, ok, c.want)
+		}
+	}
 	base := func() Decision {
-		return Decision{AggItems: []string{"host", "count(*)", "arg_max(v, time)"}, GroupKey: "host"}
+		return Decision{AggItems: []string{"host", "count(*)", "arg_max(v, time)"}, TagKeys: []string{"host"}}
 	}
 	for name, mut := range map[string]func(*Decision){
-		"refused target":  func(d *Decision) { d.OrderKeys = []OrderKey{{Pos: 3}} },
-		"position 0":      func(d *Decision) { d.OrderKeys = []OrderKey{{Pos: 0}} },
-		"position past":   func(d *Decision) { d.OrderKeys = []OrderKey{{Pos: 4}} },
-		"limit, no order": func(d *Decision) { d.HasLimit, d.Limit = true, 5 },
-		"negative limit":  func(d *Decision) { d.OrderKeys, d.HasLimit, d.Limit = []OrderKey{{Pos: 2}}, true, -1 },
-		"oversized limit": func(d *Decision) { d.OrderKeys, d.HasLimit, d.Limit = []OrderKey{{Pos: 2}}, true, maxTopNLimit+1 },
-		"five keys":       func(d *Decision) { d.OrderKeys = []OrderKey{{Pos: 1}, {Pos: 2}, {Pos: 1}, {Pos: 2}, {Pos: 1}} },
+		"refused target":                  func(d *Decision) { d.OrderKeys = []OrderKey{{Pos: 3}} },
+		"position 0":                      func(d *Decision) { d.OrderKeys = []OrderKey{{Pos: 0}} },
+		"position past":                   func(d *Decision) { d.OrderKeys = []OrderKey{{Pos: 4}} },
+		"negative limit":                  func(d *Decision) { d.OrderKeys, d.HasLimit, d.Limit = []OrderKey{{Pos: 2}}, true, -1 },
+		"oversized limit":                 func(d *Decision) { d.OrderKeys, d.HasLimit, d.Limit = []OrderKey{{Pos: 2}}, true, maxTopNLimit+1 },
+		"five keys":                       func(d *Decision) { d.OrderKeys = []OrderKey{{Pos: 1}, {Pos: 2}, {Pos: 1}, {Pos: 2}, {Pos: 1}} },
+		"negative offset":                 func(d *Decision) { d.OrderKeys, d.Offset = []OrderKey{{Pos: 2}}, -1 },
+		"full read without the tie-break": func(d *Decision) { d.OrderKeys, d.fullOracle = []OrderKey{{Pos: 2}}, true },
+		"membership base with an order":   func(d *Decision) { d.OrderKeys, d.memberOracle = []OrderKey{{Pos: 2}}, true },
 	} {
 		d := base()
 		mut(&d)

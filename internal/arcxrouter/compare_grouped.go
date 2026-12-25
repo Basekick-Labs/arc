@@ -127,6 +127,18 @@ func groupedFromArcx(rec arrow.Record, keyCols []int) ([]groupedRow, error) {
 					} else {
 						p.i = col.Value(r)
 					}
+				// arcx ni-1: a key over SMALLINT / INTEGER / USMALLINT keeps its type.
+				case *array.Int16, *array.Int32, *array.Uint16:
+					p.isI = true
+					if col.IsNull(r) {
+						p.isNull = true
+					} else {
+						v, err := narrowIntValue(col, r)
+						if err != nil {
+							return nil, err
+						}
+						p.i = v
+					}
 				// agg-3 bucket key: compare as epoch µs (typed, never a string).
 				case *array.Timestamp:
 					p.isI = true
@@ -161,6 +173,16 @@ func groupedFromArcx(rec arrow.Record, keyCols []int) ([]groupedRow, error) {
 				} else {
 					row.cells = append(row.cells, aggCell{isInt: true, i: big.NewInt(int64(col.Value(r)))})
 				}
+			case *array.Int16, *array.Int32, *array.Uint16: // arcx ni-1 narrow min/max
+				if col.IsNull(r) {
+					row.cells = append(row.cells, aggCell{isNull: true})
+				} else {
+					v, err := narrowIntValue(col, r)
+					if err != nil {
+						return nil, err
+					}
+					row.cells = append(row.cells, aggCell{isInt: true, i: big.NewInt(v)})
+				}
 			case *array.Boolean: // agg-6b' bool_and / bool_or
 				if col.IsNull(r) {
 					row.cells = append(row.cells, aggCell{isNull: true})
@@ -192,12 +214,19 @@ func groupedFromArcx(rec arrow.Record, keyCols []int) ([]groupedRow, error) {
 }
 
 func groupedFromRows(rows *sql.Rows, keyCols []int) ([]groupedRow, error) {
+	return groupedFromRowsN(rows, keyCols, -1)
+}
+
+// groupedFromRowsN is groupedFromRows reading at most max rows (max < 0: all). The gl-1
+// membership check reads DuckDB's result one past arcx's count: past that the mismatch
+// is known, and a short arcx answer must not make the shadow decode a huge result.
+func groupedFromRowsN(rows *sql.Rows, keyCols []int, max int) ([]groupedRow, error) {
 	cols, err := rows.Columns()
 	if err != nil {
 		return nil, err
 	}
 	var out []groupedRow
-	for rows.Next() {
+	for (max < 0 || len(out) < max) && rows.Next() {
 		raw := make([]interface{}, len(cols))
 		ptrs := make([]interface{}, len(cols))
 		for i := range raw {
@@ -220,6 +249,15 @@ func groupedFromRows(rows *sql.Rows, keyCols []int) ([]groupedRow, error) {
 				case int64:
 					p.isI = true
 					p.i = x
+				case int16: // arcx ni-1: SMALLINT / INTEGER / USMALLINT keys
+					p.isI = true
+					p.i = int64(x)
+				case int32:
+					p.isI = true
+					p.i = int64(x)
+				case uint16:
+					p.isI = true
+					p.i = int64(x)
 				case time.Time:
 					p.isI = true
 					p.i = x.UnixMicro()
@@ -235,6 +273,12 @@ func groupedFromRows(rows *sql.Rows, keyCols []int) ([]groupedRow, error) {
 			case int64:
 				row.cells = append(row.cells, aggCell{isInt: true, i: big.NewInt(x)})
 			case uint32: // agg-6b regr_count (UINTEGER)
+				row.cells = append(row.cells, aggCell{isInt: true, i: big.NewInt(int64(x))})
+			case int16: // arcx ni-1: narrow min/max keep the column type
+				row.cells = append(row.cells, aggCell{isInt: true, i: big.NewInt(int64(x))})
+			case int32:
+				row.cells = append(row.cells, aggCell{isInt: true, i: big.NewInt(int64(x))})
+			case uint16:
 				row.cells = append(row.cells, aggCell{isInt: true, i: big.NewInt(int64(x))})
 			case bool: // agg-6b' bool_and / bool_or
 				row.cells = append(row.cells, aggCell{isBool: true, b: x})

@@ -22,7 +22,7 @@ func engineQueryEntries(
 	preds []scanPred,
 	pruner *pruning.PartitionPruner,
 	exclude func(context.Context, string) []string,
-) ([]string, error) {
+) (entries []string, excluded int, err error) {
 	prefix := database + "/" + measurement + "/"
 	var skip map[string]struct{}
 	if exclude != nil {
@@ -35,10 +35,9 @@ func engineQueryEntries(
 	}
 	entries, pruned := engineParquetEntries(ctx, local, shape, database, measurement, whereText, preds, pruner)
 	if !pruned {
-		var err error
 		entries, err = local.List(ctx, prefix)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 	filtered := entries[:0]
@@ -46,11 +45,13 @@ func engineQueryEntries(
 		if !strings.HasSuffix(entry, ".parquet") {
 			continue
 		}
-		if _, excluded := skip[entry]; !excluded {
-			filtered = append(filtered, entry)
+		if _, skipped := skip[entry]; skipped {
+			excluded++
+			continue
 		}
+		filtered = append(filtered, entry)
 	}
-	return filtered, nil
+	return filtered, excluded, nil
 }
 
 // engineParquetEntries returns a fresh, range-limited file list when a routed

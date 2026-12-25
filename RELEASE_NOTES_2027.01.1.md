@@ -2,6 +2,139 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Fix: arcx is not used for reads that touch the cold tier ([#2120](https://github.com/Basekick-Labs/arc/pull/2120))
+
+**Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode, and tiering on. Stock builds have no arcx engine and are unchanged.
+
+- **The bug.** The arcx engine reads only a measurement's local files, but with tiering on, DuckDB's read also lists the cold tier's files. In `serve` mode arcx answered from the local files alone, so rows in the cold tier were silently missing. In `shadow` mode the result was a mismatch.
+  - A measurement whose rows are all cold, but which still had stale local files, was answered from those local files. DuckDB deliberately leaves them out.
+- **The fix.** The router now plans an arcx query only when the read DuckDB runs consists of the measurement's own local files (plus its schema anchor). Everything else goes to DuckDB, with the reason logged at debug level (`arcx: not planned`):
+  - a read reaching the cold tier, or any remote path;
+  - a read that lists no local data file (a cold-only measurement, or a range proven empty);
+  - a read during an open compaction. A compaction whose input deletes failed stays open until the next cycle's recovery, so its measurement uses DuckDB until then.
+- **What still uses arcx on a tiered measurement:** a time range that only touches local (hot) data. In that case both engines read the same files.
+- arcx will answer cold-tier reads once the engine reads object storage.
+
+## New: the router sends `SELECT *` scans to the arcx engine ([#2119](https://github.com/Basekick-Labs/arc/pull/2119))
+
+**Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
+
+- **What routes.** `SELECT * FROM <measurement>` with the scan's usual `WHERE` / `ORDER BY` / `LIMIT` grammar. Among the ClickBench queries this adds Q24. `*` mixed with columns, `t.*`, and `* EXCLUDE (…)` still go to DuckDB.
+- **Column order comes from the schema anchor.** With `query.stable_schema` on (the default), DuckDB's read lists the measurement's schema anchor first, so `*` returns the anchor's columns, then any columns only the data files carry. The router gives arcx the same anchor. It takes the anchor from the SQL DuckDB runs, not from a second lookup, so the two engines cannot read different anchors.
+- **When `*` still goes to DuckDB:**
+  - the rewritten read lists no anchor (the feature is off, or the measurement's anchor is still being built on its first query);
+  - files that add different columns beyond the anchor, so the order would depend on file order;
+  - a column whose type changed, where the anchor and older files disagree;
+  - a MAP column;
+  - while a compaction of the measurement is open, or when the read includes a cold tier: DuckDB's read then covers files the arcx engine's list does not.
+- **Why a `*` went to DuckDB** is logged at debug level (`arcx: SELECT * not planned`, with a reason).
+- **Shadow tie check over `*`.** The re-run that verifies rows tied at the LIMIT now breaks ties on every output column. Before, it used one column for `*`, which would have reported a false mismatch.
+
+## New: the arcx engine answers `ORDER BY … LIMIT n` scans without holding the whole result, and sorts by text columns; shadow mode compares them in order ([#2117](https://github.com/Basekick-Labs/arc/pull/2117))
+
+**Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
+
+- **Engine.** A scan with `ORDER BY … LIMIT n` keeps only its running top `n` rows while it reads. Before, it held every matching row first, and declined whenever that estimate passed 512 MiB.
+  - Text columns can now be ORDER BY keys. They compare byte by byte, which is DuckDB's default (BINARY) collation; queries that mention a collation keep going to DuckDB.
+  - Among the ClickBench queries this serves Q25, Q26 and Q27. Q24 (`SELECT * …`) is served by the engine but not yet routed, because the router does not send `SELECT *`.
+- **Very large LIMITs.** A LIMIT whose kept rows cannot fit in memory fails with an error that names the LIMIT ("lower the LIMIT or select fewer columns"); it does not fall back to DuckDB. A scan LIMIT above 2147483647 is not routed (the same cap as grouped top-N).
+- **Shadow comparison of an ordered scan with a LIMIT** now checks row ORDER, not just the set of rows.
+  - Rows that tie on the ORDER BY values can come back in a different order, or as a different subset at the LIMIT, from DuckDB.
+  - Shadow then re-runs your query in DuckDB with arcx's tie order appended (every selected column, ascending, before the LIMIT) and requires the same rows in the same order.
+  - If they match, it logs a tie divergence (`arcx shadow: top-N tie at the LIMIT/OFFSET cut`). Anything else is a mismatch, as is a different row count.
+  - A re-run that cannot complete counts as an oracle error, as for grouped top-N ties.
+  - An ordered scan without a LIMIT is still compared as a set of rows.
+  - The sign of a floating-point zero is not compared (DuckDB treats -0 and +0 as equal).
+
+## New: the arcx engine answers `min` / `max` over text columns, and a bare `min` / `max` its footers cannot prove ([#2116](https://github.com/Basekick-Labs/arc/pull/2116))
+
+**Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
+
+- **Text min / max.** `min(col)` and `max(col)` over a VARCHAR column are now answered by arcx: ungrouped, grouped, in ORDER BY and in HAVING. Values compare byte by byte, which is DuckDB's default (BINARY) collation. Queries that mention a collation keep going to DuckDB, as before.
+  - Arc already routed these shapes. Until now arcx declined them and DuckDB answered.
+  - Among the ClickBench queries this serves Q22 and Q23.
+- **Bare `SELECT min(col)` / `max(col)`.** When the Parquet footers cannot prove the answer (a text, small-integer or float column, missing statistics, or a column absent from some files), arcx now reads the data instead of declining.
+  - Integer and timestamp columns with statistics are still answered from the footers.
+- **Shadow comparison** of a bare `min` / `max` now reads text and float results. Before tm-1, arcx declined these shapes, so DuckDB answered them and shadow recorded a decline.
+- **Known DuckDB difference:** a bare float `max` on a single file with statistics and no infinities.
+  - DuckDB answers that from Parquet statistics, which leave out NaN, so it returns the largest real value.
+  - Its own full scan, and arcx, return NaN, because NaN sorts above every number.
+  - For a bare `max`, shadow mode records this as an oracle divergence (`arcx shadow: divergence on an oracle-unstable aggregate`), not a mismatch.
+    - A `min` where arcx says NaN and DuckDB a number, or a `max` where DuckDB says ±infinity, stays a mismatch: neither can come from that statistics shortcut.
+    - Accepted risk: an arcx `max` that wrongly returned NaN over NaN-free data would be recorded the same way. The comparator cannot see the statistics; the engine's differential tests guard this case.
+  - The same DuckDB shortcut applies when the float `max` sits beside other aggregates (`SELECT max(v), count(*)`). That multi-aggregate comparison still reports it as a mismatch. It is a known false alarm, tracked for a follow-up.
+- **±0 for float min / max:** shadow compares numerically, so -0 equals +0. DuckDB picks the sign of a zero by encounter order, and its two supported versions differ.
+
+## New: the arcx engine answers grouped queries with LIMIT or OFFSET and no ORDER BY (ClickBench Q18) ([#2118](https://github.com/Basekick-Labs/arc/pull/2118))
+
+**Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) and run
+with `ARC_ROUTER=shadow` (the default for that build) or `serve`. Stock builds are unchanged.
+
+A grouped query with `LIMIT` and/or `OFFSET` but no `ORDER BY` is now eligible for the arcx engine
+(arcX gl-1). For example: `SELECT UserID, SearchPhrase, count(*) FROM hits GROUP BY UserID,
+SearchPhrase LIMIT 10`. Until now it always ran on DuckDB.
+
+**Which rows arcx returns:**
+- SQL leaves the choice of rows to the engine when there is no `ORDER BY`.
+- arcx returns the first groups in its own group order. Each group is complete and exact.
+- The order is fixed for a given Arc version and set of files: the same query returns the same
+  rows every time, whatever the thread count. A different Arc version may pick different rows.
+- DuckDB's pick changes from run to run, so the two engines usually return different (equally
+  correct) rows.
+- `LIMIT` counts groups after `HAVING`, as SQL requires.
+
+**Faster on many groups:**
+- When a query has more groups than fit in memory at once, arcx works through them in passes.
+- With a LIMIT and no ORDER BY, it stops as soon as the LIMIT is filled. On ClickBench's 100 M
+  rows, Q18 ran 1 pass and skipped the other 11.
+- Intended consequence: a later pass that would have failed (too many passes, or a file that
+  changed during the query) never runs, so the query answers instead of failing.
+
+**How shadow mode checks it.** Shadow mode cannot compare rows with DuckDB, since its pick is
+arbitrary. Instead it checks what SQL promises, against DuckDB's own run of the user's query:
+- arcx returned the same number of groups as DuckDB;
+- when DuckDB returned every group (no `OFFSET`, fewer groups than the `LIMIT`), arcx returned
+  exactly those groups with the same aggregates;
+- otherwise, no group appears twice in arcx's answer. Re-aggregating in DuckDB only the groups arcx
+  returned gives exactly arcx's rows, and doing the same for the groups DuckDB returned gives
+  exactly DuckDB's rows. The second check ties the query Arc builds for arcx (filters, aggregates,
+  the files read) to the user's own query: a wrong filter or a missing file shows up as a mismatch.
+
+How the check works:
+- The key values are passed as bound query parameters, never as SQL text, and NULL keys are matched
+  with `IS NULL`.
+- The re-aggregation reads the files the engine read; the group count and DuckDB's own rows come
+  from DuckDB's run of the user's query.
+- With more than 100 returned groups (for example an `OFFSET` with no `LIMIT`), the count and the
+  no-repeats check still cover every group. 100 groups spread across the answer, from each side, are
+  re-aggregated. The result is counted as a capped skip (`arcx_shadow.skipped_cap`), never as a
+  match, because the other groups were not re-aggregated.
+
+**What to watch:**
+- A failure counts in `arcx_shadow.mismatch` and logs `arcx shadow: MISMATCH` with a diff starting
+  `unordered LIMIT`.
+- A large window that passed its sample counts in `arcx_shadow.skipped_cap`. A key whose type the
+  check cannot pass as a parameter counts in `arcx_shadow.skipped_host`.
+- A failure of the check query itself counts in `arcx_shadow.oracle_error`. The shadow's own log
+  line withholds DuckDB's message, because it can quote data values. Arc's database layer may still
+  log the driver's message where it logs failed queries.
+
+## New: the arcx engine answers grouped queries with `OFFSET`, and shadow mode checks float-ordered top-N ties more strictly ([#2113](https://github.com/Basekick-Labs/arc/pull/2113))
+
+**Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
+
+- **OFFSET routes to arcx.** A grouped query of the form `GROUP BY … ORDER BY … [LIMIT n] OFFSET m [ROW|ROWS]` is now eligible. LIMIT and OFFSET may come in either order. The offset must be an integer literal from 0 to 9223372036854775807. (This entry needed an ORDER BY; the one above lifts that.)
+  - Other spellings, such as `OFFSET +1`, `OFFSET NULL` or a decimal, keep going to DuckDB as before. (A grouped query with OFFSET and no ORDER BY routes since the entry above.)
+  - Among the ClickBench queries this makes Q39, Q41 and Q42 eligible (Q41 and Q42 group by two columns, which multi-key routing, #2114, added).
+- **Shadow comparison at the OFFSET cut.** When rows tie on the ORDER BY value at the start of the window, DuckDB and arcx may return different members of the tie. Shadow mode treats that like the existing tie at the LIMIT cut. It logs `arcx shadow: top-N tie at the LIMIT/OFFSET cut` and counts it in the tie-divergence metric, but only after re-running the query in DuckDB with arcx's tie order and getting the same rows.
+- **Stricter check when the last ORDER BY column is a float.** This applies to LIMIT-only queries too, not just OFFSET ones.
+  - Before, a tie at the cut on a float column such as `avg(x)` was accepted without checking the rows only arcx returned.
+  - Now shadow mode re-reads DuckDB's full ordered result for that query. It requires every arcx row to exist there, with matching values, at a tied position.
+  - A wrong value, or a window shifted across a change in value, is now a mismatch. Inside an exact tie on the float value, any members are a valid answer, so shadow mode cannot tell a shifted window from a legitimate one there.
+  - The extra read runs only on that path and is capped at 200,000 rows. A larger result is a shadow skip, counted as `skipped_cap`. It times out after 60 s.
+  - A timeout or query error is never counted as a match. It is an oracle error, or a skip if it happens while Arc is still listing the files.
+  - The DuckDB latency recorded for shadow comparisons includes these verification queries. That was already the case for the existing tie check.
+
 ## Feature: native OTLP/HTTP metrics ingestion ([#1382](https://github.com/Basekick-Labs/arc/issues/1382))
 
 Arc accepts OpenTelemetry metrics at `POST /v1/metrics` in protobuf or JSON,
@@ -4737,6 +4870,91 @@ write_page_index = false      # true writes column + offset indexes (no reader i
 
 Env vars: `ARC_INGEST_MAX_ROW_GROUP_ROWS`, `ARC_INGEST_WRITE_PAGE_INDEX`.
 Measurements: plannings `Arc/Arc_research_ingest_writer_knobs.md`.
+
+## New: arcx serve outcomes in the JSON metrics, and serve errors no longer count as shadow errors
+
+Applies only to Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) and run with
+`ARC_ROUTER=serve`. Stock builds and the default `shadow` mode are unchanged; the new counters read 0
+there.
+
+The JSON metrics endpoint (`/metrics` with `Accept: application/json`) has a new `arcx_serve` map.
+Like `arcx_shadow`, it is not in the Prometheus text format yet. Each time the serve path runs the
+arcx engine it counts exactly one of:
+- `served`: arcx returned a result and the response took it. Whether the stream then completed is
+  counted, as for every query, in `query_engine_executions` under `arcx`.
+- `declined`: arcx does not serve this query; DuckDB answered.
+- `error`: arcx failed before returning a result; DuckDB answered.
+- `file_removed`: a file the query planned to read was removed first (compaction, retention or a
+  delete); DuckDB answered. Not an arcx fault.
+- `canceled`: arcx returned a result too late: the request's timeout or cancel had already ended,
+  so DuckDB answered the timeout. Counted on the Arrow IPC endpoint, which checks before streaming.
+- `no_streamer`: should always read 0. Every serve path wires a response streamer.
+- `invalid` stays 0 unless Arc itself records an unknown outcome.
+
+**What to alert on:**
+- `arcx_serve.error`: arcx failed before returning a result.
+- `query_engine_executions` with engine `arcx` and outcome `failure`: arcx failed while its result
+  was streaming. These count as `served`, never `error`.
+
+`served / (served + declined + error + file_removed + canceled)` is the share of routed queries arcx
+answered itself. Before this change none of these was counted; declines were only logged, at debug.
+
+**Upgrade note: serve errors move out of the shadow counter and the shadow log line.**
+- An arcx engine failure on the JSON / MessagePack serve path used to be counted in
+  `arcx_shadow.error`, even on a node running no shadow comparisons, and logged the warning
+  `arcx shadow: error metric`.
+- It is now counted in `arcx_serve.error` and logs `arcx serve: error metric`. `arcx_shadow.error`
+  and `arcx shadow: error metric` now mean shadow failures only. Move any alert on either to the
+  serve counter or log line.
+- The Arrow IPC serve path already logged `arcx serve: error metric` but counted its failures
+  nowhere. It now counts them in `arcx_serve.error` too.
+
+## arcx router: grouped queries with two to four tag keys route to the engine ([#2114](https://github.com/Basekick-Labs/arc/pull/2114))
+
+A grouped query with up to four plain column keys, such as `GROUP BY host, region`, now routes to
+the arcx engine, with or without `ORDER BY … LIMIT` (arcX mk-1). Until now the router sent any
+second key column to DuckDB. This makes ClickBench Q12, 15, 17, 31, 32 and 33 eligible.
+
+**What routes:**
+- `HAVING` over any of the keys;
+- `ORDER BY` any key, or an aggregate under the existing top-N rules: a float aggregate (`avg`,
+  `sum`) only as the last key, and the aggregates whose DuckDB value varies between runs never;
+- keys referenced by name or position in `GROUP BY` and `ORDER BY`;
+- `GROUP BY` in a different order from the select list.
+
+**Still runs on DuckDB:**
+- five or more key columns;
+- a time bucket (`date_trunc` or the epoch-math form) together with two or more key columns;
+  one bucket with one key still routes;
+- a key repeated in the select list in any case (`SELECT host, HOST …`);
+- a bucket alias spelled like a key (`date_trunc('hour', time) AS host, host`). The engine always
+  refused it, so routing it only cost a second run.
+
+**Speed: two or more keys are slower on arcx today.** Through Arc, a two-key group (2,400
+`host, region` groups over 48 M rows) runs 1.5–1.75× DuckDB's time; one key runs 0.43×. Queries
+are routed for correct answers first, and the composite-key path is the next engine work.
+
+**Until a coming engine change, large multi-key results fall back late.**
+- A two-key group over many distinct values (ClickBench Q15, Q17, Q31–33 on 100 M rows) passes the
+  engine's group-memory limit part-way through the scan. DuckDB then answers, correctly.
+- **Under `ARC_ROUTER=serve`** the engine time already spent is added to the query: about 0.3 s
+  for ClickBench Q15/17/31/33 (measured), and up to a full extra engine scan when the data's group
+  count sits just above the limit, so the limit is reached near the end. The engine run does not
+  observe the query timeout, so DuckDB gets what is left of it.
+- **In shadow mode** (the default) the engine runs off the response path, so clients see no extra
+  latency. Each such query logs `arcx shadow: engine declined an eligible shape` at WARN (with the
+  query redacted) and counts as `declined` in the shadow outcome metric. Before this change those
+  queries were never routed, so the WARN and the count are new and expected, not an alarm.
+
+**Logging:**
+- With `ARC_LOG_LEVEL=debug`, a query the engine declines under `ARC_ROUTER=serve` now logs
+  `arcx serve: engine declined an eligible shape; falling back to DuckDB`, or
+  `arcx serve (arrow): …` on the Arrow IPC endpoint. This applies to every routed shape, not only
+  multi-key ones.
+- The line carries the shape, the number of tag-key columns (`tag_keys`; a time bucket is not
+  counted, and non-grouped shapes log 0) and the engine time spent (`arcx_elapsed`). The engine
+  passes no reason for a decline, so the line cannot say why.
+- Before this change a serve-mode decline left no trace.
 
 ## arcx router: arithmetic and more predicates in `HAVING` route to the engine
 

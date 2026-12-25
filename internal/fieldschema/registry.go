@@ -591,6 +591,23 @@ func (r *Registry) IsLocalAnchorPath(p string) bool {
 	return strings.HasPrefix(filepath.ToSlash(p), prefix)
 }
 
+// localAnchorFile is where this process materializes a measurement's anchor: a pure
+// function of the measurement, so a path can be checked against it without a lookup.
+func localAnchorFile(localDir, database, measurement string) string {
+	sum := sha256.Sum256([]byte(key(database, measurement)))
+	return filepath.Join(localDir, "schema", hex.EncodeToString(sum[:16])+".parquet")
+}
+
+// IsLocalAnchorFor reports whether p is exactly the local anchor path of
+// database/measurement, as Resolve hands it out (slash form). The arcx router uses it
+// to take a measurement's anchor out of the SQL DuckDB runs without a second Resolve.
+func (r *Registry) IsLocalAnchorFor(p, database, measurement string) bool {
+	if r == nil || r.opts.LocalDir == "" {
+		return false
+	}
+	return p == filepath.ToSlash(localAnchorFile(r.opts.LocalDir, database, measurement))
+}
+
 // materializeLocked writes e.schema as a local anchor when the local copy is
 // missing or stale, and returns its slash-form path. Caller holds e.mu.
 func (r *Registry) materializeLocked(e *entry) (string, error) {
@@ -604,8 +621,7 @@ func (r *Registry) materializeLocked(e *entry) (string, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256([]byte(key(e.database, e.measurement)))
-	final := filepath.Join(dir, hex.EncodeToString(sum[:16])+".parquet")
+	final := localAnchorFile(r.opts.LocalDir, e.database, e.measurement)
 	data, err := EncodeAnchor(e.schema)
 	if err != nil {
 		return "", err
