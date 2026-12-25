@@ -280,8 +280,8 @@ func TestDeleteTimeKeywordRefusalKeepsThePoolSettings(t *testing.T) {
 	}
 }
 
-// The anchor's TIME column is read as DuckDB reads it (EngineType), while
-// the schema API keeps its own rendering.
+// The anchor's TIME column is read as DuckDB reads it (EngineType, the same
+// name the schema API shows).
 func TestDeleteTimeKeywordAnchorTimeType(t *testing.T) {
 	fixedDeleteNow(t, ctNow)
 	if typ := fieldschema.EngineTypeName(arrow.FixedWidthTypes.Time64us); typ != "TIME" {

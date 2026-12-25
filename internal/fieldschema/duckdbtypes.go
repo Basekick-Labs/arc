@@ -84,6 +84,22 @@ func DuckDBTypeName(t arrow.DataType) string {
 		return "TIMESTAMP"
 	case arrow.DATE32, arrow.DATE64:
 		return "DATE"
+	case arrow.TIME32, arrow.TIME64:
+		// Arrow keeps no Parquet isAdjustedToUTC flag on a time, so a TIMETZ
+		// column reads back as a plain time here. arrow-go always writes the flag
+		// false, so Arc's own files never carry one.
+		if tt, ok := t.(*arrow.Time64Type); ok && tt.Unit == arrow.Nanosecond {
+			return "TIME_NS"
+		}
+		return "TIME"
+	case arrow.UINT8:
+		return "UTINYINT"
+	case arrow.UINT16:
+		return "USMALLINT"
+	case arrow.UINT32:
+		return "UINTEGER"
+	case arrow.UINT64:
+		return "UBIGINT"
 	case arrow.BINARY, arrow.LARGE_BINARY:
 		return "BLOB"
 	case arrow.DECIMAL128, arrow.DECIMAL256:
@@ -94,21 +110,8 @@ func DuckDBTypeName(t arrow.DataType) string {
 }
 
 // EngineTypeName is the type DuckDB gives a Parquet column holding t, for SQL
-// that casts to it (a DELETE's time-keyword column, pr-ct): DuckDBTypeName,
-// with TIME and the unsigned integers as DuckDB names them. DuckDBTypeName
-// keeps its Arrow fallback for those, which the schema API shows.
+// that casts to it (a DELETE's time-keyword column, pr-ct). It is DuckDBTypeName:
+// the schema API and SQL now name every type the same way.
 func EngineTypeName(t arrow.DataType) string {
-	switch t.ID() {
-	case arrow.TIME32, arrow.TIME64:
-		return "TIME"
-	case arrow.UINT8:
-		return "UTINYINT"
-	case arrow.UINT16:
-		return "USMALLINT"
-	case arrow.UINT32:
-		return "UINTEGER"
-	case arrow.UINT64:
-		return "UBIGINT"
-	}
 	return DuckDBTypeName(t)
 }

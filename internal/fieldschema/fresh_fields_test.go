@@ -94,8 +94,13 @@ func TestEngineTypeNameTimeAndUnsigned(t *testing.T) {
 			t.Errorf("%v = %q, want %q", typ, got, want)
 		}
 	}
-	// The schema API's rendering is unchanged.
-	if got := DuckDBTypeName(arrow.FixedWidthTypes.Time64us); got != "time64[us]" {
-		t.Errorf("DuckDBTypeName(time64[us]) = %q", got)
+	// The schema API and SQL name types the same way.
+	for _, typ := range []arrow.DataType{arrow.FixedWidthTypes.Time64us, arrow.FixedWidthTypes.Time64ns, arrow.PrimitiveTypes.Uint32} {
+		if EngineTypeName(typ) != DuckDBTypeName(typ) {
+			t.Errorf("%v: EngineTypeName %q != DuckDBTypeName %q", typ, EngineTypeName(typ), DuckDBTypeName(typ))
+		}
+	}
+	if got := DuckDBTypeName(arrow.FixedWidthTypes.Time64ns); got != "TIME_NS" {
+		t.Errorf("DuckDBTypeName(time64[ns]) = %q, want TIME_NS", got)
 	}
 }
