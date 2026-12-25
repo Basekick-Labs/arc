@@ -145,24 +145,6 @@ func sameExpr(a, b scalarExpr) bool {
 	return false
 }
 
-// materialized reports whether the engine computes this expression into a column
-// (extend_with_exprs) rather than binding it to an existing one.
-func (e scalarExpr) materialized() bool { return e.kind != exprCol }
-
-// dedupKey identifies an expression for the engine's distinct-expression count:
-// columns case-folded, everything else as rendered.
-func (e scalarExpr) dedupKey() string {
-	f := e
-	f.col = strings.ToLower(f.col)
-	if f.then.kind == 'c' {
-		f.then.text = strings.ToLower(f.then.text)
-	}
-	if f.els.kind == 'c' {
-		f.els.text = strings.ToLower(f.els.text)
-	}
-	return f.text()
-}
-
 // atScalarExpr mirrors the engine's at_scalar_expr: is the cursor at a computed
 // expression rather than a bare column, a position or an aggregate call? Consumes
 // nothing. A leading integer counts (the select-list constant, `lit + col`); GROUP BY
@@ -466,22 +448,15 @@ const (
 	maxScanAggItems = 128
 	// maxGroupKeys is the engine's MAX_GROUP_KEYS: every key item, of any kind.
 	maxGroupKeys = 8
-	// maxMaterializedExprs is the engine's MAX_MATERIALIZED_EXPRS (bind.rs): at most
-	// eight distinct computed columns per query, a memory stopgap until agg-stream.
-	maxMaterializedExprs = 8
 )
 
-// exprSet counts the distinct materialized expressions of one query, the engine's
-// rule: structural de-duplication, an aliased bare key binds to its column (none).
-type exprSet map[string]bool
-
-func (s exprSet) add(e scalarExpr) {
-	if e.materialized() {
-		s[e.dedupKey()] = true
-	}
-}
-
-func (s exprSet) ok() bool { return len(s) <= maxMaterializedExprs }
+// No distinct-materialized-expression cap: arcX agg-stream (#143) folds each decoded
+// batch as it leaves the reader, so a computed column lives for one batch instead of
+// a row group, and the engine dropped ex-1's MAX_MATERIALIZED_EXPRS = 8 stopgap behind
+// differentials of 9, 20 and 40 expressions on both DuckDB pins. What still bounds the
+// list is mirrored elsewhere: maxGroupKeys, maxTagKeys, maxScanAggItems and the grouped
+// maxGroupedItems. The engine's 64 distinct-state cap is invisible to the router; past
+// it the engine declines (a counted decline).
 
 // countColKeys counts the aliased bare keys among parsed expression keys: bare
 // column keys, which share the tag keys' cap.
@@ -501,48 +476,9 @@ func havingCountDistinct(having string) bool {
 	return strings.Contains(having, "count(DISTINCT ")
 }
 
-// groupedExprsOK applies the engine's bind-time ex-1 rules to a grouped select
-// list (items with their aliases; keys are the non-aggregate items) that the
-// router can decide on text alone:
-//   - the materialized-expression cap, counting computed keys and computed
-//     aggregate arguments; a constant key next to another non-constant key without
-//     a HAVING is dropped from the plan and filled at finalize (bind_grouped_agg),
-//     so it does not count;
-//   - count(DISTINCT) beside any expression item (ex-1c: a cd-1 re-scan plans only
-//     keys and DISTINCT arguments).
-func groupedExprsOK(keys []scalarExpr, aggArgs []scalarExpr, hasCountDistinct, hasHaving, hasPlainKey bool) bool {
-	if hasCountDistinct && len(keys)+len(aggArgs) > 0 {
-		return false
-	}
-	nonConst := hasPlainKey
-	for _, k := range keys {
-		if k.kind != exprConst {
-			nonConst = true
-		}
-	}
-	set := exprSet{}
-	for _, k := range keys {
-		if k.kind == exprConst && nonConst && !hasHaving {
-			continue
-		}
-		set.add(k)
-	}
-	for _, a := range aggArgs {
-		set.add(a)
-	}
-	return set.ok()
-}
-
-// scanAggExprsOK: the materialized-expression cap for an ungrouped select list.
-// DuckDB rewrites an ungrouped `sum(x + C)` / `sum(C + x)` into `sum(x) + C·count(x)`
-// (sum_rewriter.cpp; addition only), and so does the engine: nothing materialized.
-func scanAggExprsOK(aggArgs []scalarExpr) bool {
-	set := exprSet{}
-	for _, a := range aggArgs {
-		if a.kind == exprAddSub && !a.sub {
-			continue
-		}
-		set.add(a)
-	}
-	return set.ok()
+// groupedExprsOK applies the engine's bind-time ex-1 rule that the router can
+// decide on text alone for a grouped select list: no count(DISTINCT) beside any
+// expression item (ex-1c: a cd-1 re-scan plans only keys and DISTINCT arguments).
+func groupedExprsOK(keys []scalarExpr, aggArgs []scalarExpr, hasCountDistinct bool) bool {
+	return !hasCountDistinct || len(keys)+len(aggArgs) == 0
 }

@@ -12,6 +12,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -99,20 +100,23 @@ func TestEx1BuildRejects(t *testing.T) {
 	for i := range over {
 		over[i] = "count(*)"
 	}
-	nineSubs := []string{}
-	for i := 1; i <= 9; i++ {
-		nineSubs = append(nineSubs, "sum(x - "+string(rune('0'+i))+")")
-	}
 	for _, d := range []Decision{
 		{AggItems: over},
 		{AggItems: []string{"avg(x + 1)"}},
 		{AggItems: []string{"sum(x+1)"}},
-		{AggItems: nineSubs},
 	} {
 		d.Shape = ShapeScanAgg
 		if got, ok := engineSQLFor(d, paths); ok {
 			t.Errorf("must reject %+v, built %q", d, got)
 		}
+	}
+	// agg-stream lifted the materialized-expression cap: nine computed arguments build.
+	nineSubs := []string{}
+	for i := 1; i <= 9; i++ {
+		nineSubs = append(nineSubs, "sum(x - "+string(rune('0'+i))+")")
+	}
+	if _, ok := engineSQLFor(Decision{Shape: ShapeScanAgg, AggItems: nineSubs}, paths); !ok {
+		t.Error("nine computed arguments must build")
 	}
 }
 
@@ -197,6 +201,16 @@ func runEx1(t *testing.T, deps Deps, file, q string) (diff string, rows int64) {
 	return diff, rec.NumRows()
 }
 
+// resSubs lists `SUM(ResolutionWidth - k)` for k = 1..n: distinct materialized
+// arguments (subtraction is never DuckDB's ungrouped sum rewrite).
+func resSubs(n int) string {
+	parts := make([]string, 0, n)
+	for k := 1; k <= n; k++ {
+		parts = append(parts, "SUM(ResolutionWidth - "+strconv.Itoa(k)+")")
+	}
+	return strings.Join(parts, ", ")
+}
+
 func TestEx1EndToEnd(t *testing.T) {
 	deps, file := ex1Fixture(t)
 	type query struct {
@@ -245,6 +259,12 @@ func TestEx1EndToEnd(t *testing.T) {
 		// (an integer and a CASE string key bind as themselves, never as a bucket).
 		query{"SELECT ClientIP - 2 AS k, COUNT(*) FROM hits GROUP BY k LIMIT 3", 3, false},
 		query{"SELECT CASE WHEN (SearchEngineID = 0 AND AdvEngineID = 0) THEN Referer ELSE '' END AS Src, COUNT(*) FROM hits GROUP BY Src LIMIT 4", 4, false},
+		// arcX agg-stream lifted the 8-expression cap: 9 and 20 materialized arguments,
+		// ungrouped and grouped, served by the engine and matched against DuckDB.
+		query{"SELECT " + resSubs(9) + " FROM hits", 1, false},
+		query{"SELECT " + resSubs(20) + " FROM hits WHERE CounterID = 62", 1, false},
+		query{"SELECT CounterID, " + resSubs(9) + " FROM hits GROUP BY CounterID ORDER BY 1", 9, false},
+		query{"SELECT ClientIP - 1 AS k, " + resSubs(20) + " FROM hits GROUP BY k ORDER BY k LIMIT 12", 12, false},
 	)
 	for _, q := range queries {
 		diff, rows := runEx1(t, deps, file, q.sql)

@@ -27,7 +27,8 @@ The router now sends these forms to arcx (arcX ex-1). Until now they always ran 
 - a computed key next to a `date_trunc` bucket.
 
 **Limits:**
-- The router sends a query only within the engine's limits: at most 8 group keys of any kind (4 of them plain columns, aliased or not), and at most 8 distinct computed expressions per query.
+- The router sends a query only within the engine's limits: at most 8 group keys of any kind (4 of them plain columns, aliased or not).
+- **No limit on distinct computed expressions** (arcX agg-stream). The engine used to cap a query at 8, as a memory stopgap. It now aggregates each decoded batch as it is read instead of holding a whole row group, so the cap is gone. The router no longer counts computed expressions: queries with 9, 20 or 40 of them reach arcx and match DuckDB. Past 64 distinct aggregate states the engine still declines, and the query runs on DuckDB.
 - An ungrouped select list takes up to 128 items, the engine's new limit (Q30 has 91). A grouped one still takes up to 64.
 
 **Shadow mode:**

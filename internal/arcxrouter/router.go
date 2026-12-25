@@ -630,15 +630,11 @@ func buildScanAggSQL(d Decision, pathArray string) (string, bool) {
 	if len(d.AggItems) == 0 || len(d.AggItems) > maxScanAggItems {
 		return "", false
 	}
-	var exprArgs []scalarExpr
 	var b strings.Builder
 	b.WriteString("SELECT ")
 	for i, item := range d.AggItems {
 		if !isAggItem(item) {
 			return "", false
-		}
-		if e, ok := aggExprItem(item); ok {
-			exprArgs = append(exprArgs, e)
 		}
 		if i > 0 {
 			b.WriteString(", ")
@@ -649,9 +645,6 @@ func buildScanAggSQL(d Decision, pathArray string) (string, bool) {
 			return "", false
 		}
 		b.WriteString(as)
-	}
-	if !scanAggExprsOK(exprArgs) {
-		return "", false
 	}
 	b.WriteString(" FROM read_parquet(")
 	b.WriteString(pathArray)
@@ -794,8 +787,7 @@ func buildGroupedSQL(d Decision, pathArray string) (string, bool) {
 	if len(exprKeys) > 0 || len(exprAggArgs) > 0 {
 		if bucketText != "" || len(keyPositions) > maxGroupKeys ||
 			len(d.TagKeys)+countColKeys(exprKeys) > maxTagKeys ||
-			!groupedExprsOK(exprKeys, exprAggArgs, countDistinct || havingCountDistinct(d.HavingText),
-				d.HavingText != "", len(d.TagKeys) > 0) {
+			!groupedExprsOK(exprKeys, exprAggArgs, countDistinct || havingCountDistinct(d.HavingText)) {
 			return "", false
 		}
 	}

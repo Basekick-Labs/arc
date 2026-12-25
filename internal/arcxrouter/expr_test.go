@@ -250,11 +250,11 @@ func TestEx1NearMissesDecline(t *testing.T) {
 	}
 }
 
-// The engine's materialized-expression cap (8 distinct computed columns) is
-// mirrored: computed keys and computed arguments count once each (structurally),
-// an aliased bare key binds to its column and a droppable constant key is filled at
-// finalize (neither counts), and an ungrouped sum(x + C) is rewritten (none).
-func TestEx1MaterializedExprCap(t *testing.T) {
+// arcX agg-stream lifted the engine's 8-distinct-materialized-expression cap, so the
+// router no longer counts them: what used to decline at 9 routes now, grouped and
+// ungrouped, with or without a HAVING beside a constant key. The remaining bounds
+// still hold — maxGroupKeys (8 keys of any kind) and the item caps.
+func TestEx1ManyMaterializedExprsRoute(t *testing.T) {
 	keys := func(n int) string {
 		var parts []string
 		for i := 1; i <= n; i++ {
@@ -269,6 +269,13 @@ func TestEx1MaterializedExprCap(t *testing.T) {
 		}
 		return strings.Join(parts, ", ")
 	}
+	subs := func(n int) string {
+		var parts []string
+		for i := 1; i <= n; i++ {
+			parts = append(parts, "sum(x - "+strconv.Itoa(i)+")")
+		}
+		return strings.Join(parts, ", ")
+	}
 	route := func(sql string) bool {
 		m, ok := eligibleShape(sql)
 		return ok && (m.shape == ShapeScanAgg || m.shape == ShapeScanAggGrouped)
@@ -278,17 +285,19 @@ func TestEx1MaterializedExprCap(t *testing.T) {
 		want bool
 	}{
 		{"SELECT " + keys(8) + ", count(*) FROM m GROUP BY " + positions(8), true},
-		// Eight keys plus the same expression as an argument: still eight.
-		{"SELECT " + keys(7) + ", sum(x + 1), sum(strlen(u)) FROM m GROUP BY " + positions(7), true},
-		{"SELECT " + keys(7) + ", sum(x - 1), sum(strlen(u)) FROM m GROUP BY " + positions(7), false},
-		// A constant beside another key is dropped at bind; with a HAVING it is a key.
-		{"SELECT 1, " + keys(7) + ", sum(strlen(u)) FROM m GROUP BY " + positions(8), true},
-		{"SELECT 1, " + keys(7) + ", sum(strlen(u)) FROM m GROUP BY " + positions(8) + " HAVING count(*) > 1", false},
-		// Ungrouped: rewritten sums are free; subtraction and strlen are not.
+		// Past the old cap of 8: keys plus computed arguments.
+		{"SELECT " + keys(7) + ", sum(x - 1), sum(strlen(u)) FROM m GROUP BY " + positions(7), true},
+		{"SELECT " + keys(7) + ", " + subs(20) + " FROM m GROUP BY " + positions(7), true},
+		{"SELECT 1, " + keys(7) + ", sum(strlen(u)) FROM m GROUP BY " + positions(8) + " HAVING count(*) > 1", true},
+		// Ungrouped: 9, 20 and 40 materialized arguments.
+		{"SELECT " + subs(9) + " FROM m", true},
+		{"SELECT " + subs(20) + ", avg(strlen(u)) FROM m", true},
+		{"SELECT " + subs(40) + " FROM m", true},
 		{q30SQL(), true},
-		{"SELECT sum(x - 1), sum(x - 2), sum(x - 3), sum(x - 4), sum(x - 5), sum(x - 6), sum(x - 7), sum(x - 8) FROM m", true},
-		{"SELECT sum(x - 1), sum(x - 2), sum(x - 3), sum(x - 4), sum(x - 5), sum(x - 6), sum(x - 7), sum(x - 8), avg(strlen(u)) FROM m", false},
-		{"SELECT sum(x - 1), sum(X - 1), sum(x - 3), sum(x - 4), sum(x - 5), sum(x - 6), sum(x - 7), sum(x - 8), avg(strlen(u)) FROM m", true},
+		// Still bounded: nine keys exceed maxGroupKeys.
+		{"SELECT " + keys(9) + ", count(*) FROM m GROUP BY " + positions(9), false},
+		// Still ex-1c: count(DISTINCT) beside an expression item declines.
+		{"SELECT x + 1, count(DISTINCT y) FROM m GROUP BY 1", false},
 	} {
 		if got := route(c.sql); got != c.want {
 			t.Fatalf("routes=%t, want %t: %s", got, c.want, c.sql)
@@ -312,7 +321,7 @@ func TestEx1ItemCaps(t *testing.T) {
 	if _, ok := eligibleShape("SELECT " + list(maxScanAggItems+1) + " FROM m"); ok {
 		t.Fatal("129 ungrouped items must decline")
 	}
-	// Grouped computed sums are materialized (and capped at 8): bare columns here.
+	// Grouped computed sums are materialized: bare columns here keep the count exact.
 	cols := func(n int) string {
 		var parts []string
 		for i := 0; i < n; i++ {
