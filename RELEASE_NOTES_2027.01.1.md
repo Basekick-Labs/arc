@@ -2,6 +2,24 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Fix: columns whose names contain "timezone", "collate" or "null_order" no longer keep a query off arcx
+
+**Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
+
+The router never sends arcx a query that changes or depends on the session time zone, collation or null order, because arcx's answer could differ from DuckDB's. Until now it detected those by searching the SQL text for words like `timezone`, `collate` and `default_order`. So any query that merely mentioned a column or tag whose name contained one of them always ran on DuckDB, whatever its shape. Examples: ClickBench's `ClientTimeZone`, a `device_timezone` tag, a column named `timezone`, `collated_at`, `default_ordering`.
+
+The router now reads the query's tokens instead of searching its text:
+- **Columns and map keys are treated like any other.** A column, tag or map key whose name merely contains one of these words now routes normally. So does a column named exactly like a setting (`timezone`, `null_order`) when the query neither calls it nor sets it. Example map key: `tags['timezone']`.
+- **These still keep the query on DuckDB, as before:**
+  - `AT TIME ZONE`, `WITH TIME ZONE`;
+  - a call to `timezone(…)` or to any function whose name contains `timezone` or `collate` (`timezone_hour`, `icu_collate_de`);
+  - `extract(timezone …)`;
+  - `COLLATE`;
+  - any string literal containing a setting's name, including plain data values. Examples: `current_setting('TimeZone')`, `date_part('timezone_hour', …)`, `WHERE kind = 'timezone'`. Only a map key is exempt, as above.
+- **Fallback:** if the router cannot read a query's tokens (double-quoted identifiers, `--` comments), or the query contains a `/* */` comment, it falls back to the old text search. Nothing it caught before can slip through that way.
+- **Unchanged by this release:** statements that change a setting (`SET`, `RESET`, `PRAGMA`) and multi-statement SQL never reach the router. Arc rejects them as before.
+
+**Metrics:** the census (`arcx_shape_census`) now counts such queries under the shape they actually are (`eligible`, `group_by`, …) instead of `tz_setting`, `collation` or `null_order`.
 ## Fix: the arcx engine refuses a Parquet file whose footer describes impossible column chunks (arcX pg-1)
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.

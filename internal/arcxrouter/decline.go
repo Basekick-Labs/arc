@@ -18,8 +18,6 @@
 
 package arcxrouter
 
-import "strings"
-
 // declineReason indexes declineReasonNames. uint8 by value: measured to add
 // zero allocations to the classify path.
 type declineReason uint8
@@ -110,24 +108,17 @@ var knownFns = map[string]bool{
 func CensusClassify(sql, headerDB string) (string, int) {
 	// Session-setting guards first, mirroring eligibleShape's order — these are
 	// their own buckets because they are correctness gates, not missing features.
-	low := strings.ToLower(sql)
-	for _, t := range tzInjectionTokens {
-		if strings.Contains(low, t) {
-			return reasonTzSetting.String(), 0
-		}
-	}
-	for _, t := range collationTokens {
-		if strings.Contains(low, t) {
-			return reasonCollation.String(), 0
-		}
-	}
-	for _, t := range nullOrderTokens {
-		if strings.Contains(low, t) {
-			return reasonNullOrder.String(), 0
-		}
+	switch sessionSettingGuard(sql) {
+	case guardTZ:
+		return reasonTzSetting.String(), 0
+	case guardCollation:
+		return reasonCollation.String(), 0
+	case guardNullOrder:
+		return reasonNullOrder.String(), 0
 	}
 
-	if m, ok := eligibleShape(sql); ok {
+	// The guard already ran above: the matchers alone (one guard pass, not two).
+	if m, ok := matchShape(sql); ok {
 		if _, _, ok := resolveMeasurementToken(m.measurement, headerDB); ok {
 			return reasonEligible.String(), 0
 		}

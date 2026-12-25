@@ -71,8 +71,8 @@ func TestGroupedTopNDeclines(t *testing.T) {
 		// `AS desc` resolved by ORDER BY is a DuckDB parser error (review M2).
 		"SELECT host, max(x) AS desc FROM cpu GROUP BY host ORDER BY desc",
 		"SELECT host, max(x) AS asc FROM cpu GROUP BY host ORDER BY asc LIMIT 3",
-		// res-2 session guard: an in-query default_order change.
-		"SELECT host, count(*) FROM cpu WHERE default_order > 1 GROUP BY host ORDER BY 2",
+		// res-2 session guard: an in-query read of default_order (since rt-2 a bare `default_order` column is a column, not the setting).
+		"SELECT host, count(*) FROM cpu WHERE current_setting('default_order') = 'desc' GROUP BY host ORDER BY 2",
 	} {
 		if m, ok := eligibleShape(sql); ok && m.shape == ShapeScanAggGrouped {
 			t.Fatalf("must not match scan_agg_grouped: %s", sql)

@@ -34,6 +34,14 @@ func TestCensusClassifySeparatesShapes(t *testing.T) {
 		// Guards keep their own buckets (correctness gates, not missing features).
 		{"SELECT host FROM cpu WHERE t AT TIME ZONE 'UTC' > 1", "tz_setting"},
 		{"SELECT host FROM cpu ORDER BY host COLLATE nocase", "collation"},
+		{"SELECT current_setting('default_null_order') FROM cpu", "null_order"},
+		// rt-2: a name that only CONTAINS a token is not a setting — it classifies as
+		// the shape it is (hits' ClientTimeZone used to land in tz_setting).
+		{"SELECT avg(ClientTimeZone) FROM hits", "eligible"},
+		{"SELECT device_timezone, count(*) FROM cpu GROUP BY device_timezone", "eligible"},
+		{"SELECT collated_at, count(*) FROM cpu GROUP BY collated_at", "eligible"},
+		{"SELECT timezone_hour(time) FROM cpu", "tz_setting"},
+		{"SELECT icu_collate_de(host) FROM cpu", "collation"},
 		// Outside the lexer's vocabulary (`|` — string concat): an honest
 		// bucket, not a guess. NOTE `+`/`/` DO lex (2e arithmetic), so plain
 		// arithmetic lands in none_ineligible, which is correct.
@@ -62,6 +70,9 @@ func TestCensusNeverEmitsUserBytes(t *testing.T) {
 		"SELECT zzcolzz FROM zzmeaszz GROUP BY zzcolzz",
 		"WITH zzcte AS (SELECT 1) SELECT * FROM zzcte",
 		"SELECT * FROM zzmeaszz WHERE zzcolzz AT TIME ZONE 'zz' > 1",
+		// rt-2's token path: a literal-scan hit and a name that only contains a token.
+		"SELECT zzcolzz FROM zzmeaszz WHERE zz = 'timezone ZZSENTINELZZ'",
+		"SELECT zzClientTimeZonezz, count(*) FROM zzmeaszz GROUP BY zzClientTimeZonezz",
 		"SELECT zzcolzz FROM zz-not-an-ident.zzmeaszz",
 		"SELECT \x00zz FROM zzmeaszz",
 	}
