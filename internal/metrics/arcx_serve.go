@@ -3,8 +3,8 @@
 // symbols and reads as all-zero rather than absent.
 //
 // WHY these exist (2026-12-24). Until now the serve path counted nothing of its
-// own: an engine decline left no trace at all, and an engine error was counted
-// only by the SHADOW `error` counter (runServe called the shadow method; the
+// own: an engine decline was never counted (only logged, at debug), and an engine
+// error was counted only by the SHADOW `error` counter (runServe called the shadow method; the
 // separate ArcxServeError only logged). So a serve deployment could not say how
 // often arcx answered, how often it routed a query and then fell back to DuckDB,
 // or how often it failed — the numbers the no-fallback release gate needs — and a
@@ -23,22 +23,30 @@ import "sync/atomic"
 // Every serve-mode engine call lands in exactly ONE bucket, so the sum equals the
 // number of times the serve path ran the engine:
 //
-//	served        — the engine returned a stream and it was handed to the response
-//	                writer. Whether that stream then completed is counted with every
-//	                other query in query_engine_executions{engine="arcx"}.
+//	served        — the engine returned a stream and the response took it. Whether
+//	                that stream then completed is counted with every other query in
+//	                query_engine_executions{engine="arcx"} — so an engine failure
+//	                DURING the stream is served + query_engine_executions{arcx,failure},
+//	                never `error`.
 //	declined      — the engine declined the shape; DuckDB answered
 //	error         — the engine failed; DuckDB answered. The alarm bucket.
 //	file_removed  — the engine failed because a planned file was removed before it
 //	                was read (compaction, retention, a delete); DuckDB answered.
 //	                Not evidence that arcx is wrong.
-//	no_streamer   — the engine returned a stream but no response streamer is wired
-//	                (a shadow-only configuration); DuckDB answered.
+//	no_streamer   — the engine returned a stream but no response streamer is wired;
+//	                DuckDB answered. Every production hook wires one, so this reads 0
+//	                unless that wiring breaks.
+//	canceled      — the engine returned a stream but the response did not take it:
+//	                the request's deadline or cancel ended while the engine ran (the
+//	                Arrow IPC path checks before streaming). DuckDB then answers the
+//	                timeout. This is arcx being too slow, kept out of `served`.
 var arcxServeOutcomes = [...]string{
 	"served",
 	"declined",
 	"error",
 	"file_removed",
 	"no_streamer",
+	"canceled",
 }
 
 // Exported label constants: the call sites live behind the `arcx_engine` tag,
@@ -50,6 +58,7 @@ const (
 	ServeError       = "error"
 	ServeFileRemoved = "file_removed"
 	ServeNoStreamer  = "no_streamer"
+	ServeCanceled    = "canceled"
 )
 
 var (

@@ -109,8 +109,9 @@ type Metrics interface {
 	ArcxShadowTieDivergence(shape string)
 	ArcxShadowError(shape string)
 	// ArcxServeOutcome: one serve-mode engine call's outcome, `outcome` one of
-	// metrics.Serve{Served,Declined,Error,FileRemoved,NoStreamer}. Every engine
-	// call on a serve path lands in exactly one, so the counts sum to calls. Kept
+	// metrics.Serve{Served,Declined,Error,FileRemoved,NoStreamer,Canceled}. Every
+	// engine call on a serve path lands in exactly one, so the counts sum to
+	// calls; RunArrow's caller records served/canceled (see RunArrow). Kept
 	// apart from the shadow outcomes: feeding a serve error into the shadow
 	// counter made a serve-mode dashboard read "shadow errors > 0" while no shadow
 	// comparison ran.
@@ -296,7 +297,8 @@ func RunArrow(ctx context.Context, d Decision, h Handler, mode Mode) (reader arr
 		if !ok {
 			return nil, false
 		}
-		h.Metrics.ArcxServeOutcome(d.Shape, metrics.ServeServed)
+		// Not counted here: the caller may still turn the reader down (the
+		// request ended while the engine ran), so it records served or canceled.
 		// A file removed while the stream runs surfaces from Err as a
 		// *FileVanishedError (#1357).
 		r = h.vanishChecked(r, d, plan)
@@ -1194,7 +1196,6 @@ func (h Deps) runServe(c *fiber.Ctx, ctx context.Context, d Decision, plan engin
 		h.Metrics.ArcxServeOutcome(d.Shape, metrics.ServeNoStreamer)
 		return false
 	}
-	h.Metrics.ArcxServeOutcome(d.Shape, metrics.ServeServed)
 	// ServeStream owns the reader across the async wire writer: it must
 	// runtime.KeepAlive(reader) until AFTER the last batch is encoded — a reader
 	// that goes unreachable mid-encode is the design doc's FFI use-after-free
@@ -1203,13 +1204,19 @@ func (h Deps) runServe(c *fiber.Ctx, ctx context.Context, d Decision, plan engin
 	// in-flight response.
 	// A file removed while the stream runs surfaces from Err as a
 	// *FileVanishedError (#1357).
-	return h.ServeStream(c, h.vanishChecked(reader, d, plan), start)
+	handled := h.ServeStream(c, h.vanishChecked(reader, d, plan), start)
+	outcome := metrics.ServeServed
+	if !handled {
+		outcome = metrics.ServeCanceled
+	}
+	h.Metrics.ArcxServeOutcome(d.Shape, outcome)
+	return handled
 }
 
 // serveQuery runs the engine for a serve path. On failure it logs, counts the
 // outcome (declined / file_removed / error) and returns ok=false: the caller falls
-// back to DuckDB. On success the caller owns the reader and counts what it does
-// with it (served / no_streamer), so every engine call lands in one bucket.
+// back to DuckDB. On success the caller owns the reader and counts what happens
+// to it (served / no_streamer / canceled), so every engine call lands in one bucket.
 func (h Deps) serveQuery(d Decision, plan enginePlan, path string) (array.RecordReader, bool) {
 	t0 := time.Now()
 	reader, err := arcxengine.QueryStream(plan.sql, d.Ctx)

@@ -153,11 +153,19 @@ func (h *QueryHandler) tryArcxRouterArrow(
 	// reader and keeps it reachable until the final read, applies the
 	// governance cap and publishes the DuckDB Arrow path's trailers. It
 	// declines, with the reader released, when execCtx ended while the engine
-	// ran; DuckDB then answers 504 or 500 before any body.
-	return h.serveArcxArrowIPCResult(
+	// ran; DuckDB then answers 504 or 500 before any body. Only here is it known
+	// whether arcx answered, so the serve outcome is counted here (RunArrow
+	// leaves it to its caller): a too-slow engine is `canceled`, not `served`.
+	served = h.serveArcxArrowIPCResult(
 		c.Context(), execCtx, cancel, reader, governanceMaxRows, start,
 		onRows, onDisconnect, onComplete, onFail,
 	)
+	outcome := metrics.ServeServed
+	if !served {
+		outcome = metrics.ServeCanceled
+	}
+	deps.Metrics.ArcxServeOutcome(d.Shape, outcome)
+	return served
 }
 
 // serveArcxResult streams a single arcx arrow.Record to the response in the
@@ -358,11 +366,9 @@ func (h *QueryHandler) serveArcxResult(
 	return true
 }
 
-// arcxMetrics is a logger-backed implementation of the router's Metrics interface.
-// Phase 1 shadow observability rides on structured logs (the ERROR-level mismatch
-// alarm is the load-bearing signal); wiring dedicated Prometheus counters into
-// internal/metrics is a follow-up that would touch the shared metrics struct, so
-// it's deliberately deferred to keep this change isolated.
+// arcxMetrics implements the router's Metrics interface on the closed-label
+// counter tables in internal/metrics (arcx_shadow, arcx_serve — JSON metrics only,
+// no Prometheus exposition yet) plus structured logs.
 type arcxMetrics struct {
 	logger zerolog.Logger
 }

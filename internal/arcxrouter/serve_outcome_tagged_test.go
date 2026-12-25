@@ -84,18 +84,22 @@ func wantOutcomes(t *testing.T, rec *outcomeRecorder, want ...string) {
 }
 
 const (
-	servedQuery   = "SELECT SearchPhrase, count(*) FROM hits GROUP BY 1"
-	declinedQuery = "SELECT time, SearchPhrase, count(*) FROM hits GROUP BY 1, 2" // raw timestamp key
+	servedQuery = "SELECT SearchPhrase, count(*) FROM hits GROUP BY 1"
+	// A raw timestamp group key routes (the router cannot see types) and the
+	// engine declines it. If arcx learns this shape, pick another engine decline.
+	declinedQuery = "SELECT time, SearchPhrase, count(*) FROM hits GROUP BY 1, 2"
 )
 
-func TestServeOutcomeArrowServed(t *testing.T) {
+// On success RunArrow counts nothing: its caller (the Arrow hook) may still turn
+// the reader down and counts served or canceled itself.
+func TestServeOutcomeArrowLeavesServedToCaller(t *testing.T) {
 	deps, rec, _ := serveFixture(t, false)
 	r, served := RunArrow(context.Background(), decide(t, deps, servedQuery), deps, ModeServe)
 	if !served || r == nil {
 		t.Fatal("should serve")
 	}
 	r.Release()
-	wantOutcomes(t, rec, metrics.ServeServed)
+	wantOutcomes(t, rec)
 }
 
 func TestServeOutcomeArrowDeclined(t *testing.T) {
@@ -154,4 +158,31 @@ func TestServeOutcomeRunServeServedAndNoStreamer(t *testing.T) {
 		t.Fatal("with a streamer: must serve")
 	}
 	wantOutcomes(t, rec, metrics.ServeServed)
+
+	// A streamer that does not take the reader: canceled, not served.
+	rec.outcomes = nil
+	deps.ServeStream = func(_ *fiber.Ctx, r array.RecordReader, _ time.Time) bool {
+		r.Release()
+		return false
+	}
+	if deps.runServe(nil, context.Background(), d, plan, time.Now()) {
+		t.Fatal("a streamer that declines must not report handled")
+	}
+	wantOutcomes(t, rec, metrics.ServeCanceled)
+}
+
+// The headline fix, on the JSON/msgpack path itself: an engine error there is a
+// serve error, and never reaches the shadow counter (the recorder's nil Metrics
+// would panic on ArcxShadowError).
+func TestServeOutcomeRunServeError(t *testing.T) {
+	deps, rec, _ := serveFixture(t, true)
+	d := decide(t, deps, servedQuery)
+	plan, ok := deps.planEngine(context.Background(), d)
+	if !ok {
+		t.Fatal("planEngine declined")
+	}
+	if deps.runServe(nil, context.Background(), d, plan, time.Now()) {
+		t.Fatal("a corrupt file cannot serve")
+	}
+	wantOutcomes(t, rec, metrics.ServeError)
 }

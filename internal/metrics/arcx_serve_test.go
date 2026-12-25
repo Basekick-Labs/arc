@@ -7,7 +7,7 @@ import "testing"
 // every exported constant to its own slot and an unknown label to `invalid`.
 func TestArcxServeOutcomeLabelsAreClosedAndComplete(t *testing.T) {
 	m := &Metrics{}
-	labels := []string{ServeServed, ServeDeclined, ServeError, ServeFileRemoved, ServeNoStreamer}
+	labels := []string{ServeServed, ServeDeclined, ServeError, ServeFileRemoved, ServeNoStreamer, ServeCanceled}
 	for _, label := range labels {
 		before := m.arcxServeSnapshot()
 		m.IncArcxServeOutcome(label)
