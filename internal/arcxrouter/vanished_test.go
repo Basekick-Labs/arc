@@ -169,8 +169,8 @@ func TestVanishCheckReader(t *testing.T) {
 // The router files carry the arcx_engine tag and default CI never compiles
 // them, so the wiring is pinned at source level: runServe must hand
 // ServeStream the checked reader, RunArrow must return it (r reassigned from
-// vanishChecked), and both must offer a QueryStream failure to the
-// removed-file check before logging an engine ERROR.
+// vanishChecked), and both must run the engine through serveQuery, which offers
+// a QueryStream failure to the removed-file check before logging an engine ERROR.
 func TestServePathsCheckForRemovedFiles(t *testing.T) {
 	file, err := parser.ParseFile(gotoken.NewFileSet(), "router.go", nil, 0)
 	if err != nil {
@@ -200,18 +200,27 @@ func TestServePathsCheckForRemovedFiles(t *testing.T) {
 		})
 		return hit
 	}
-	for _, fn := range []string{"runServe", "RunArrow"} {
+	calls := func(fn, callee string) bool {
+		return found(fn, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			return ok && isCallTo(call, callee)
+		})
+	}
+	// Both serve paths run the engine through serveQuery (which also counts the
+	// serve outcome), and serveQuery offers a QueryStream failure to the
+	// removed-file check before it can count an engine error.
+	for _, fn := range []string{"runServe", "RunArrow", "serveQuery"} {
 		if funcs[fn] == nil {
 			t.Fatalf("%s not found", fn)
 		}
-		if !found(fn, func(n ast.Node) bool {
-			if call, ok := n.(*ast.CallExpr); ok {
-				return isCallTo(call, "logRemovedBeforeRead")
-			}
-			return false
-		}) {
-			t.Errorf("%s does not offer a QueryStream error to logRemovedBeforeRead", fn)
+	}
+	for _, fn := range []string{"runServe", "RunArrow"} {
+		if !calls(fn, "serveQuery") {
+			t.Errorf("%s does not run the engine through serveQuery", fn)
 		}
+	}
+	if !calls("serveQuery", "logRemovedBeforeRead") {
+		t.Error("serveQuery does not offer a QueryStream error to logRemovedBeforeRead")
 	}
 	if !found("runServe", func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)

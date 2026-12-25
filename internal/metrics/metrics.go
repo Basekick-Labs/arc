@@ -1474,10 +1474,14 @@ func (m *Metrics) Snapshot() map[string]interface{} {
 		// `skipped` is the one to watch when reading the others: a shed or
 		// capped sample is NOT evidence that arcx matched.
 		"arcx_shadow": m.arcxShadowSnapshot(),
-		"goroutines":  runtime.NumGoroutine(),
-		"go_version":  runtime.Version(),
-		"num_cpu":     runtime.NumCPU(),
-		"gomaxprocs":  runtime.GOMAXPROCS(0),
+		// arcx serve outcomes (closed label set; all-zero in stock builds and in
+		// shadow mode). `error` is the serve alarm; `declined` and `file_removed`
+		// are DuckDB answering in arcx's place.
+		"arcx_serve": m.arcxServeSnapshot(),
+		"goroutines": runtime.NumGoroutine(),
+		"go_version": runtime.Version(),
+		"num_cpu":    runtime.NumCPU(),
+		"gomaxprocs": runtime.GOMAXPROCS(0),
 
 		// Memory (Go runtime)
 		"memory_alloc_bytes":       memStats.Alloc,

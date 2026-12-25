@@ -4743,6 +4743,44 @@ write_page_index = false      # true writes column + offset indexes (no reader i
 Env vars: `ARC_INGEST_MAX_ROW_GROUP_ROWS`, `ARC_INGEST_WRITE_PAGE_INDEX`.
 Measurements: plannings `Arc/Arc_research_ingest_writer_knobs.md`.
 
+## New: arcx serve outcomes in the JSON metrics, and serve errors no longer count as shadow errors
+
+Applies only to Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) and run with
+`ARC_ROUTER=serve`. Stock builds and the default `shadow` mode are unchanged; the new counters read 0
+there.
+
+The JSON metrics endpoint (`/metrics` with `Accept: application/json`) has a new `arcx_serve` map.
+Like `arcx_shadow`, it is not in the Prometheus text format yet. Each time the serve path runs the
+arcx engine it counts exactly one of:
+- `served`: arcx returned a result and the response took it. Whether the stream then completed is
+  counted, as for every query, in `query_engine_executions` under `arcx`.
+- `declined`: arcx does not serve this query; DuckDB answered.
+- `error`: arcx failed before returning a result; DuckDB answered.
+- `file_removed`: a file the query planned to read was removed first (compaction, retention or a
+  delete); DuckDB answered. Not an arcx fault.
+- `canceled`: arcx returned a result too late: the request's timeout or cancel had already ended,
+  so DuckDB answered the timeout. Counted on the Arrow IPC endpoint, which checks before streaming.
+- `no_streamer`: should always read 0. Every serve path wires a response streamer.
+- `invalid` stays 0 unless Arc itself records an unknown outcome.
+
+**What to alert on:**
+- `arcx_serve.error`: arcx failed before returning a result.
+- `query_engine_executions` with engine `arcx` and outcome `failure`: arcx failed while its result
+  was streaming. These count as `served`, never `error`.
+
+`served / (served + declined + error + file_removed + canceled)` is the share of routed queries arcx
+answered itself. Before this change none of these was counted; declines were only logged, at debug.
+
+**Upgrade note: serve errors move out of the shadow counter and the shadow log line.**
+- An arcx engine failure on the JSON / MessagePack serve path used to be counted in
+  `arcx_shadow.error`, even on a node running no shadow comparisons, and logged the warning
+  `arcx shadow: error metric`.
+- It is now counted in `arcx_serve.error` and logs `arcx serve: error metric`. `arcx_shadow.error`
+  and `arcx shadow: error metric` now mean shadow failures only. Move any alert on either to the
+  serve counter or log line.
+- The Arrow IPC serve path already logged `arcx serve: error metric` but counted its failures
+  nowhere. It now counts them in `arcx_serve.error` too.
+
 ## arcx router: grouped queries with two to four tag keys route to the engine ([#2114](https://github.com/Basekick-Labs/arc/pull/2114))
 
 A grouped query with up to four plain column keys, such as `GROUP BY host, region`, now routes to
