@@ -8,7 +8,7 @@
 
 - **OFFSET routes to arcx.** A grouped query of the form `GROUP BY … ORDER BY … [LIMIT n] OFFSET m [ROW|ROWS]` is now eligible. LIMIT and OFFSET may come in either order. The offset must be an integer literal from 0 to 9223372036854775807, and the query must have an ORDER BY.
   - Other spellings, such as `OFFSET +1`, `OFFSET NULL` or a decimal, keep going to DuckDB as before. So does a grouped query with OFFSET and no ORDER BY.
-  - Among the ClickBench queries this makes Q39 eligible. Q41 and Q42 also need multi-key routing.
+  - Among the ClickBench queries this makes Q39, Q41 and Q42 eligible (Q41 and Q42 group by two columns, which multi-key routing, #2114, added).
 - **Shadow comparison at the OFFSET cut.** When rows tie on the ORDER BY value at the start of the window, DuckDB and arcx may return different members of the tie. Shadow mode treats that like the existing tie at the LIMIT cut. It logs `arcx shadow: top-N tie at the LIMIT/OFFSET cut` and counts it in the tie-divergence metric, but only after re-running the query in DuckDB with arcx's tie order and getting the same rows.
 - **Stricter check when the last ORDER BY column is a float.** This applies to LIMIT-only queries too, not just OFFSET ones.
   - Before, a tie at the cut on a float column such as `avg(x)` was accepted without checking the rows only arcx returned.

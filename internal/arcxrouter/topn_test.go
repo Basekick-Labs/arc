@@ -133,12 +133,26 @@ func TestGroupedOffsetRecognized(t *testing.T) {
 	}
 }
 
-// arcX go-1: the ClickBench OFFSET queries. Q39 (one key) is eligible with this change;
-// Q41 / Q42 group by TWO bare keys — the multi-key recognizer (a separate slice).
+// arcX go-1: the ClickBench OFFSET queries. Q39 groups by one key; Q41 / Q42 by two
+// bare keys, eligible since the multi-key recognizer (mk-1, #2114).
 func TestClickBenchOffsetEligible(t *testing.T) {
-	m, ok := eligibleShape("SELECT URL, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= 15888 AND EventDate <= 15917 AND IsRefresh = 0 AND IsLink <> 0 AND IsDownload = 0 GROUP BY URL ORDER BY PageViews DESC LIMIT 10 OFFSET 1000")
-	if !ok || m.shape != ShapeScanAggGrouped || m.limit != 10 || !m.hasLimit || m.offset != 1000 ||
-		!reflect.DeepEqual(m.orderKeys, []OrderKey{{Pos: 2, Desc: true}}) {
-		t.Fatalf("Q39: got ok=%t shape=%q limit=%d/%t offset=%d keys=%v", ok, m.shape, m.limit, m.hasLimit, m.offset, m.orderKeys)
+	for _, c := range []struct {
+		name   string
+		sql    string
+		offset int64
+		keys   []OrderKey
+	}{
+		{"Q39", "SELECT URL, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= 15888 AND EventDate <= 15917 AND IsRefresh = 0 AND IsLink <> 0 AND IsDownload = 0 GROUP BY URL ORDER BY PageViews DESC LIMIT 10 OFFSET 1000",
+			1000, []OrderKey{{Pos: 2, Desc: true}}},
+		{"Q41", "SELECT URLHash, EventDate, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= 15888 AND EventDate <= 15917 AND IsRefresh = 0 AND TraficSourceID IN (-1, 6) AND RefererHash = 3594120000172545465 GROUP BY URLHash, EventDate ORDER BY PageViews DESC LIMIT 10 OFFSET 100",
+			100, []OrderKey{{Pos: 3, Desc: true}}},
+		{"Q42", "SELECT WindowClientWidth, WindowClientHeight, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= 15888 AND EventDate <= 15917 AND IsRefresh = 0 AND DontCountHits = 0 AND URLHash = 2868770270353813622 GROUP BY WindowClientWidth, WindowClientHeight ORDER BY PageViews DESC LIMIT 10 OFFSET 10000",
+			10000, []OrderKey{{Pos: 3, Desc: true}}},
+	} {
+		m, ok := eligibleShape(c.sql)
+		if !ok || m.shape != ShapeScanAggGrouped || m.limit != 10 || !m.hasLimit || m.offset != c.offset ||
+			!reflect.DeepEqual(m.orderKeys, c.keys) {
+			t.Fatalf("%s: got ok=%t shape=%q limit=%d/%t offset=%d keys=%v", c.name, ok, m.shape, m.limit, m.hasLimit, m.offset, m.orderKeys)
+		}
 	}
 }

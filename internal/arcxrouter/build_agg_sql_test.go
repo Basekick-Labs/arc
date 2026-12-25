@@ -183,7 +183,7 @@ func TestBuildGroupedSQLComposite(t *testing.T) {
 	// full variant (M-B) drops both so it sees every group.
 	og := Decision{
 		AggItems:  []string{"host", "count(*)"},
-		GroupKey:  "host",
+		TagKeys:   []string{"host"},
 		OrderKeys: []OrderKey{{Pos: 2, Desc: true}},
 		HasLimit:  true,
 		Limit:     10,
