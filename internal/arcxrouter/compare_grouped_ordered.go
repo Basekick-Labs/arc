@@ -361,11 +361,12 @@ func compareGroupedOrderedMode(rec arrow.Record, oracle []groupedRow, items []st
 // still lets a one-sided row through (the engines may round a near-tie apart), so a
 // wrong value or a shifted window could be filed as a verified tie. Here `full` is
 // DuckDB's ENTIRE ordered result under the engine's tie-break (no LIMIT, no OFFSET),
-// and every arcx row must (1) be a group DuckDB has, with cells passing the shared
-// rules, (2) carry ORDER values tied with DuckDB's row at the same GLOBAL position
-// (offset + i) — a shift across distinct values fails here — and (3) appear once.
+// and the arcx window must (0) have the window's length, then every row must (1) be a
+// group DuckDB has, with cells passing the shared rules, (2) carry ORDER values tied
+// with DuckDB's row at the same GLOBAL position (offset + i) — a shift across distinct
+// values fails here — and (3) appear once.
 func verifyWindowFull(rec arrow.Record, full []groupedRow, items []string, keyCols []int,
-	keys []OrderKey, offset int64) string {
+	keys []OrderKey, hasLimit bool, limit int, offset int64) string {
 	got, err := groupedFromArcx(rec, keyCols)
 	if err != nil {
 		return skipPrefix + "arcx grouped decode error: " + err.Error()
@@ -387,19 +388,33 @@ func verifyWindowFull(rec arrow.Record, full []groupedRow, items []string, keyCo
 	}
 	normalizeNullParts(got)
 	normalizeNullParts(full)
+	// The position check trusts DuckDB's order; outside the comparator's model of it
+	// (a setting, a collation) it says nothing about arcx — skip, as res-2 M4 does.
+	for i := 1; i < len(full); i++ {
+		if c, ok := tupleCmp(cols, &full[i-1], &full[i]); !ok || c > 0 {
+			return skipPrefix + "duckdb rows not in the modelled ORDER BY order"
+		}
+	}
+	want := int64(len(full)) - offset
+	if want < 0 {
+		want = 0
+	}
+	if hasLimit && int64(limit) < want {
+		want = int64(limit)
+	}
+	n := len(got)
+	if int64(n) != want {
+		return fmt.Sprintf("grouped row count differs (arcx=%d, DuckDB's window=%d)", n, want)
+	}
 	byKey := make([]int, len(full))
 	for i := range byKey {
 		byKey[i] = i
 	}
 	sort.Slice(byKey, func(x, y int) bool { return groupedLess(&full[byKey[x]], &full[byKey[y]]) })
-	n := len(got)
 	gc := newGroupedCmp(items, keyCols, n)
-	seen := make(map[int]bool, n)
+	seen := make([]bool, len(full))
 	for i := range got {
 		pos := offset + int64(i)
-		if pos < 0 || pos >= int64(len(full)) {
-			return fmt.Sprintf("grouped row %d of %d lies past DuckDB's group count (values withheld)", i, n)
-		}
 		j := sort.Search(len(byKey), func(x int) bool { return !groupedLess(&full[byKey[x]], &got[i]) })
 		if j == len(byKey) || !groupedKeyEq(&full[byKey[j]], &got[i]) {
 			return fmt.Sprintf("grouped row %d of %d differs (group absent from DuckDB, values withheld)", i, n)

@@ -197,7 +197,7 @@ func TestBuildGroupedSQLComposite(t *testing.T) {
 		{func(d *Decision) { d.HasLimit, d.Limit = false, 0 }, "SELECT host, count(*) FROM read_parquet(['/p.parquet']) GROUP BY 1 ORDER BY 2 DESC NULLS LAST OFFSET 1000"},
 		{func(d *Decision) { d.Offset = 0 }, "SELECT host, count(*) FROM read_parquet(['/p.parquet']) GROUP BY 1 ORDER BY 2 DESC NULLS LAST LIMIT 10"},
 		{func(d *Decision) { d.tieBreakOracle = true }, "SELECT host, count(*) FROM read_parquet(['/p.parquet'], union_by_name=true) GROUP BY 1 ORDER BY 2 DESC NULLS LAST, 1 ASC NULLS LAST LIMIT 10 OFFSET 1000"},
-		{func(d *Decision) { d.tieBreakOracle, d.fullOracle = true, true }, "SELECT host, count(*) FROM read_parquet(['/p.parquet'], union_by_name=true) GROUP BY 1 ORDER BY 2 DESC NULLS LAST, 1 ASC NULLS LAST"},
+		{func(d *Decision) { d.tieBreakOracle, d.fullOracle = true, true }, "SELECT host, count(*) FROM read_parquet(['/p.parquet'], union_by_name=true) GROUP BY 1 ORDER BY 2 DESC NULLS LAST, 1 ASC NULLS LAST LIMIT 1000001"},
 	} {
 		d := og
 		c.mut(&d)
@@ -209,15 +209,16 @@ func TestBuildGroupedSQLComposite(t *testing.T) {
 		return Decision{AggItems: []string{"host", "count(*)", "arg_max(v, time)"}, TagKeys: []string{"host"}}
 	}
 	for name, mut := range map[string]func(*Decision){
-		"refused target":   func(d *Decision) { d.OrderKeys = []OrderKey{{Pos: 3}} },
-		"position 0":       func(d *Decision) { d.OrderKeys = []OrderKey{{Pos: 0}} },
-		"position past":    func(d *Decision) { d.OrderKeys = []OrderKey{{Pos: 4}} },
-		"limit, no order":  func(d *Decision) { d.HasLimit, d.Limit = true, 5 },
-		"negative limit":   func(d *Decision) { d.OrderKeys, d.HasLimit, d.Limit = []OrderKey{{Pos: 2}}, true, -1 },
-		"oversized limit":  func(d *Decision) { d.OrderKeys, d.HasLimit, d.Limit = []OrderKey{{Pos: 2}}, true, maxTopNLimit+1 },
-		"five keys":        func(d *Decision) { d.OrderKeys = []OrderKey{{Pos: 1}, {Pos: 2}, {Pos: 1}, {Pos: 2}, {Pos: 1}} },
-		"offset, no order": func(d *Decision) { d.Offset = 3 },
-		"negative offset":  func(d *Decision) { d.OrderKeys, d.Offset = []OrderKey{{Pos: 2}}, -1 },
+		"refused target":                  func(d *Decision) { d.OrderKeys = []OrderKey{{Pos: 3}} },
+		"position 0":                      func(d *Decision) { d.OrderKeys = []OrderKey{{Pos: 0}} },
+		"position past":                   func(d *Decision) { d.OrderKeys = []OrderKey{{Pos: 4}} },
+		"limit, no order":                 func(d *Decision) { d.HasLimit, d.Limit = true, 5 },
+		"negative limit":                  func(d *Decision) { d.OrderKeys, d.HasLimit, d.Limit = []OrderKey{{Pos: 2}}, true, -1 },
+		"oversized limit":                 func(d *Decision) { d.OrderKeys, d.HasLimit, d.Limit = []OrderKey{{Pos: 2}}, true, maxTopNLimit+1 },
+		"five keys":                       func(d *Decision) { d.OrderKeys = []OrderKey{{Pos: 1}, {Pos: 2}, {Pos: 1}, {Pos: 2}, {Pos: 1}} },
+		"offset, no order":                func(d *Decision) { d.Offset = 3 },
+		"negative offset":                 func(d *Decision) { d.OrderKeys, d.Offset = []OrderKey{{Pos: 2}}, -1 },
+		"full read without the tie-break": func(d *Decision) { d.OrderKeys, d.fullOracle = []OrderKey{{Pos: 2}}, true },
 	} {
 		d := base()
 		mut(&d)

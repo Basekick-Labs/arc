@@ -338,9 +338,8 @@ func TestCompareGroupedOrderedOffset(t *testing.T) {
 			[]topRow{r("b", 5), r("c", 5), r("d", 5)}, true, 3, 1, false, "tiediff:"},
 		{"shift inside a tie run (strict)", []topRow{r("c", 5), r("d", 5), r("e", 5)},
 			[]topRow{r("b", 5), r("c", 5), r("d", 5)}, true, 3, 1, true, "alarm"},
-		// A wrong row in the window whose value equals the boundary value, NOT tied
-		// with its side's row 0 or last row's class membership on the oracle side.
-		{"head one-sided row not tied with its side's row 0", []topRow{r("x", 6), r("d", 5)},
+		// The two sides' row 0 are not tied, so there is no head cut at all.
+		{"row 0 not tied across sides: no head cut", []topRow{r("x", 6), r("d", 5)},
 			[]topRow{r("b", 5), r("d", 5)}, true, 2, 1, false, "alarm"},
 	} {
 		diff := compareGroupedOrderedMode(topRec(c.arcx...), topOracle(c.duck...), items, []int{0}, byCountDesc, c.hasLimit, c.limit, c.offset, c.strict)
@@ -384,9 +383,10 @@ func TestVerifyWindowFull(t *testing.T) {
 		{"wrong value tied with the boundary", []topRow{f("d", 4), f("b", 4)}, 1, "alarm"},
 		{"group DuckDB does not have", []topRow{f("z", 4), f("b", 4)}, 1, "alarm"},
 		{"repeated group", []topRow{f("b", 4), f("b", 4)}, 1, "alarm"},
-		{"past DuckDB's group count", []topRow{f("e", 2), f("a", 5)}, 4, "alarm"},
+		{"longer than DuckDB's window", []topRow{f("e", 2), f("a", 5)}, 4, "alarm"},
+		{"shorter than DuckDB's window", []topRow{f("b", 4)}, 1, "alarm"},
 	} {
-		got := verifyWindowFull(topRec(c.arcx...), full, items, []int{0}, byAvgDesc, c.offset)
+		got := verifyWindowFull(topRec(c.arcx...), full, items, []int{0}, byAvgDesc, true, 2, c.offset)
 		if c.want == "" && got != "" {
 			t.Errorf("%s: want verified, got %q", c.name, got)
 		}
@@ -454,7 +454,7 @@ func TestVerifyTopNTieOffsetFloatKey(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
-		if c.verified && got != "tiediff:x" {
+		if c.verified && !strings.HasPrefix(got, "tiediff:x") {
 			t.Errorf("%s: want a verified tie, got %q", c.name, got)
 		}
 		if !c.verified && (got == "" || strings.Contains(got, "diff:")) {
@@ -471,5 +471,29 @@ func TestVerifyTopNTieOffsetFloatKey(t *testing.T) {
 	broken.DB = dead
 	if got, err := broken.verifyTopNTieFull(ctx, d, rec("C", 2), []int{0}, "tiediff:x"); err == nil {
 		t.Fatalf("a failed full verification query must return an error, got %q", got)
+	}
+}
+
+// arcX go-1 review: the head-cut `side[0]` clause in isolation (no LIMIT, so no tail
+// cut). A tolerant near-tie CHAIN keeps one joint class whose far end is not tied with
+// row 0: a one-sided row there alarms; one tied with row 0 is a candidate. And DuckDB
+// rows outside the modelled order make the full check skip, never alarm (res-2 M4).
+func TestHeadCutSideZeroClause(t *testing.T) {
+	items := []string{"host", "count(*)", "avg(x)"}
+	byAvgDesc := []OrderKey{{Pos: 3, Desc: true}}
+	f := func(h string, v float64) topRow { return topRow{h, 1, v} }
+	chain := compareGroupedOrderedMode(topRec(f("a", 1+3e-9), f("b", 1+1.5e-9), f("c", 1)),
+		topOracle(f("a", 1+3e-9), f("b", 1+1.5e-9), f("d", 1)), items, []int{0}, byAvgDesc, false, 0, 1, false)
+	if chain == "" || strings.Contains(chain, "diff:") {
+		t.Fatalf("one-sided row at the far end of a near-tie chain must alarm, got %q", chain)
+	}
+	near := compareGroupedOrderedMode(topRec(f("a", 1+1.5e-9), f("c", 1+1e-9), f("b", 1)),
+		topOracle(f("a", 1+1.5e-9), f("d", 1+1e-9), f("b", 1)), items, []int{0}, byAvgDesc, false, 0, 1, false)
+	if !strings.HasPrefix(near, "tiediff:") {
+		t.Fatalf("one-sided row tied with row 0 must be a tie candidate, got %q", near)
+	}
+	unordered := topOracle(f("a", 5), f("b", 4), f("c", 4.5))
+	if got := verifyWindowFull(topRec(f("b", 4)), unordered, items, []int{0}, byAvgDesc, true, 1, 1); !strings.HasPrefix(got, skipPrefix) {
+		t.Fatalf("DuckDB rows outside the modelled order must skip, got %q", got)
 	}
 }

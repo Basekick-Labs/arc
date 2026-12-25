@@ -1560,10 +1560,10 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 	// arcX go-1: `LIMIT n` and `OFFSET m [ROW|ROWS]`, each at most once, either order
 	// (DuckDB's grammar; a repeated clause is a DuckDB parser error and fails atEnd).
 	// The offset range mirrors the engine: a BIGINT literal >= 0 (`-0` is 0).
-	seenOffset := false
+	seenLimit, seenOffset := false, false
 	for {
 		kw := c.peekIdentLower()
-		if !(kw == "limit" && !m.hasLimit) && !(kw == "offset" && !seenOffset) {
+		if !(kw == "limit" && !seenLimit) && !(kw == "offset" && !seenOffset) {
 			break
 		}
 		if len(m.orderKeys) == 0 {
@@ -1579,7 +1579,7 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 			if err != nil || n < 0 || n > maxTopNLimit {
 				return fail()
 			}
-			m.limit, m.hasLimit = n, true
+			m.limit, m.hasLimit, seenLimit = n, true, true
 			continue
 		}
 		n, err := strconv.ParseInt(lt.orig, 10, 64)
