@@ -344,11 +344,16 @@ func countColdChunk(ctx context.Context, db coldQueryer, files []coldFile, where
 	list.WriteString("]")
 	// The same shape as the hot rewrite's count: a row the clause cannot
 	// decide is not matched, so it is kept.
+	source := sqlutil.ReadParquet(list.String(), "filename=true", "union_by_name=true")
+	where, err := bindKeywordColumns(ctx, db, source, where)
+	if err != nil {
+		return nil, err
+	}
 	query := fmt.Sprintf(`
 		SELECT filename, COUNT(*) AS total, COUNT(*) FILTER (WHERE NOT COALESCE((%s), false)) AS remaining
 		FROM %s
 		GROUP BY filename`,
-		where, sqlutil.ReadParquet(list.String(), "filename=true", "union_by_name=true"))
+		where, source)
 	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err

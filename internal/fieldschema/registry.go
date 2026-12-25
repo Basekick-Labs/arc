@@ -673,6 +673,32 @@ func (r *Registry) Fields(ctx context.Context, database, measurement string) ([]
 	return out, true, nil
 }
 
+// FreshFields is Fields read from the stored anchor now, whatever RefreshTTL
+// says, for a decision that must not rest on a stale view: a DELETE deciding
+// whether a bare SQL time keyword names a column (delete_time_keywords.go).
+// Unlike Fields it returns a failed read even when a schema is cached.
+// complete is false when the registry is disabled, the anchor is absent or
+// undecodable, or it is not known to carry every field the files hold.
+func (r *Registry) FreshFields(ctx context.Context, database, measurement string) (fields []Field, complete bool, err error) {
+	if !r.Enabled() {
+		return nil, false, nil
+	}
+	e := r.entry(database, measurement)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := r.loadStored(ctx, e); err != nil {
+		return nil, false, err
+	}
+	if e.schema == nil {
+		return nil, false, nil
+	}
+	fields = make([]Field, 0, e.schema.NumFields())
+	for _, f := range e.schema.Fields() {
+		fields = append(fields, Field{Name: f.Name, Type: DuckDBTypeName(f.Type)})
+	}
+	return fields, e.complete && !e.absent, nil
+}
+
 // KnownColumnFolds is the measurement's registered field names keyed by their
 // ASCII-lowered form (fold -> stored spelling), for ingest to refuse a new
 // column that differs from a known one only in letter case (#1342). It takes

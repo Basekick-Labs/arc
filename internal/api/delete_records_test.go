@@ -30,11 +30,11 @@ func TestPinDeleteTime(t *testing.T) {
 	cases := map[string]string{
 		"time < now() - INTERVAL 30 DAY":     "time < TIMESTAMPTZ '2026-10-13 10:05:06.789+00' - INTERVAL 30 DAY",
 		"time < NOW ( )":                     "time < TIMESTAMPTZ '2026-10-13 10:05:06.789+00'",
-		"time < current_timestamp":           "time < TIMESTAMPTZ '2026-10-13 10:05:06.789+00'",
+		"time < current_timestamp":           "time < current_timestamp", // decided per DELETE (pr-ct)
 		"time < get_current_timestamp()":     "time < TIMESTAMPTZ '2026-10-13 10:05:06.789+00'",
-		"d = current_date OR d = today()":    "d = DATE '2026-10-13' OR d = DATE '2026-10-13'",
-		"t > current_time":                   "t > TIME '10:05:06.789'",
-		"t > localtimestamp":                 "t > TIMESTAMP '2026-10-13 10:05:06.789'",
+		"d = current_date OR d = today()":    "d = current_date OR d = DATE '2026-10-13'",
+		"t > current_time":                   "t > current_time",
+		"t > localtimestamp":                 "t > localtimestamp",
 		"t > current_localtimestamp()":       "t > TIMESTAMP '2026-10-13 10:05:06.789'",
 		"t > current_localtime()":            "t > TIME '10:05:06.789'",
 		"host = 'now()' AND x < now()":       "host = 'now()' AND x < TIMESTAMPTZ '2026-10-13 10:05:06.789+00'",

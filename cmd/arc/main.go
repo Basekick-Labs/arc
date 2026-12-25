@@ -4835,6 +4835,7 @@ func main() {
 	// A DELETE flushes the rows acknowledged before it first, so it sees them
 	// in files (#1207 d1).
 	deleteHandler.SetFlusher(deleteFlusher(arrowBuffer, walWriter))
+	deleteHandler.SetFieldSchema(fieldSchemaRegistry)
 	deleteHandler.RegisterRoutes(server.GetApp())
 	if clusterCoordinator != nil {
 		deleteHandler.SetCoordinator(clusterCoordinator)
