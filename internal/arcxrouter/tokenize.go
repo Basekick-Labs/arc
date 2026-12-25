@@ -1509,8 +1509,8 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 	// key, the bucket alias, an aggregate alias, or an aggregate expression equal
 	// to a select item; an arg/shape/oracle-unstable aggregate is refused as a
 	// target (its shadow policy tolerates differences that would reorder rows);
-	// a tolerant (float) aggregate only as the LAST key; LIMIT / OFFSET without
-	// ORDER BY and expressions decline.
+	// a tolerant (float) aggregate only as the LAST key; expressions decline.
+	// LIMIT / OFFSET without ORDER BY route since arcX gl-1 (member.go).
 	if c.peekIdentLower() == "order" {
 		c.next()
 		if !c.ident("by") {
@@ -1566,9 +1566,9 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 		if !(kw == "limit" && !seenLimit) && !(kw == "offset" && !seenOffset) {
 			break
 		}
-		if len(m.orderKeys) == 0 {
-			return fail() // an unordered LIMIT / OFFSET is nondeterministic
-		}
+		// arcX gl-1: without ORDER BY too — SQL leaves the rows to the engine and arcx
+		// returns the first groups of its deterministic order; the shadow checks
+		// membership, not identity (member.go).
 		c.next()
 		lt, tok := c.next()
 		if !tok || lt.kind != tokNum {

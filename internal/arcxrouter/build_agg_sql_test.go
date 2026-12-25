@@ -212,13 +212,12 @@ func TestBuildGroupedSQLComposite(t *testing.T) {
 		"refused target":                  func(d *Decision) { d.OrderKeys = []OrderKey{{Pos: 3}} },
 		"position 0":                      func(d *Decision) { d.OrderKeys = []OrderKey{{Pos: 0}} },
 		"position past":                   func(d *Decision) { d.OrderKeys = []OrderKey{{Pos: 4}} },
-		"limit, no order":                 func(d *Decision) { d.HasLimit, d.Limit = true, 5 },
 		"negative limit":                  func(d *Decision) { d.OrderKeys, d.HasLimit, d.Limit = []OrderKey{{Pos: 2}}, true, -1 },
 		"oversized limit":                 func(d *Decision) { d.OrderKeys, d.HasLimit, d.Limit = []OrderKey{{Pos: 2}}, true, maxTopNLimit+1 },
 		"five keys":                       func(d *Decision) { d.OrderKeys = []OrderKey{{Pos: 1}, {Pos: 2}, {Pos: 1}, {Pos: 2}, {Pos: 1}} },
-		"offset, no order":                func(d *Decision) { d.Offset = 3 },
 		"negative offset":                 func(d *Decision) { d.OrderKeys, d.Offset = []OrderKey{{Pos: 2}}, -1 },
 		"full read without the tie-break": func(d *Decision) { d.OrderKeys, d.fullOracle = []OrderKey{{Pos: 2}}, true },
+		"membership base with an order":   func(d *Decision) { d.OrderKeys, d.memberOracle = []OrderKey{{Pos: 2}}, true },
 	} {
 		d := base()
 		mut(&d)

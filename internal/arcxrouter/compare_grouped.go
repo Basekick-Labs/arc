@@ -214,12 +214,19 @@ func groupedFromArcx(rec arrow.Record, keyCols []int) ([]groupedRow, error) {
 }
 
 func groupedFromRows(rows *sql.Rows, keyCols []int) ([]groupedRow, error) {
+	return groupedFromRowsN(rows, keyCols, -1)
+}
+
+// groupedFromRowsN is groupedFromRows reading at most max rows (max < 0: all). The gl-1
+// membership check reads DuckDB's result one past arcx's count: past that the mismatch
+// is known, and a short arcx answer must not make the shadow decode a huge result.
+func groupedFromRowsN(rows *sql.Rows, keyCols []int, max int) ([]groupedRow, error) {
 	cols, err := rows.Columns()
 	if err != nil {
 		return nil, err
 	}
 	var out []groupedRow
-	for rows.Next() {
+	for (max < 0 || len(out) < max) && rows.Next() {
 		raw := make([]interface{}, len(cols))
 		ptrs := make([]interface{}, len(cols))
 		for i := range raw {

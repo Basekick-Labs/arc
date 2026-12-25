@@ -49,7 +49,6 @@ func TestGroupedTopNRecognized(t *testing.T) {
 
 func TestGroupedTopNDeclines(t *testing.T) {
 	for _, sql := range []string{
-		"SELECT host, count(*) FROM cpu GROUP BY host LIMIT 5",                                          // unordered LIMIT
 		"SELECT host, count(*) FROM cpu GROUP BY host ORDER BY 2, 1, 2, 1, 2",                           // five keys
 		"SELECT host, avg(x) FROM cpu GROUP BY host ORDER BY avg(x), host",                              // tolerant not last
 		"SELECT host, avg(x) FROM cpu GROUP BY host ORDER BY 2 DESC, 1",                                 // same, by position
@@ -123,7 +122,6 @@ func TestGroupedOffsetRecognized(t *testing.T) {
 		base + " OFFSET 1 ROWS ROWS",
 		base + " LIMIT 1 ROWS",
 		base + " OFFSET 1 LIMIT 1 ROWS",
-		"SELECT host, count(*) FROM cpu GROUP BY host OFFSET 1", // unordered
 		// A HAVING over an unstable item refuses any cut (res-3 H3/H4), OFFSET included.
 		"SELECT host FROM cpu GROUP BY host HAVING arg_max(x, time) * 2 > 1 ORDER BY host OFFSET 1",
 	} {

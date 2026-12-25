@@ -193,14 +193,12 @@ func TestGroupedAggDeclines(t *testing.T) {
 		"SELECT host, count(*) FROM cpu GROUP BY region",      // wrong key
 		"SELECT host, count(*) FROM cpu GROUP BY 2",           // position at count
 		// ORDER BY keys / aggregates and DESC are served since res-2 (see
-		// topn_test.go); LIMIT without ORDER BY still declines.
-		"SELECT host, count(*) FROM cpu GROUP BY host LIMIT 5",
+		// topn_test.go); LIMIT without ORDER BY since gl-1 (member_test.go).
 		// WHERE joined the class (mimalloc slice) — but ONLY through the shared
 		// reserializeWhere vocabulary; anything it declines stays declined here.
 		"SELECT host, count(*) FROM cpu WHERE GROUP BY host",                   // empty WHERE
 		"SELECT host, count(*) FROM cpu WHERE x > GROUP BY host",               // dangling atom
 		"SELECT host, count(*) FROM cpu WHERE lower(host) = 'a' GROUP BY host", // fn call in WHERE
-		"SELECT host, count(*) FROM cpu WHERE x > 1 GROUP BY host LIMIT 5",     // trailing after GROUP BY
 	} {
 		if m, ok := eligibleShape(sql); ok && m.shape == ShapeScanAggGrouped {
 			t.Fatalf("must not match scan_agg_grouped: %s", sql)
