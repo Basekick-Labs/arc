@@ -538,12 +538,15 @@ func matchShape(sql string) (matchResult, bool) {
 	return matchShapeAt(sql, time.Time{})
 }
 
-// matchShapeAt is matchShape with a now() time bound read at now (substituteNow).
+// matchShapeAt is matchShape with a now() time bound read at now (substituteNow),
+// over the query with its parenthesized WHERE columns read bare (collapseParenColumns).
 func matchShapeAt(sql string, now time.Time) (matchResult, bool) {
 	toks, ok := tokenize(sql)
 	if !ok {
 		return matchResult{}, false
 	}
+	// rt-1g: before substituteNow, whose operand context is the bare `time <op>`.
+	toks = collapseParenColumns(toks)
 	toks, nowLits, ok := substituteNow(toks, now)
 	if !ok {
 		return matchResult{}, false
