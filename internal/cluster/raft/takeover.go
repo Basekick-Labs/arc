@@ -39,6 +39,12 @@ import (
 // vanished list) and never enabled the flag; they block it.
 const CapabilityStreamClaims = "stream_claims_v7"
 
+// CapabilityDeleteKeywordColumns is advertised by a build whose DELETE
+// record replay gives a file without a time-keyword column the column as a
+// typed NULL (pr-ct), instead of skipping the record there as unbindable. A
+// DELETE whose record holds that spelling runs only while every node has it.
+const CapabilityDeleteKeywordColumns = "delete_keyword_columns_v1"
+
 // Instance status, from its origin's announcements.
 const (
 	InstanceCurrent  = "current"  // the origin's live process

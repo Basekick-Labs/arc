@@ -46,6 +46,9 @@ func (c *Coordinator) localCapabilities() []string {
 	// Compaction read fences (#1852): every build applies and keeps them,
 	// whatever the node's role.
 	caps = append(caps, raft.CapabilityCompactionFences)
+	// DELETE records with a time-keyword column (pr-ct): every build that
+	// replays them so.
+	caps = append(caps, raft.CapabilityDeleteKeywordColumns)
 	// On local storage a node takes part only once it keeps local copies
 	// of every file (its puller runs): it fetches and holds a job's outputs
 	// (#1860).

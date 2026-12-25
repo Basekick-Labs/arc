@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"regexp"
@@ -314,20 +315,38 @@ func (h *DeleteHandler) SetFieldSchema(r deleteFieldSchema) { h.fieldSchema = r 
 // delete rows the statement would keep.
 var errTimeKeywordUnreadable = errors.New("could not read the measurement's columns")
 
-// errTimeKeywordType: the column's type cannot be written into the clause.
+// errTimeKeywordType: the column's types cannot be written into the clause
+// with one meaning in every file.
 var errTimeKeywordType = errors.New("unsupported column type")
+
+// errTimeKeywordUnreachable: allow_unreachable, with a keyword only the
+// files' footers can decide: files left unread could hold the column.
+var errTimeKeywordUnreachable = errors.New("allow_unreachable cannot be used here")
 
 // timeKeywordHint is how to write the WHERE without the ambiguity.
 const timeKeywordHint = "write now() for the current time"
 
+// onKeywordFooterRead, when set (tests), is called with the number of files
+// each footer read of the decision covers.
+var onKeywordFooterRead func(files int)
+
 // decideTimeKeywords decides, for each keyword in names, whether the
-// measurement has a column of that name, after the DELETE's flushes. The
-// columns are the field schema anchor, read from storage now, and the
-// footers of the files the DELETE can read, hot and cold: those in window
-// when the anchor is complete (it then carries every field the files hold,
-// and the footers are the check), every file of the measurement otherwise.
-// Any read that fails refuses the DELETE (errTimeKeywordUnreadable).
-func (h *DeleteHandler) decideTimeKeywords(ctx context.Context, database, measurement string, names map[string]bool, window *deleteWindow) (map[string]timeKeywordVerdict, error) {
+// measurement has a column of that name, after the DELETE's flushes.
+//
+// A fresh, complete field schema anchor (it carries every field the files
+// hold) that has none of the names decides every one absent by itself: no
+// footer is read, so nothing a footer read refuses applies, and neither
+// does the allow_unreachable refusal. That is the common case: a
+// measurement without such a column, and a DELETE that means the time.
+//
+// Otherwise the columns are the anchor's and the footers of the files the
+// DELETE can read, hot and cold: those in window when the anchor is complete,
+// every file of the measurement when it is not. Any read that fails refuses
+// the DELETE (errTimeKeywordUnreadable).
+//
+// One connection, held for every query of the decision: a second one asked
+// of the pool while it is held waits for ever on a pool of one.
+func (h *DeleteHandler) decideTimeKeywords(ctx context.Context, database, measurement string, names map[string]bool, window *deleteWindow, allowUnreachable bool) (map[string]timeKeywordVerdict, error) {
 	types := make(map[string][]string)
 	complete := false
 	if h.fieldSchema != nil {
@@ -341,6 +360,16 @@ func (h *DeleteHandler) decideTimeKeywords(ctx context.Context, database, measur
 				types[n] = append(types[n], f.Type)
 			}
 		}
+	}
+	out := make(map[string]timeKeywordVerdict, len(names))
+	if complete && len(types) == 0 {
+		for n := range names {
+			out[n] = timeKeywordVerdict{}
+		}
+		return out, nil
+	}
+	if allowUnreachable {
+		return nil, errTimeKeywordUnreachable
 	}
 	if !complete {
 		window = nil
@@ -388,53 +417,103 @@ func (h *DeleteHandler) decideTimeKeywords(ctx context.Context, database, measur
 			paths = append(paths, qp)
 		}
 	}
-	if len(paths) > 0 {
-		db, release, err := h.countConn(ctx)
+	var conn *sql.Conn
+	defer func() {
+		if conn != nil {
+			conn.Close()
+		}
+	}()
+	db := func() (*sql.Conn, error) {
+		if conn == nil {
+			c, release, err := h.countConn(ctx)
+			if err != nil {
+				return nil, err
+			}
+			_ = release // conn.Close below discards it the same way
+			conn = c
+		}
+		return conn, nil
+	}
+	for start := 0; start < len(paths); start += deleteScanChunk {
+		chunk := paths[start:min(start+deleteScanChunk, len(paths))]
+		c, err := db()
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", errTimeKeywordUnreadable, err)
 		}
-		defer release()
-		for start := 0; start < len(paths); start += deleteScanChunk {
-			chunk := paths[start:min(start+deleteScanChunk, len(paths))]
-			quoted := make([]string, len(chunk))
-			for i, p := range chunk {
-				quoted[i] = sqlutil.QuoteStringLiteral(p)
-			}
-			src := sqlutil.ReadParquetList(quoted, "union_by_name=true")
-			rows, err := db.QueryContext(ctx, "SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM "+src+")")
-			if err != nil {
-				return nil, fmt.Errorf("%w: reading file footers: %v", errTimeKeywordUnreadable, h.errText(err))
-			}
-			for rows.Next() {
-				var name, typ string
-				if err := rows.Scan(&name, &typ); err != nil {
-					rows.Close()
-					return nil, fmt.Errorf("%w: reading file footers: %v", errTimeKeywordUnreadable, err)
-				}
-				if n := lowerASCII(name); names[n] {
-					types[n] = append(types[n], typ)
-				}
-			}
-			err = rows.Err()
-			rows.Close()
-			if err != nil {
-				return nil, fmt.Errorf("%w: reading file footers: %v", errTimeKeywordUnreadable, h.errText(err))
-			}
+		if onKeywordFooterRead != nil {
+			onKeywordFooterRead(len(chunk))
+		}
+		if err := fileTypes(ctx, c, chunk, names, types); err != nil {
+			return nil, fmt.Errorf("%w: reading file footers: %v", errTimeKeywordUnreadable, h.errText(err))
 		}
 	}
-	out := make(map[string]timeKeywordVerdict, len(names))
 	for n := range names {
 		if len(types[n]) == 0 {
 			out[n] = timeKeywordVerdict{}
 			continue
 		}
-		typ, err := h.unionType(ctx, types[n])
+		c, err := db()
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", errTimeKeywordUnreadable, err)
+		}
+		typ, err := unionType(ctx, c, types[n])
 		if err != nil {
 			return nil, fmt.Errorf("%w: column %q: %v", errTimeKeywordType, n, err)
 		}
 		out[n] = timeKeywordVerdict{present: true, typ: typ}
 	}
 	return out, nil
+}
+
+// fileTypes adds the type each of names has in each file of paths to types,
+// from the footers (parquet_schema): per file, since a chunk's union would
+// hide a narrower type a file holds, the one bindKeywordColumns' COALESCE
+// meets there. Only top-level columns count (a struct field of that name is
+// not the column); one that is itself nested has no plain type, and is
+// recorded as such, so unionType refuses it.
+func fileTypes(ctx context.Context, c *sql.Conn, paths []string, names map[string]bool, types map[string][]string) error {
+	quoted := make([]string, len(paths))
+	for i, p := range paths {
+		quoted[i] = sqlutil.QuoteStringLiteral(p)
+	}
+	rows, err := c.QueryContext(ctx, "SELECT file_name, name, num_children, duckdb_type FROM parquet_schema(["+strings.Join(quoted, ", ")+"])")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	// Rows come in schema order, depth first, from the root of each file:
+	// remaining holds how many children each open level still has.
+	var file string
+	var remaining []int64
+	for rows.Next() {
+		var f, name string
+		var children sql.NullInt64
+		var typ sql.NullString
+		if err := rows.Scan(&f, &name, &children, &typ); err != nil {
+			return err
+		}
+		if f != file || len(remaining) == 0 {
+			file = f
+			remaining = []int64{children.Int64}
+			continue
+		}
+		depth := len(remaining)
+		remaining[depth-1]--
+		if n := lowerASCII(name); depth == 1 && names[n] {
+			t := typ.String
+			if !typ.Valid || children.Int64 > 0 {
+				t = "NESTED()"
+			}
+			types[n] = append(types[n], t)
+		}
+		if children.Int64 > 0 {
+			remaining = append(remaining, children.Int64)
+		}
+		for len(remaining) > 1 && remaining[len(remaining)-1] == 0 {
+			remaining = remaining[:len(remaining)-1]
+		}
+	}
+	return rows.Err()
 }
 
 // plainTypeName is a type name that can be written into a clause as is:
@@ -446,7 +525,15 @@ var plainTypeName = regexp.MustCompile(`^[A-Z][A-Z0-9_]*(?: [A-Z][A-Z0-9_]*)*(?:
 // the scalar types Arc writes, on 1.5.6). Written TIMESTAMPTZ / TIMETZ, not
 // WITH TIME ZONE: the window extractor reads no range from a clause with
 // "with" in it.
-func (h *DeleteHandler) unionType(ctx context.Context, types []string) (string, error) {
+//
+// Every type a file holds must then bind in COALESCE with it, which is what
+// keywordColumnSpelling asks of each file: union_by_name casts VARCHAR and
+// TIMESTAMP files into one VARCHAR column, but COALESCE(<a TIMESTAMP>,
+// CAST(NULL AS VARCHAR)) is a Binder Error, which would fail the file's
+// rewrite and skip it on replay. Such a column is refused. CAST(col AS T)
+// instead is not equivalent either: DuckDB 1.5.6 folds CAST(tz AS VARCHAR)
+// differently from the union's cast.
+func unionType(ctx context.Context, c *sql.Conn, types []string) (string, error) {
 	seen := make(map[string]bool, len(types))
 	var distinct []string
 	for _, t := range types {
@@ -465,12 +552,18 @@ func (h *DeleteHandler) unionType(ctx context.Context, types []string) (string, 
 		for i, t := range distinct {
 			parts[i] = "SELECT CAST(NULL AS " + t + ") AS c"
 		}
-		if err := h.db.DB().QueryRowContext(ctx, "SELECT column_type FROM (DESCRIBE "+strings.Join(parts, " UNION ALL BY NAME ")+")").Scan(&typ); err != nil {
+		if err := c.QueryRowContext(ctx, "SELECT column_type FROM (DESCRIBE "+strings.Join(parts, " UNION ALL BY NAME ")+")").Scan(&typ); err != nil {
 			return "", err
 		}
 		typ = strings.ToUpper(typ)
 		if !plainTypeName.MatchString(typ) {
 			return "", fmt.Errorf("%s cannot be written into the clause", typ)
+		}
+		for _, t := range distinct {
+			var x sql.NullString
+			if err := c.QueryRowContext(ctx, "SELECT CAST(COALESCE(CAST(NULL AS "+t+"), CAST(NULL AS "+typ+")) AS VARCHAR)").Scan(&x); err != nil {
+				return "", fmt.Errorf("the files hold it as %s, which do not combine with one meaning in every file (%s does not bind with %s); a DELETE naming it bare is refused", strings.Join(distinct, ", "), t, typ)
+			}
 		}
 	}
 	switch typ {
@@ -480,6 +573,32 @@ func (h *DeleteHandler) unionType(ctx context.Context, types []string) (string, 
 		typ = "TIMETZ"
 	}
 	return typ, nil
+}
+
+// anyKeywordColumn reports a keyword decided to be a column.
+func anyKeywordColumn(verdicts map[string]timeKeywordVerdict) bool {
+	for _, v := range verdicts {
+		if v.present {
+			return true
+		}
+	}
+	return false
+}
+
+// keywordColumnGate is the coordinator's view of which nodes can apply a
+// DELETE record holding keywordColumnSpelling (*cluster.Coordinator).
+type keywordColumnGate interface {
+	DeleteKeywordColumnBlockers() []string
+}
+
+// keywordColumnBlockers names the nodes that cannot, nil without a
+// coordinator that tracks it.
+func keywordColumnBlockers(coord any) []string {
+	g, ok := coord.(keywordColumnGate)
+	if !ok {
+		return nil
+	}
+	return g.DeleteKeywordColumnBlockers()
 }
 
 // sortedKeys is m's keys in order, for a message.

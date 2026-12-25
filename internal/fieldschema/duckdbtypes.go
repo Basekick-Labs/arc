@@ -84,6 +84,16 @@ func DuckDBTypeName(t arrow.DataType) string {
 		return "TIMESTAMP"
 	case arrow.DATE32, arrow.DATE64:
 		return "DATE"
+	case arrow.TIME32, arrow.TIME64:
+		return "TIME"
+	case arrow.UINT8:
+		return "UTINYINT"
+	case arrow.UINT16:
+		return "USMALLINT"
+	case arrow.UINT32:
+		return "UINTEGER"
+	case arrow.UINT64:
+		return "UBIGINT"
 	case arrow.BINARY, arrow.LARGE_BINARY:
 		return "BLOB"
 	case arrow.DECIMAL128, arrow.DECIMAL256:

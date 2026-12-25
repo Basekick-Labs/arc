@@ -13,7 +13,7 @@ In DuckDB, such a word is the **column** when the table has a column of that nam
 - **Replay of a recorded DELETE** (clusters with stream takeover): the record was replayed onto one file at a time, so a file without the column was filtered by the replaying node's own clock.
 - **With stream takeover on**, the word was always replaced by the DELETE's time, even where the column exists.
 
-Now each DELETE decides once, after flushing buffered rows, whether the measurement has the column. It checks the field schema anchor (re-read from storage) and the footers of the files it can read, hot and cold (every file of the measurement when the anchor is not known to be complete). If there is no such column, the word becomes the DELETE's time, as a literal. If there is, the word becomes a reference that only ever means the column, and files without the column are evaluated with it as NULL, as a single query does. So `col IS NULL` deletes every row of those files, and `col < x OR host = 'b'` still deletes their `host = 'b'` rows. The same rewritten WHERE is what a cluster records and replays, so a column added later does not change what an earlier DELETE meant.
+Now each DELETE decides once, after flushing buffered rows, whether the measurement has the column. It re-reads the field schema anchor from storage. When the anchor is complete and has no such column (the common case), that settles it, and no file is read. Otherwise it also reads the footers of the files it can read, hot and cold (every file of the measurement when the anchor is not known to be complete). If there is no such column, the word becomes the DELETE's time, as a literal. If there is, the word becomes a reference that only ever means the column, and files without the column are evaluated with it as NULL, as a single query does. So `col IS NULL` deletes every row of those files, and `col < x OR host = 'b'` still deletes their `host = 'b'` rows. The same rewritten WHERE is what a cluster records and replays, so a column added later does not change what an earlier DELETE meant. The rule Arc keeps: its own spelling of the column never raises a Binder Error in any file, so no file is ever skipped as "the WHERE does not apply here".
 
 Other forms:
 - `cpu.current_timestamp` (qualified by the measurement) always means the column. Before, the qualifier was dropped and the word could read as the time.
@@ -21,29 +21,32 @@ Other forms:
 - `current_localtimestamp` and `current_localtime` without parentheses are not time keywords in DuckDB (they are an error unless a column has that name). They are no longer replaced by the time.
 - `now()`, `current_timestamp()` and the other forms with parentheses are unchanged.
 
-To avoid any ambiguity, write `now()` for the current time; see the next entry for when such a DELETE is refused.
+**In a DELETE, write `now()` for the current time.** It is call syntax, which no column can shadow, and none of the checks or refusals below apply to it. See the next entry for when a DELETE with a bare keyword is refused.
 
 **Not fixed retroactively:** a DELETE recorded before this release with the double-quoted form `"current_timestamp"` stored that text, and is replayed as it was stored.
 
-**Mixed versions:** during a rolling upgrade, a node on an older version that replays a DELETE recorded by this version leaves a file without the column as it is (it cannot read the new spelling there). Upgrade every node before relying on replay for such DELETEs.
+**Mixed versions (clusters with stream takeover):** a node on an older version would read the column spelling as not applying to a file without the column, and keep rows the other nodes delete. So a DELETE whose keyword is decided to be a column, and which would be recorded for replay, is refused (`409`, "upgrade all nodes first") until every node has joined with this version. A keyword decided to be the time is recorded as a literal, which every version reads, and is not refused. **Don't downgrade a node, or join an older one, while such DELETE records may still replay.**
 
 ## Upgrade note (every build): a DELETE naming a bare time keyword is refused when Arc cannot read every column that could decide it ([#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR))
 
 **Who is affected:** DELETEs whose WHERE names `current_timestamp`, `current_date`, `current_time`, `localtimestamp` or `localtime` without parentheses (bare, double-quoted, or qualified by the measurement). Other DELETEs are unchanged.
 
-Such a DELETE now reads the measurement's columns first (previous entry). It is refused rather than guessed:
+Such a DELETE now decides what the word means first (previous entry). When the measurement's field schema anchor is complete and has no column of that name, the anchor settles it: no file is read, and the DELETE runs exactly as with `now()`, `allow_unreachable` included. Otherwise it reads file footers, and is refused rather than guessed:
 
-- **`503`, retryable:** a file footer cannot be read (a corrupt or vanished file anywhere the DELETE reads columns from: the whole measurement when the field schema anchor is not known to be complete), the field schema anchor cannot be read, or the cold tier is enabled but cannot be listed. **Change:** with an unusable cold tier, such a DELETE used to run on hot storage and answer `207` naming cold storage; now it is refused, and a retry is refused too until the cold tier is usable again.
-- **`400`:** `allow_unreachable=true` is set (files left unread could hold the column), or a column of that name has a nested type (`STRUCT`, `LIST`, `MAP`, …).
-- Nodes that could not flush their buffered rows, and files a node is missing, refuse it as before (`503`); with `allow_unreachable` it is refused with `400` (above).
+- **`503`, retryable:** the field schema anchor cannot be read, a file footer cannot be read (a corrupt or vanished file anywhere the DELETE reads columns from: the whole measurement when the anchor is not known to be complete), or the cold tier is enabled but cannot be listed. **Change:** with an unusable cold tier, such a DELETE used to run on hot storage and answer `207` naming cold storage; now it is refused, and a retry is refused too until the cold tier is usable again.
+- **`400`:** `allow_unreachable=true` is set (files left unread could hold the column); a column of that name has a nested type (`STRUCT`, `LIST`, `MAP`, …); or files hold the column at types that do not combine into one meaning in every file (text in some files and timestamps or numbers in others, or text and binary). Types that do combine, such as `BIGINT` with `DOUBLE`, `INTEGER` with `BIGINT`, or `TIMESTAMP` with `TIMESTAMPTZ` or `TIMESTAMP_NS`, run.
+- **`409`:** the column spelling would be recorded for replay while a node runs an older version (previous entry).
+- Nodes that could not flush their buffered rows, and files a node is missing, refuse it as before (`503`).
 
 Write `now()` for the current time to avoid all of these.
+
+**Also:** the measurement schema endpoint (`GET /api/v1/databases/:database/measurements/:measurement/schema`) now names a `TIME` column `TIME` and unsigned integers `UTINYINT` … `UBIGINT`, instead of the Arrow names `time64[us]`, `uint64`.
 
 ## Fix (every build): a query on a column named `current_timestamp` could skip partitions it needed ([#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR))
 
 **Who is affected:** every build, only queries whose WHERE compares `time` with a bare `current_timestamp` (with or without `± INTERVAL`) on a measurement that has a column of that name.
 
-Partition pruning read `time > current_timestamp - INTERVAL '1 hour'` as "the last hour" and left out older partitions. When the measurement has a `current_timestamp` column, DuckDB compares with the column instead, so the query could miss rows. Now a bare `current_timestamp` narrows the partitions read only when the measurement's complete field schema anchor shows no such column. Otherwise the query reads every partition its other conditions allow: the answer is correct, and such queries may read more files than before. `now()` is unchanged and always prunes. DELETE's time range follows the same rule, and keeps its bound when it decided the word means the current time.
+Partition pruning read `time > current_timestamp - INTERVAL '1 hour'` as "the last hour" and left out older partitions. When the measurement has a `current_timestamp` column, DuckDB compares with the column instead, so the query could miss rows. Now a bare `current_timestamp` narrows the partitions read only when the measurement's complete field schema anchor shows no such column (and no column written on this node is still waiting to be added to the anchor). This applies to tiered reads (hot and cold) too, and a cached query plan pruned this way is dropped once the column appears. Otherwise the query reads every partition its other conditions allow: the answer is correct, and such queries may read more files than before. `now()` is unchanged and always prunes. DELETE's time range follows the same rule, and keeps its bound when it decided the word means the current time.
 
 ## Fix: columns whose names contain "timezone", "collate" or "null_order" no longer keep a query off arcx
 

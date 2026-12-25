@@ -160,6 +160,9 @@ func ctOracle(t *testing.T, r *coldDeleteRig, files []ctFile, where string) []in
 		}
 		out = append(out, id)
 	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("oracle: %v", err)
+	}
 	return out
 }
 
@@ -490,14 +493,14 @@ func TestDeleteTimeKeywordRefusals(t *testing.T) {
 	if code, out := r.delete(body); code != 400 || !strings.Contains(out.Error, "cannot be written") {
 		t.Fatalf("struct column: %d %+v", code, out)
 	}
-	// Takeover with files this node lacks and allow_unreachable: refused
-	// before anything is flushed or recorded.
+	// Takeover with files this node lacks and allow_unreachable, and no
+	// anchor to settle it: refused before anything is recorded.
 	r = windowRig(t)
 	writeCT(t, r, ctMixed)
 	var events []string
 	r.h.SetCoordinator(&recordingCoordinator{active: true, events: &events, missing: []string{"db/cpu/2026/03/10/12/x.parquet"}})
 	r.h.SetFlusher(&recordingFlusher{events: &events})
-	if code, _ := r.delete(strings.Replace(body, `"confirm":true`, `"confirm":true,"allow_unreachable":true`, 1)); code != 400 || len(events) != 0 {
+	if code, _ := r.delete(strings.Replace(body, `"confirm":true`, `"confirm":true,"allow_unreachable":true`, 1)); code != 400 || strings.Contains(strings.Join(events, "|"), "record") {
 		t.Fatalf("unreachable + allow: %d %v", code, events)
 	}
 	// Without allow_unreachable they refuse as before (503, unreachable).
@@ -607,20 +610,26 @@ func TestBindKeywordColumns(t *testing.T) {
 
 func TestUnionTypeOfAKeywordColumn(t *testing.T) {
 	r := windowRig(t)
+	conn, err := r.db.DB().Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
 	for in, want := range map[string]string{
 		"TIMESTAMP WITH TIME ZONE":           "TIMESTAMPTZ",
 		"BIGINT|DOUBLE":                      "DOUBLE",
 		"TIMESTAMP|TIMESTAMP WITH TIME ZONE": "TIMESTAMPTZ",
-		"BIGINT|VARCHAR":                     "VARCHAR",
 		"DECIMAL(18,3)":                      "DECIMAL(18,3)",
 	} {
-		got, err := r.h.unionType(context.Background(), strings.Split(in, "|"))
+		got, err := unionType(context.Background(), conn, strings.Split(in, "|"))
 		if err != nil || got != want {
 			t.Errorf("unionType(%s) = %q, %v; want %s", in, got, err, want)
 		}
 	}
-	if _, err := r.h.unionType(context.Background(), []string{"STRUCT(x INTEGER)"}); err == nil {
-		t.Error("a nested type was accepted")
+	for _, in := range []string{"STRUCT(x INTEGER)", "NESTED()", "BIGINT|VARCHAR", "TIMESTAMP|VARCHAR", "VARCHAR|BLOB"} {
+		if _, err := unionType(context.Background(), conn, strings.Split(in, "|")); err == nil {
+			t.Errorf("%s was accepted", in)
+		}
 	}
 }
 

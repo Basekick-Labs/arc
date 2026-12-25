@@ -150,6 +150,24 @@ func (c *Coordinator) DeleteRecordsActive() bool {
 	return fsm != nil && fsm.StreamClaimsEnabled()
 }
 
+// DeleteKeywordColumnBlockers names the nodes that cannot apply a DELETE
+// record holding a time-keyword column spelling (pr-ct): those whose last join
+// did not advertise raft.CapabilityDeleteKeywordColumns, an older build or one
+// rolled back to it, and voters the FSM has no record of. Such a node would
+// read the spelling as unbindable on a file without the column and skip the
+// record there, so replicas would keep rows the others deleted.
+func (c *Coordinator) DeleteKeywordColumnBlockers() []string {
+	if c == nil || c.raftNode == nil {
+		return []string{"raft unavailable"}
+	}
+	fsm := c.raftNode.FSM()
+	if fsm == nil {
+		return []string{"raft unavailable"}
+	}
+	_, blockers := capabilityCandidates(fsm.GetAllNodes(), c.raftNode.ConfigurationServerIDs, raft.CapabilityDeleteKeywordColumns)
+	return blockers
+}
+
 // RecordDelete records a row DELETE (where "" = every row; measurement "" =
 // the whole database) with this writer's acknowledged batches, marks as
 // FlushScopeAndWait returned them, and returns once this node applied it.
