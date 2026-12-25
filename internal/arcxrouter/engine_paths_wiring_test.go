@@ -20,7 +20,7 @@ func TestBuildEngineSQL_UsesTestedFileSelection(t *testing.T) {
 	order := map[string]gotoken.Pos{}
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Name.Name != "planEngine" {
+		if !ok || fn.Name.Name != "planEngineOutcome" {
 			continue
 		}
 		ast.Inspect(fn.Body, func(node ast.Node) bool {
@@ -43,7 +43,7 @@ func TestBuildEngineSQL_UsesTestedFileSelection(t *testing.T) {
 	}
 	for _, name := range []string{"tierGuard", "expandRead", "h.Exclude"} {
 		if calls[name] == nil {
-			t.Fatalf("planEngine does not call %s", name)
+			t.Fatalf("planEngineOutcome does not call %s", name)
 		}
 	}
 	if arg, ok := calls["tierGuard"].Args[0].(*ast.SelectorExpr); !ok || arg.Sel.Name != "ConvertedSQL" {
@@ -51,5 +51,34 @@ func TestBuildEngineSQL_UsesTestedFileSelection(t *testing.T) {
 	}
 	if !(order["tierGuard"] < order["h.Exclude"] && order["h.Exclude"] < order["expandRead"]) {
 		t.Fatal("planEngine must snapshot exclusions after tierGuard and before expandRead")
+	}
+}
+
+// Each request's planning outcome is counted exactly once, at the two serve entry
+// points; the shadow verification re-plan (buildEngineSQL) must not count.
+func TestPlanOutcomeCountedOnceAtTheEntryPoints(t *testing.T) {
+	file, err := parser.ParseFile(gotoken.NewFileSet(), "router.go", nil, parser.AllErrors)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := map[string]int{}
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok {
+			continue
+		}
+		ast.Inspect(fn.Body, func(node ast.Node) bool {
+			call, ok := node.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "countPlan" {
+				counts[fn.Name.Name]++
+			}
+			return true
+		})
+	}
+	if counts["Run"] != 1 || counts["RunArrow"] != 1 || len(counts) != 2 {
+		t.Fatalf("countPlan calls by function: %v, want Run and RunArrow once each", counts)
 	}
 }

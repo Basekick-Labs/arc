@@ -1478,6 +1478,10 @@ func (m *Metrics) Snapshot() map[string]interface{} {
 		// shadow mode). `error` is the serve alarm; `declined` and `file_removed`
 		// are DuckDB answering in arcx's place.
 		"arcx_serve": m.arcxServeSnapshot(),
+		// Planning outcomes per request (Run/RunArrow): `planned`, or why the router
+		// refused (the engine's files could differ from DuckDB's read). Distinct from
+		// the engine `declined` cells above, which count after planning.
+		"arcx_plan":  m.arcxPlanSnapshot(),
 		"goroutines": runtime.NumGoroutine(),
 		"go_version": runtime.Version(),
 		"num_cpu":    runtime.NumCPU(),

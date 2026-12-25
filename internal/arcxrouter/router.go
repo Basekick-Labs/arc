@@ -126,6 +126,11 @@ type Metrics interface {
 	// counter made a serve-mode dashboard read "shadow errors > 0" while no shadow
 	// comparison ran.
 	ArcxServeOutcome(shape, outcome string)
+	// ArcxPlanOutcome: one request's planning outcome (arcx_plan): `planned`, or why
+	// the router refused (the engine's files could differ from DuckDB's read). Not the
+	// engine's `declined`, which counts after planning. shape is the decision's, or
+	// `star` for a `SELECT *` scan.
+	ArcxPlanOutcome(shape, outcome string)
 	// ArcxShadowOracleError: the DuckDB oracle failed. Says nothing about arcx,
 	// but must be counted or the outcome buckets no longer sum to attempts.
 	ArcxShadowOracleError(shape string)
@@ -284,9 +289,10 @@ func Run(c *fiber.Ctx, d Decision, h Handler, mode Mode, start time.Time) (handl
 	}
 	ctx := c.UserContext()
 
-	plan, ok := h.planEngine(ctx, d)
-	if !ok {
-		// No files / expansion failed — let DuckDB's normal no-files path handle it.
+	plan, outcome := h.planEngineOutcome(ctx, d)
+	h.countPlan(d, outcome)
+	if outcome != planPlanned {
+		// Refused (logged with its reason): DuckDB answers.
 		return false
 	}
 
@@ -312,8 +318,9 @@ func RunArrow(ctx context.Context, d Decision, h Handler, mode Mode) (reader arr
 	if !d.Eligible || mode == ModeOff {
 		return nil, false
 	}
-	plan, ok := h.planEngine(ctx, d)
-	if !ok {
+	plan, outcome := h.planEngineOutcome(ctx, d)
+	h.countPlan(d, outcome)
+	if outcome != planPlanned {
 		return nil, false
 	}
 	switch mode {
@@ -365,12 +372,23 @@ type enginePlan struct {
 
 // planEngine is buildEngineSQL keeping the file list.
 func (h Deps) planEngine(ctx context.Context, d Decision) (enginePlan, bool) {
+	plan, outcome := h.planEngineOutcome(ctx, d)
+	return plan, outcome == planPlanned
+}
+
+// planEngineOutcome is planEngine with its arcx_plan outcome: planPlanned, or the
+// refusal reason. Every refusal is logged here; the caller counts (once per request).
+func (h Deps) planEngineOutcome(ctx context.Context, d Decision) (enginePlan, string) {
+	decline := func(why refusal) (enginePlan, string) {
+		h.logPlanDecline(d, why)
+		return enginePlan{}, why.reason
+	}
 	// Local-FS only: the engine opens local files directly and has no S3/Azure
 	// reader. A non-local backend must decline (→ DuckDB), not be handed paths it
 	// can't open. This is a correctness gate, not an optimization.
 	local, ok := h.Storage.(*storage.LocalBackend)
 	if !ok {
-		return enginePlan{}, false
+		return decline(refuse(planNotLocal, "the storage backend is not local"))
 	}
 	basePath := local.GetBasePath()
 
@@ -389,28 +407,24 @@ func (h Deps) planEngine(ctx context.Context, d Decision) (enginePlan, bool) {
 	// tier-guard (reads.go): both engines must read the same files.
 	storagePath, err := storage.GetStoragePath(local, d.Ctx.Database, d.Ctx.Measurement)
 	if err != nil {
-		h.logPlanDecline(d, "no local storage path for the measurement")
-		return enginePlan{}, false
+		return decline(refuse(planNoStoragePath, "no local storage path for the measurement"))
 	}
 	hotPrefix := filepath.ToSlash(strings.TrimSuffix(storagePath, "**/*.parquet"))
-	reads, reason := tierGuard(h.ConvertedSQL, hotPrefix, isAnchor)
-	if reason != "" {
-		h.logPlanDecline(d, reason)
-		return enginePlan{}, false
+	reads, why := tierGuard(h.ConvertedSQL, hotPrefix, isAnchor)
+	if why.refused() {
+		return decline(why)
 	}
 	star := d.Shape == ShapeScan && isStarProjection(d.Cols)
 	var anchor string
 	if star {
-		if anchor, reason = starAnchor(reads, isAnchor); reason != "" {
-			h.logPlanDecline(d, reason)
-			return enginePlan{}, false
+		if anchor, why = starAnchor(reads, isAnchor); why.refused() {
+			return decline(why)
 		}
 	}
 	// read-expansion (engine_paths.go): the engine reads exactly what DuckDB's read
 	// matches now, or the query is not planned.
 	if len(reads) != 1 {
-		h.logPlanDecline(d, "the rewritten SQL does not hold exactly one read_parquet")
-		return enginePlan{}, false
+		return decline(refuse(planNotOneRead, "the rewritten SQL does not hold exactly one read_parquet"))
 	}
 	var dataPaths []string
 	for _, p := range reads[0] {
@@ -426,14 +440,17 @@ func (h Deps) planEngine(ctx context.Context, d Decision) (enginePlan, bool) {
 			skip[key] = true
 		}
 	}
-	entries, refuse, err := expandRead(ctx, local, prefix, hotPrefix, dataPaths)
+	entries, why, err := expandRead(ctx, local, prefix, hotPrefix, dataPaths)
 	if err != nil {
+		// The request's own deadline or cancel is not a storage fault.
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return decline(refuse(planCanceled, "the request ended while the router listed: "+err.Error()))
+		}
 		h.Logger.Warn().Err(err).Str("prefix", prefix).Msg("arcx: storage list failed; declining")
-		return enginePlan{}, false
+		return enginePlan{}, planListError
 	}
-	if refuse != "" {
-		h.logPlanDecline(d, refuse)
-		return enginePlan{}, false
+	if why.refused() {
+		return decline(why)
 	}
 	for _, e := range entries {
 		if skip[e] {
@@ -441,8 +458,7 @@ func (h Deps) planEngine(ctx context.Context, d Decision) (enginePlan, bool) {
 			// two need not agree on which side of a compaction to read (tierGuard refuses
 			// the rewrite's wrapper), and for `*` DuckDB still unions an excluded file's
 			// columns.
-			h.logPlanDecline(d, "open-compaction files are excluded from the engine's list")
-			return enginePlan{}, false
+			return decline(refuse(planOpenCompactionSnapshot, "open-compaction files are excluded from the engine's list"))
 		}
 	}
 	var arr strings.Builder
@@ -464,14 +480,16 @@ func (h Deps) planEngine(ctx context.Context, d Decision) (enginePlan, bool) {
 	}
 	arr.WriteByte(']')
 	if n == 0 {
-		return enginePlan{}, false
+		// Defensive: tierGuard guarantees a data path and every expansion refuses an
+		// empty match.
+		return decline(refuse(planNoFiles, "no file to read"))
 	}
 
 	sql, ok := engineSQLFor(d, arr.String())
 	if !ok {
-		return enginePlan{}, false
+		return decline(refuse(planEngineSQL, "the engine SQL could not be built"))
 	}
-	return enginePlan{sql: sql, basePath: basePath, entries: entries, pathArray: arr.String()}, true
+	return enginePlan{sql: sql, basePath: basePath, entries: entries, pathArray: arr.String()}, planPlanned
 }
 
 // memberSQLFor is the gl-1 membership base for a shadow run over the plan's own path
@@ -498,10 +516,27 @@ func isUnorderedLimit(d Decision) bool {
 }
 
 // logPlanDecline records why a query was not planned: it goes to DuckDB.
-func (h Deps) logPlanDecline(d Decision, reason string) {
+func (h Deps) logPlanDecline(d Decision, why refusal) {
 	h.Logger.Debug().Str("shape", d.Shape).Str("database", d.Ctx.Database).
-		Str("measurement", d.Ctx.Measurement).Str("reason", reason).
+		Str("measurement", d.Ctx.Measurement).Str("reason", why.reason).Str("detail", why.detail).
 		Msg("arcx: not planned; declining")
+}
+
+// planShape is the arcx_plan row for a decision: its shape, or `star` for a
+// `SELECT *` scan.
+func planShape(d Decision) string {
+	if d.Shape == ShapeScan && isStarProjection(d.Cols) {
+		return "star"
+	}
+	return d.Shape
+}
+
+// countPlan records one request's planning outcome in arcx_plan. Called once per
+// request, at Run and RunArrow; the shadow verification re-plan does not count.
+func (h Deps) countPlan(d Decision, outcome string) {
+	if h.Metrics != nil {
+		h.Metrics.ArcxPlanOutcome(planShape(d), outcome)
+	}
 }
 
 // engineSQLFor builds the arcx SQL for a decision over a quoted path array.

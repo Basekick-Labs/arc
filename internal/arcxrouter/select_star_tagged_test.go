@@ -61,16 +61,16 @@ func TestTierGuardAndStarAnchor(t *testing.T) {
 		{"column named like the wrapper's", "SELECT * FROM read_parquet(['/up/schema/abc.parquet', '/data/db/m/a.parquet']) WHERE host = '__arc_file'", "/up/schema/abc.parquet", ""},
 		{"empty", "", "", "does not parse"},
 	} {
-		reads, reason := tierGuard(c.sql, hot, isAnchor)
+		reads, why := tierGuard(c.sql, hot, isAnchor)
 		anchor := ""
-		if reason == "" {
-			anchor, reason = starAnchor(reads, isAnchor)
+		if !why.refused() {
+			anchor, why = starAnchor(reads, isAnchor)
 		}
-		if anchor != c.anchor || (c.reason == "") != (reason == "") || !strings.Contains(reason, c.reason) {
-			t.Errorf("%s: got %q reason %q, want %q reason ~%q", c.name, anchor, reason, c.anchor, c.reason)
+		if anchor != c.anchor || (c.reason == "") != !why.refused() || !strings.Contains(why.detail, c.reason) {
+			t.Errorf("%s: got %q reason %+v, want %q reason ~%q", c.name, anchor, why, c.anchor, c.reason)
 		}
 	}
-	if _, reason := starAnchor([][]string{{"/up/schema/abc.parquet", "/data/db/m/a.parquet"}}, nil); reason == "" {
+	if _, why := starAnchor([][]string{{"/up/schema/abc.parquet", "/data/db/m/a.parquet"}}, nil); !why.refused() {
 		t.Error("no registry predicate: no anchor")
 	}
 }

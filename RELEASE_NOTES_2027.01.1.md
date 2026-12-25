@@ -2,6 +2,23 @@
 
 > **Status:** Planned — January 2027 release.
 
+## New: metrics count why the router did not send a query to arcx (`arcx_plan`) ([#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR))
+
+**Who is affected:** Arc built with the arcx engine with the router in `shadow` or `serve` mode. Stock builds report the new table as all zeros.
+
+- **The new table.** The JSON metrics endpoint has a new `arcx_plan` table: for each query shape (`count_star`, `scan`, `scan_agg_grouped`, …, and `star` for `SELECT *`), how many routed queries were **planned** for arcx, and how many were not, by reason.
+- **The reasons** include:
+  - `outside_local` (the read touches the cold tier or remote storage);
+  - `no_local_data` (a cold-only measurement);
+  - `open_compaction_sql` and `open_compaction_snapshot`;
+  - `vanished` (a partition was removed after the query was rewritten);
+  - `symlink`, `dropped_name` and `oddity` (files DuckDB's glob reads differently);
+  - `canceled` (the request ended while the router listed files);
+  - the remaining cells, listed in the closed label set.
+- **Counted once per query**, in shadow and serve mode. A tiered deployment's coverage drop is now a number instead of a debug log line.
+- **Not the same as the existing counters.** `arcx_shadow.declined` and `arcx_serve.declined` count the engine declining a query after it was planned. `arcx_plan` counts the decision before that.
+- The table is not exported in Prometheus format yet, like the other arcx counters.
+
 ## Improved: the arcx engine reads exactly the files DuckDB's query reads, and dashboard queries plan much faster ([#2122](https://github.com/Basekick-Labs/arc/pull/2122))
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.

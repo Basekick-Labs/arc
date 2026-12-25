@@ -412,6 +412,9 @@ func (m arcxMetrics) ArcxServeOutcome(shape, outcome string) {
 		m.logger.Warn().Str("shape", shape).Msg("arcx serve: error metric")
 	}
 }
+func (m arcxMetrics) ArcxPlanOutcome(shape, outcome string) {
+	metrics.Get().IncArcxPlanOutcome(shape, outcome)
+}
 func (m arcxMetrics) ArcxShadowOracleError(shape string) {
 	metrics.Get().IncArcxShadowOutcome(metrics.ShadowOracleError)
 	m.logger.Warn().Str("shape", shape).Msg("arcx shadow: oracle error metric")
