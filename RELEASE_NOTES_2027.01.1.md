@@ -42,6 +42,8 @@ A Parquet footer says where each column's bytes are. arcx now checks those claim
 
 ## New: the arcx engine answers time bounds relative to `now()` ([#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR))
 
+## New: the arcx engine answers time bounds relative to `now()` ([#2127](https://github.com/Basekick-Labs/arc/pull/2127))
+
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode, except the fixes below, which apply to every build.
 
 The router now sends a time predicate against `now()` to arcx (arcX rt-1a). Until now such queries always ran on DuckDB. These are the forms arc-mcp, the Python client, arcli and the apex UI send.
