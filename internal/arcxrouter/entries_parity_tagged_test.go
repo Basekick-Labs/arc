@@ -75,8 +75,9 @@ func (p *parityTree) converted(pruned bool) string {
 	return "SELECT count(*) FROM read_parquet([" + strings.Join(paths, ", ") + "], hive_partitioning=false, union_by_name=true)"
 }
 
-// The engine prunes only a scan or date_trunc shape bounded on both sides
-// (engineTimeWhere); every other query takes its full listing.
+// Query shapes against DuckDB's read (converted): since read-expansion the engine's
+// list is that read expanded, so the shape no longer decides pruning; the variants
+// keep the cases the old parallel pruner distinguished.
 const (
 	unbounded  = "SELECT count(*) FROM cpu"
 	startOnly  = "SELECT v FROM cpu WHERE time >= '2026-02-03T10:00:00Z'"

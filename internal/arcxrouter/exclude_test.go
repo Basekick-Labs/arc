@@ -16,8 +16,8 @@ import (
 
 // tier-guard: the router's own open-compaction snapshot removing a file means the
 // rewrite (its own, earlier snapshot) and the engine need not read the same side of
-// the compaction, so the query is not planned. engineQueryEntries' filtering itself is
-// pinned in engine_paths_exclude_test.
+// the compaction, so the query is not planned (planEngine refuses any expanded entry the
+// snapshot excludes).
 func TestOpenCompactionExclusionIsNotPlanned(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "db", "m", "2026", "10", "20", "10")
