@@ -53,8 +53,9 @@ func TestAggAliasesDecline(t *testing.T) {
 		"SELECT host, sum(i) AS HOST FROM cpu GROUP BY host",
 		"SELECT date_trunc('hour', time) AS t, count(*) AS t FROM cpu GROUP BY 1",
 		"SELECT date_trunc('hour', time), min(i) AS a, max(i) AS A FROM cpu GROUP BY 1",
-		// alias on a tag key
-		"SELECT host AS h, avg(x) FROM cpu GROUP BY host",
+		// An alias on a bare key routes since arcX ex-1 (`URL AS Dst`, expr_test.go);
+		// colliding with an aggregate alias it does not.
+		"SELECT host AS h, avg(x) AS h FROM cpu GROUP BY host",
 	} {
 		if m, ok := eligibleShape(sql); ok {
 			t.Fatalf("should decline: %s (items %v aliases %v)", sql, m.aggItems, m.aggAliases)

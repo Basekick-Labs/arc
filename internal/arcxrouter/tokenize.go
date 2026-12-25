@@ -26,7 +26,7 @@ const (
 	tokStr                   // single-quoted string literal (date_trunc unit, WHERE string literal)
 	tokNum                   // integer literal (GROUP BY 1, WHERE numeric literal, optional leading -)
 	tokFloat                 // decimal float literal `digit.digit` (WHERE DOUBLE eq, optional leading -)
-	tokPunct                 // one of ( ) * ,
+	tokPunct                 // one of ( ) * , + - / [ ] %
 	tokOp                    // comparison operator: = != <> < <= > >= (scan WHERE)
 	tokIntDiv                // `//` — DuckDB integer (trunc) division, lexed GREEDILY (agg-3b)
 	// tokSci is a scientific-notation literal `d[.d](e|E)[+-]d+` (res-3c), optional
@@ -76,12 +76,14 @@ func tokenize(sql string) ([]token, bool) {
 			// shape consumes them, so it declines.
 			toks = append(toks, token{kind: tokIntDiv})
 			i += 2
-		case c == '(' || c == ')' || c == '*' || c == ',' || c == '+' || c == '/' || c == '[' || c == ']':
+		case c == '(' || c == ')' || c == '*' || c == ',' || c == '+' || c == '/' || c == '[' || c == ']' || c == '%':
 			// `+`/`/` for 2e DOUBLE arith in WHERE (`*` was already here for SELECT *
 			// / count(*) AND doubles as arith-multiply by position, same as the engine).
 			// `[`/`]` for the map subscript `col['key']` (map-1); only readColumnRef
 			// consumes them, so a bracket anywhere else leaves an unconsumed token and
-			// the shape declines, exactly as before they were lexable.
+			// the shape declines, exactly as before they were lexable. `%` for the ex-1
+			// key `(col // n) % m` (expr.go); only parseScalarExpr consumes it, so a `%`
+			// in a WHERE, HAVING or projection still declines.
 			toks = append(toks, token{kind: tokPunct, punct: c})
 			i++
 		case c == '=':
@@ -527,6 +529,14 @@ func orderKeyRef(c *cursor, items []string, orderRef func(token) int, aliases []
 				// cd-1: an exact integer, so a valid ORDER BY target.
 				txt, dok := readCountDistinct(c, false)
 				if !dok {
+					return -1, false
+				}
+				text = txt
+			} else if aggExprFns[t.lower] && atScalarExpr(c) {
+				// arcX ex-1: a computed-argument aggregate, re-serialized as the select
+				// list's (EqualFold below is safe: these arguments carry no string).
+				txt, _, eok := readAggExprArg(c, t.lower)
+				if !eok {
 					return -1, false
 				}
 				text = txt
@@ -979,6 +989,7 @@ func matchScanAgg(toks []token) (items, aliases []string, whereText string, meas
 		return nil, nil, "", "", false
 	}
 	fail := func() ([]string, []string, string, string, bool) { return nil, nil, "", "", false }
+	var exprArgs []scalarExpr // ex-1: the computed arguments, for the engine's expression cap
 
 	for {
 		f, ok := c.next()
@@ -1012,6 +1023,14 @@ func matchScanAgg(toks []token) (items, aliases []string, whereText string, meas
 					return fail()
 				}
 				items = append(items, f.lower+"("+text+")")
+			} else if aggExprFns[f.lower] && atScalarExpr(c) {
+				// arcX ex-1: `sum(col ± lit)`, `sum(lit + col)`, `fn(strlen(col))` (expr.go).
+				item, e, ok := readAggExprArg(c, f.lower)
+				if !ok {
+					return fail()
+				}
+				exprArgs = append(exprArgs, e)
+				items = append(items, item)
 			} else {
 				arg, ok := c.next()
 				// A bare reserved keyword is not a column in DuckDB (`count_if(true)`,
@@ -1060,11 +1079,17 @@ func matchScanAgg(toks []token) (items, aliases []string, whereText string, meas
 			return fail()
 		}
 		aliases = append(aliases, alias)
+		if len(items) > maxScanAggItems {
+			return fail()
+		}
 		if c.i < len(c.toks) && c.toks[c.i].kind == tokPunct && c.toks[c.i].punct == ',' {
 			c.i++
 			continue
 		}
 		break
+	}
+	if !scanAggExprsOK(exprArgs) {
+		return fail()
 	}
 
 	if !c.ident("from") {
@@ -1136,7 +1161,59 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 
 	bucketItem := -1
 	nAggs := 0
+	// arcX ex-1 (expr.go): the expression KEY items — computed keys and aliased bare
+	// keys — by select-list index, with their aliases; and the computed aggregate
+	// arguments, for the engine's bind-time expression rules.
+	var exprItems []int
+	var exprKeys []scalarExpr
+	var exprAggArgs []scalarExpr
+	keyAliases := map[int]string{}
+	isExprKey := func(i int) bool { return slices.Contains(exprItems, i) }
+	// bareKeyTaken: a bare column already keyed, as a tag or an aliased bare key
+	// (`SELECT URL, URL AS Dst` is undecided by the engine's item-to-slot mapping).
+	bareKeyTaken := func(col string) bool {
+		for _, k := range tagKeys {
+			if strings.EqualFold(k, col) {
+				return true
+			}
+		}
+		for j, i := range exprItems {
+			if exprKeys[j].kind == exprCol && strings.EqualFold(items[i], col) {
+				return true
+			}
+		}
+		return false
+	}
 	for {
+		if atScalarExpr(c) {
+			// A computed key (`ClientIP - 1`, `(EventTime // 60) % 60`, a CASE, a
+			// select-list integer constant), optionally aliased. Re-serialized from its
+			// validated parts; a repeated expression declines, as in the engine.
+			e, eok := parseScalarExpr(c)
+			if !eok {
+				return fail()
+			}
+			alias, aok := readAggAlias(c)
+			if !aok || !keyExprOK(e, alias) {
+				return fail()
+			}
+			for _, k := range exprKeys {
+				if sameExpr(k, e) {
+					return fail()
+				}
+			}
+			if alias != "" {
+				keyAliases[len(items)] = alias
+			}
+			exprItems = append(exprItems, len(items))
+			exprKeys = append(exprKeys, e)
+			items = append(items, e.text())
+			if c.i < len(c.toks) && c.toks[c.i].kind == tokPunct && c.toks[c.i].punct == ',' {
+				c.i++
+				continue
+			}
+			break
+		}
 		t, tok := c.next()
 		if !tok || t.kind != tokIdent || isScanKeyword(t.lower) {
 			return fail()
@@ -1311,6 +1388,16 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 					return fail()
 				}
 				items = append(items, t.lower+"("+text+")")
+			} else if aggExprFns[t.lower] && atScalarExpr(c) {
+				// arcX ex-1: `sum(col ± lit)`, `fn(strlen(col))` (expr.go). A grouped
+				// `sum(x + C)` is evaluated, and raises, like DuckDB's (its sum rewrite
+				// returns early under GROUP BY); the engine materializes it.
+				item, e, iok := readAggExprArg(c, t.lower)
+				if !iok {
+					return fail()
+				}
+				exprAggArgs = append(exprAggArgs, e)
+				items = append(items, item)
 			} else {
 				arg, tok := c.next()
 				if !tok || arg.kind != tokIdent || isScanKeyword(arg.lower) || duckdbNonColumnKeywords[arg.lower] {
@@ -1331,13 +1418,30 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 			// makes speed a follow-up, not an admission gate. A repeated key
 			// (any case) declines, as the engine does (`SELECT host, host` is
 			// undecided by its item-to-slot mapping).
-			if len(tagKeys) >= maxTagKeys || duckdbNonColumnKeywords[t.lower] {
+			if len(tagKeys) >= maxTagKeys || duckdbNonColumnKeywords[t.lower] || bareKeyTaken(t.orig) {
 				return fail()
 			}
-			for _, k := range tagKeys {
-				if strings.EqualFold(k, t.orig) {
+			if c.peekIdentLower() == "as" {
+				// arcX ex-1: `URL AS Dst` — an aliased bare key. The engine binds it to
+				// the column itself (no computed column); it counts against the bare-key
+				// cap like a tag, but it is not a tag key: HAVING does not resolve it
+				// (the engine answers to the alias there only) and it is emitted aliased.
+				alias, aok := readAggAlias(c)
+				if !aok || alias == "" || !isExprColumnTok(t) || len(tagKeys)+countColKeys(exprKeys) >= maxTagKeys {
 					return fail()
 				}
+				keyAliases[len(items)] = alias
+				exprItems = append(exprItems, len(items))
+				exprKeys = append(exprKeys, scalarExpr{kind: exprCol, col: t.orig})
+				items = append(items, t.orig)
+				if c.i < len(c.toks) && c.toks[c.i].kind == tokPunct && c.toks[c.i].punct == ',' {
+					c.i++
+					continue
+				}
+				break
+			}
+			if len(tagKeys)+countColKeys(exprKeys) >= maxTagKeys {
+				return fail()
 			}
 			if tagKeys == nil {
 				// One allocation each for up to maxTagKeys keys: this matcher runs
@@ -1350,7 +1454,7 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 		}
 		// res-1: optional `AS <alias>` after an AGGREGATE item (keys carry their
 		// own alias forms in their arms; an alias on a tag key declines).
-		if last := len(items) - 1; last >= 0 && last != bucketItem && !isTag(last) {
+		if last := len(items) - 1; last >= 0 && last != bucketItem && !isTag(last) && !isExprKey(last) {
 			alias, aok := readAggAlias(c)
 			if !aok {
 				return fail()
@@ -1369,12 +1473,21 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 	// At least one key of either kind; at least one aggregate is checked after the
 	// HAVING (res-3b: `SELECT host … GROUP BY host HAVING count(*) > 100` carries
 	// its only aggregate there).
-	if bucketItem < 0 && len(tagItems) == 0 {
+	// The grouped item cap (maxGroupedItems): narrower than the engine's 128.
+	if len(items) > maxGroupedItems || (bucketItem < 0 && len(tagItems) == 0 && len(exprItems) == 0) {
 		return fail()
 	}
 	// A bucket composes with ONE tag only (agg-3c's composite path). Bucket + 2+
-	// tags is out of mk-1's evidence; it is the named next slice.
-	if bucketItem >= 0 && len(tagItems) > 1 {
+	// tags is out of mk-1's evidence; it is the named next slice. A bucket beside an
+	// ex-1 key has no evidence either (none of the ClickBench shapes has one).
+	if bucketItem >= 0 && (len(tagItems) > 1 || len(exprItems) > 0) {
+		return fail()
+	}
+	nKeys := len(tagItems) + len(exprItems)
+	if bucketItem >= 0 {
+		nKeys++
+	}
+	if nKeys > maxGroupKeys {
 		return fail()
 	}
 	if !c.ident("from") {
@@ -1417,12 +1530,28 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 	// DuckDB binds a bare ident to the RAW COLUMN (so an alias never resolves
 	// there — position, or the TAG key's bare name only); in ORDER BY it binds
 	// the ALIAS. Each ref resolves to a key ITEM index, or -1.
+	//
+	// arcX ex-1 mirrors the engine's named_key_item for the expression keys: an
+	// aliased bare key answers to its COLUMN (the column binds, as in DuckDB) and to
+	// its alias, a computed key to its alias. An alias that is also a data column is
+	// one DuckDB would bind as the column: the engine declines it at bind, where the
+	// columns are known.
 	groupRef := func(kt token) int {
 		switch kt.kind {
 		case tokIdent:
 			for j, k := range tagKeys {
 				if strings.EqualFold(kt.orig, k) {
 					return tagItems[j]
+				}
+			}
+			for j, i := range exprItems {
+				if exprKeys[j].kind == exprCol && strings.EqualFold(kt.orig, exprKeys[j].col) {
+					return i
+				}
+			}
+			for _, i := range exprItems {
+				if a := keyAliases[i]; a != "" && strings.EqualFold(kt.orig, a) {
+					return i
 				}
 			}
 		case tokNum:
@@ -1434,8 +1563,31 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 					return ti
 				}
 			}
+			for _, i := range exprItems {
+				if kt.orig == strconv.Itoa(i+1) {
+					return i
+				}
+			}
 		}
 		return -1
+	}
+	// exprRef resolves a GROUP BY / ORDER BY expression to the select item it
+	// repeats (the engine's expr_item), or -1. The cursor must be at a computed
+	// expression that is not a position (atScalarExpr, and not a number).
+	exprRef := func() int {
+		e, eok := parseScalarExpr(c)
+		if !eok {
+			return -1
+		}
+		for j, i := range exprItems {
+			if sameExpr(exprKeys[j], e) {
+				return i
+			}
+		}
+		return -1
+	}
+	atExprRef := func() bool {
+		return c.i < len(c.toks) && c.toks[c.i].kind != tokNum && atScalarExpr(c)
 	}
 	orderRef := func(kt token) int {
 		if kt.kind == tokIdent && m.bucketAlias != "" && strings.EqualFold(kt.orig, m.bucketAlias) {
@@ -1447,11 +1599,16 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 	// (agg-3c: bucket + tag panels say `GROUP BY 1, 2` or `GROUP BY 1, host`).
 	seen := map[int]bool{}
 	for {
-		kt, tok := c.next()
-		if !tok {
-			return fail()
+		var ki int
+		if atExprRef() {
+			ki = exprRef()
+		} else {
+			kt, tok := c.next()
+			if !tok {
+				return fail()
+			}
+			ki = groupRef(kt)
 		}
-		ki := groupRef(kt)
 		if ki < 0 || seen[ki] {
 			return fail()
 		}
@@ -1461,10 +1618,6 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 			continue
 		}
 		break
-	}
-	nKeys := len(tagItems)
-	if bucketItem >= 0 {
-		nKeys++
 	}
 	if len(seen) != nKeys {
 		return fail() // every projected key must be grouped exactly once
@@ -1516,10 +1669,27 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 		if !c.ident("by") {
 			return fail()
 		}
+		// ORDER BY resolves key aliases too (DuckDB binds a select alias first there);
+		// HAVING above saw the aggregate aliases only.
+		orderAliases := append([]string(nil), aggAliases...)
+		for len(orderAliases) < len(items) {
+			orderAliases = append(orderAliases, "")
+		}
+		for i, a := range keyAliases {
+			orderAliases[i] = a
+		}
 		for {
-			oi, rok := orderKeyRef(c, items, orderRef, aggAliases)
-			if !rok {
-				return fail()
+			var oi int
+			if atExprRef() {
+				// arcX ex-1: an expression repeating a select-list key (Q43).
+				if oi = exprRef(); oi < 0 {
+					return fail()
+				}
+			} else {
+				var rok bool
+				if oi, rok = orderKeyRef(c, items, orderRef, orderAliases); !rok {
+					return fail()
+				}
 			}
 			k := OrderKey{Pos: oi + 1}
 			switch c.peekIdentLower() {
@@ -1552,7 +1722,7 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 		}
 		// A tolerant (float) aggregate only as the last key (arcX res-2 M2).
 		for _, k := range m.orderKeys[:len(m.orderKeys)-1] {
-			if p := k.Pos - 1; p != bucketItem && !isTag(p) && aggItemTolerant(items[p]) {
+			if p := k.Pos - 1; p != bucketItem && !isTag(p) && !isExprKey(p) && aggItemTolerant(items[p]) {
 				return fail()
 			}
 		}
@@ -1606,13 +1776,24 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 			return fail()
 		}
 		for _, k := range m.orderKeys {
-			if p := k.Pos - 1; p != bucketItem && !isTag(p) {
+			if p := k.Pos - 1; p != bucketItem && !isTag(p) && !isExprKey(p) {
 				return fail()
 			}
 		}
 	}
 	for len(aggAliases) < len(items) {
 		aggAliases = append(aggAliases, "")
+	}
+	// arcX ex-1: the engine's bind-time expression rules that text decides (expr.go).
+	if len(exprItems) > 0 || len(exprAggArgs) > 0 {
+		countDistinct := false
+		for _, it := range items {
+			countDistinct = countDistinct || strings.HasPrefix(it, "count(DISTINCT ")
+		}
+		hasPlainKey := bucketItem >= 0 || len(tagItems) > 0
+		if !groupedExprsOK(exprKeys, exprAggArgs, countDistinct || havingCountDistinct(havingText), havingText != "", hasPlainKey) {
+			return fail()
+		}
 	}
 	// res-1: mirror the engine's collision decline — an aggregate alias equal
 	// (case-insensitively) to a tag key, the bucket alias or another alias.
@@ -1630,6 +1811,25 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 		if m.bucketAlias != "" {
 			seen[strings.ToLower(m.bucketAlias)] = true
 		}
+		// arcX ex-1: every key-like name — an aliased bare key's column and every key
+		// alias — is unique too, stricter than the engine's in-order check: GROUP BY,
+		// HAVING and ORDER BY each bind such a name differently.
+		for j := range exprItems {
+			if exprKeys[j].kind == exprCol {
+				if seen[strings.ToLower(exprKeys[j].col)] {
+					return fail()
+				}
+				seen[strings.ToLower(exprKeys[j].col)] = true
+			}
+		}
+		for _, i := range exprItems {
+			if a := keyAliases[i]; a != "" {
+				if seen[strings.ToLower(a)] {
+					return fail()
+				}
+				seen[strings.ToLower(a)] = true
+			}
+		}
 		for _, a := range aggAliases {
 			if a == "" {
 				continue
@@ -1639,6 +1839,9 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 			}
 			seen[strings.ToLower(a)] = true
 		}
+	}
+	for i, a := range keyAliases {
+		aggAliases[i] = a
 	}
 	m.aggAliases = aggAliases
 	m.items = items

@@ -623,14 +623,18 @@ func itemAlias(aliases []string, i int) string {
 // rather than emit unsafe SQL. The WHERE text was built by reserializeWhere (every
 // token re-validated, strings re-escaped), same as the scan's tree path.
 func buildScanAggSQL(d Decision, pathArray string) (string, bool) {
-	if len(d.AggItems) == 0 {
+	if len(d.AggItems) == 0 || len(d.AggItems) > maxScanAggItems {
 		return "", false
 	}
+	var exprArgs []scalarExpr
 	var b strings.Builder
 	b.WriteString("SELECT ")
 	for i, item := range d.AggItems {
 		if !isAggItem(item) {
 			return "", false
+		}
+		if e, ok := aggExprItem(item); ok {
+			exprArgs = append(exprArgs, e)
 		}
 		if i > 0 {
 			b.WriteString(", ")
@@ -641,6 +645,9 @@ func buildScanAggSQL(d Decision, pathArray string) (string, bool) {
 			return "", false
 		}
 		b.WriteString(as)
+	}
+	if !scanAggExprsOK(exprArgs) {
+		return "", false
 	}
 	b.WriteString(" FROM read_parquet(")
 	b.WriteString(pathArray)
@@ -702,17 +709,21 @@ func buildGroupedSQL(d Decision, pathArray string) (string, bool) {
 			}
 		}
 	}
-	if bucketText == "" && len(d.TagKeys) == 0 {
-		return "", false
-	}
+	// At least one key of any kind: checked after the item loop, which finds the
+	// ex-1 expression keys (Q43's only key is one).
 	if len(d.AggItems) < 2 && d.HavingHidden == 0 {
 		return "", false
 	}
-	sawBucket, sawAgg := false, false
+	sawBucket, sawAgg, countDistinct := false, false, false
 	sawTag := make([]bool, len(d.TagKeys))
+	// arcX ex-1: the expression keys (computed, or an aliased bare key) and the
+	// computed aggregate arguments, re-validated by re-parsing (expr.go).
+	var exprKeys, exprAggArgs []scalarExpr
 	// keyPositions, in select order, drives BOTH the engine's GROUP BY and the
 	// tie-oracle suffix below: the engine tie-breaks in its GROUP BY order, so the
-	// two must come from one list (mk-1 adversarial b).
+	// two must come from one list (mk-1 adversarial b). A computed key is in it like
+	// any other: the oracle's ORDER BY names it by position, so DuckDB breaks ties on
+	// the computed value (a CASE string by bytes), as arcx does.
 	keyPositions := []int{}
 	var b strings.Builder
 	b.WriteString("SELECT ")
@@ -722,16 +733,36 @@ func buildGroupedSQL(d Decision, pathArray string) (string, bool) {
 		switch {
 		case isAggItem(item):
 			sawAgg = true
-		case alias != "":
-			return "", false // res-1: aliases ride aggregate items only
-		case bucketText != "" && item == bucketText && !sawBucket:
+			countDistinct = countDistinct || strings.HasPrefix(item, "count(DISTINCT ")
+			if e, ok := aggExprItem(item); ok {
+				exprAggArgs = append(exprAggArgs, e)
+			}
+		case bucketText != "" && item == bucketText && !sawBucket && alias == "":
 			sawBucket = true
 			keyPositions = append(keyPositions, i+1)
-		case tag >= 0:
+		case tag >= 0 && alias == "":
 			sawTag[tag] = true
 			keyPositions = append(keyPositions, i+1)
 		default:
-			return "", false
+			// res-1 aliases ride aggregate items and, since ex-1, expression keys only.
+			e, ok := exprKeyItem(item, alias)
+			if !ok {
+				return "", false
+			}
+			for _, k := range exprKeys {
+				if sameExpr(k, e) {
+					return "", false // a repeated key: the engine declines it too
+				}
+			}
+			if e.kind == exprCol {
+				for _, k := range d.TagKeys {
+					if strings.EqualFold(k, e.col) {
+						return "", false
+					}
+				}
+			}
+			exprKeys = append(exprKeys, e)
+			keyPositions = append(keyPositions, i+1)
 		}
 		if i > 0 {
 			b.WriteString(", ")
@@ -751,6 +782,17 @@ func buildGroupedSQL(d Decision, pathArray string) (string, bool) {
 	for _, seen := range sawTag {
 		if !seen {
 			return "", false // every tag key must be projected exactly once
+		}
+	}
+	if len(keyPositions) == 0 {
+		return "", false
+	}
+	if len(exprKeys) > 0 || len(exprAggArgs) > 0 {
+		if bucketText != "" || len(keyPositions) > maxGroupKeys ||
+			len(d.TagKeys)+countColKeys(exprKeys) > maxTagKeys ||
+			!groupedExprsOK(exprKeys, exprAggArgs, countDistinct || havingCountDistinct(d.HavingText),
+				d.HavingText != "", len(d.TagKeys) > 0) {
+			return "", false
 		}
 	}
 	b.WriteString(" FROM read_parquet(")
@@ -878,6 +920,12 @@ func isAggItem(item string) bool {
 	}
 	inner := item[open+1 : len(item)-1]
 	fn := item[:open]
+	// arcX ex-1: a computed argument (`sum(col ± lit)`, `fn(strlen(col))`) re-parses,
+	// completely, to exactly itself (expr.go). Checked first: `count(strlen(x))` is
+	// not a column reference.
+	if _, ok := aggExprItem(item); ok {
+		return true
+	}
 	switch {
 	// `count` also takes a map subscript `m['k']` (map-2) and the cd-1 form
 	// `DISTINCT <col>` (exactly readCountDistinct's emission); every other unary
@@ -1430,13 +1478,17 @@ func (h Deps) verifyMembership(ctx context.Context, d Decision, rec arrow.Record
 	n := int(rec.NumRows())
 	var keyCols []int
 	buckets := map[int]bool{}
+	hasBucket := d.BucketUnit != "" || d.EpochWidthSecs != 0
 	for i, item := range d.AggItems {
 		if isAggItem(item) {
 			continue
 		}
 		keyCols = append(keyCols, i)
-		if !slices.Contains(d.TagKeys, item) {
-			buckets[i] = true // the one non-tag key item is the time bucket
+		// The one non-tag key item is the time bucket — when there is one. An ex-1
+		// expression key is never beside a bucket (the recognizer and builder refuse
+		// it) and binds by value, not as epoch µs.
+		if hasBucket && !slices.Contains(d.TagKeys, item) {
+			buckets[i] = true
 		}
 	}
 	duck, err := groupedFromRowsN(rows, keyCols, n+1)
