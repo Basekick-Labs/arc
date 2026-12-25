@@ -50,7 +50,8 @@ func TestEngineQueryEntries_ExcludesBeforePrunedOrFullListing(t *testing.T) {
 				write(output)
 				return []string{input}
 			}
-			actual, _, _, err := engineQueryEntries(ctx, local, shape, "db", "m", "time >= '2026-02-03T10:00:00Z' AND time < '2026-02-03T11:00:00Z'", nil, pruning.NewPartitionPruner(zerolog.Nop()), exclude, true)
+			// DuckDB's read pruned to the same range (the engine prunes only then).
+			actual, _, _, err := engineQueryEntries(ctx, local, shape, "db", "m", "time >= '2026-02-03T10:00:00Z' AND time < '2026-02-03T11:00:00Z'", nil, pruning.NewPartitionPruner(zerolog.Nop()), exclude, false)
 			if err != nil {
 				t.Fatal(err)
 			}

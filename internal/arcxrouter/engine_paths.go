@@ -43,18 +43,42 @@ func engineQueryEntries(
 			skip[key] = struct{}{}
 		}
 	}
-	entries, pruned, refuse := engineParquetEntries(ctx, local, shape, database, measurement, whereText, preds, pruner)
-	if refuse != "" {
-		return nil, 0, refuse, nil
+	var pruned bool
+	if !duckUnpruned {
+		// DuckDB reading the whole tree means the engine must too: its pruned
+		// partitions would leave out a file outside them that DuckDB reads.
+		entries, pruned, refuse = engineParquetEntries(ctx, local, shape, database, measurement, whereText, preds, pruner)
+		if refuse != "" {
+			return nil, 0, refuse, nil
+		}
 	}
 	if !pruned {
+		// The pruned path checks every directory on the way for a symlink; the
+		// full listing needs the same for the levels above the measurement (a
+		// symlinked database directory resolves outside the engine's sandbox).
+		basePath := local.GetBasePath()
+		for dir := filepath.Join(basePath, database, measurement); dir != basePath; dir = filepath.Dir(dir) {
+			if parent := filepath.Dir(dir); parent == dir {
+				return nil, 0, "", nil
+			}
+			info, lerr := os.Lstat(dir)
+			if errors.Is(lerr, fs.ErrNotExist) {
+				continue
+			}
+			if lerr != nil {
+				return nil, 0, "a directory above the measurement cannot be inspected", nil
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				return nil, 0, "a directory above the measurement is a symlink", nil
+			}
+		}
 		var odd []string
 		entries, odd, err = local.ListWithOddities(ctx, prefix, ".parquet")
 		if err != nil {
 			return nil, 0, "", err
 		}
 		if len(odd) > 0 {
-			return nil, 0, "the measurement holds an entry DuckDB's glob may read differently (a symlink, a dot or invalid name, a non-regular file)", nil
+			return nil, 0, "the measurement holds an entry DuckDB's glob may read differently (a symlink, a dot or invalid name, a non-regular file): " + odd[0], nil
 		}
 		if !duckUnpruned {
 			// The engine reads every file; DuckDB only its hour/day patterns (a start-only
@@ -62,7 +86,7 @@ func engineQueryEntries(
 			// layout would be read by the engine alone.
 			for _, e := range entries {
 				if strings.HasSuffix(e, ".parquet") && !inPartitionLayout(strings.TrimPrefix(e, prefix)) {
-					return nil, 0, "a data file sits outside Arc's partition layout, where DuckDB's pruned read skips it", nil
+					return nil, 0, "a data file sits outside Arc's partition layout, where DuckDB's pruned read skips it: " + e, nil
 				}
 			}
 		}
@@ -82,19 +106,19 @@ func engineQueryEntries(
 }
 
 // inPartitionLayout reports whether rel (relative to the measurement) is where Arc
-// writes data: {YYYY}/{MM}/{DD}/{HH}/name (hourly) or {YYYY}/{MM}/{DD}/name (daily).
+// writes data: {YYYY}/{MM}/{DD}/{HH}/name (hourly) or {YYYY}/{MM}/{DD}/name (daily),
+// with a REAL date and hour: the pruner only generates real ones, so DuckDB's pruned
+// read never opens `…/24/` or `…/13/…` while the full listing would (deep review H1).
+// The layouts compaction recovery and ingest parse (recovery_completion.go).
 func inPartitionLayout(rel string) bool {
 	segs := strings.Split(rel, "/")
-	if len(segs) != 4 && len(segs) != 5 {
+	layout := map[int]string{4: "2006/01/02", 5: "2006/01/02/15"}[len(segs)]
+	if layout == "" {
 		return false
 	}
-	widths := []int{4, 2, 2, 2}
-	for i, seg := range segs[:len(segs)-1] {
-		if len(seg) != widths[i] || strings.Trim(seg, "0123456789") != "" {
-			return false
-		}
-	}
-	return true
+	dirs := strings.Join(segs[:len(segs)-1], "/")
+	t, err := time.Parse(layout, dirs)
+	return err == nil && t.Format(layout) == dirs
 }
 
 // engineParquetEntries returns a fresh, range-limited file list when a routed
@@ -183,7 +207,10 @@ func engineParquetEntries(
 				break
 			}
 			info, err := os.Lstat(d)
-			if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			if err != nil {
+				return nil, false, "a partition directory cannot be inspected"
+			}
+			if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 				return nil, false, "a partition directory is a symlink"
 			}
 			checkedDirs[d] = true

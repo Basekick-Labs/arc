@@ -40,7 +40,7 @@ func TestListWithOddities(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(filepath.Join(hour, "a.parquet"), filepath.Join(hour, "l.parquet")); err != nil { // odd
-		t.Fatal(err)
+		t.Skipf("symlinks unavailable: %v", err)
 	}
 	other := t.TempDir()
 	if err := os.Symlink(other, filepath.Join(filepath.Dir(hour), "11")); err != nil { // odd: symlinked dir, any name

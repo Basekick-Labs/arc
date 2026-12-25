@@ -406,13 +406,17 @@ func (h Deps) planEngine(ctx context.Context, d Decision) (enginePlan, bool) {
 			return enginePlan{}, false
 		}
 	}
-	// DuckDB's read is the measurement's whole `**` glob (unpruned): the engine's full
-	// listing then reads the same tree (entries-parity).
-	duckUnpruned := false
+	// DuckDB's read is the measurement's whole `**` glob (unpruned) when every data
+	// path in it is that glob: the engine's full listing then reads the same tree
+	// (entries-parity).
+	duckUnpruned := true
 	for _, r := range reads {
 		for _, p := range r {
-			if filepath.ToSlash(p) == hotPrefix+"**/*.parquet" {
-				duckUnpruned = true
+			if isAnchor != nil && isAnchor(p) {
+				continue
+			}
+			if filepath.ToSlash(p) != hotPrefix+"**/*.parquet" {
+				duckUnpruned = false
 			}
 		}
 	}

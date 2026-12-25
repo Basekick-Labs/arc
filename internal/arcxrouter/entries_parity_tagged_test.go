@@ -245,10 +245,47 @@ func TestInPartitionLayout(t *testing.T) {
 		"2026/02/03/10/x/a.parquet": false,
 		"2026/02/03/1b/a.parquet":   false,
 		"2026/2/03/a.parquet":       false,
+		"2026/02/03/24/a.parquet":   false,
+		"2026/13/03/a.parquet":      false,
+		"2026/02/30/a.parquet":      false,
+		"2024/02/29/23/a.parquet":   true,
 		".hid/02/03/a.parquet":      false,
 	} {
 		if got := inPartitionLayout(rel); got != want {
 			t.Errorf("%q: %v, want %v", rel, got, want)
 		}
+	}
+}
+
+// An impossible date in a layout-shaped path (deep review H1, probed end to end: a copy
+// under `…/24/` doubled a bounded count in serve mode). The pruner never generates it,
+// so DuckDB's pruned read never opens it; the engine's full listing would.
+func TestEntriesParityImpossibleDate(t *testing.T) {
+	for _, rel := range []string{"24/copy.parquet", "../../13/03/copy.parquet"} {
+		p := newParityTree(t)
+		p.parquet(filepath.Join(filepath.Dir(p.hour), rel), 10)
+		if p.plans(aggBounded, true) {
+			t.Errorf("%s: an aggregate's full listing against DuckDB's pruned read must not plan", rel)
+		}
+		if p.plans(startOnly, true) {
+			t.Errorf("%s: a start-only full listing against DuckDB's pruned read must not plan", rel)
+		}
+		if !p.plans(unbounded, false) {
+			t.Errorf("%s: both reading the whole tree: must plan", rel)
+		}
+	}
+}
+
+// DuckDB reading the whole tree while the engine could prune: the engine follows
+// DuckDB's read (deep review L2), so a file outside the pruned partitions is still read.
+func TestEntriesParityFollowsAnUnprunedRead(t *testing.T) {
+	p := newParityTree(t)
+	p.parquet(filepath.Join(filepath.Dir(p.hour), "10.bak", "a.parquet"), 10)
+	d := Decide(bounded, "prod", p.deps)
+	deps := p.deps
+	deps.ConvertedSQL = p.converted(false)
+	plan, ok := deps.planEngine(context.Background(), d)
+	if !ok || !strings.Contains(plan.sql, "10.bak") {
+		t.Fatalf("planned=%v: the engine must read what DuckDB's whole-tree read does: %s", ok, plan.sql)
 	}
 }
