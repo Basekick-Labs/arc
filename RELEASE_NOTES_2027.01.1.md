@@ -2,7 +2,7 @@
 
 > **Status:** Planned — January 2027 release.
 
-## New: the arcx engine answers computed group keys and computed aggregate arguments (ClickBench Q19, Q28, Q30, Q35, Q36, Q40, Q43) ([#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR))
+## New: the arcx engine answers computed group keys and computed aggregate arguments (ClickBench Q19, Q28, Q30, Q35, Q36, Q40, Q43) ([#2124](https://github.com/Basekick-Labs/arc/pull/2124))
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
 
