@@ -34,7 +34,9 @@ import "sync/atomic"
 //	                counts (agg-6b covar_pop/covar_samp/regr_sxy/regr_intercept,
 //	                agg-6b' Kahan sums), or ANY difference — value, NULL-ness,
 //	                NaN-ness — on the agg-8 shape statistics (skewness, kurtosis,
-//	                kurtosis_pop), where 1.5.6's raw power sums are unreliable
+//	                kurtosis_pop), where 1.5.6's raw power sums are unreliable;
+//	                and (arcx tm-1, both pins) a bare float max where arcx says NaN
+//	                and DuckDB a finite number read from NaN-free footer statistics
 //	tiediff       — a grouped top-N (ORDER BY … LIMIT) whose cut fell inside a tie
 //	                class returned a different, equally valid member of it: DuckDB
 //	                picks among tied groups arbitrarily, arcx by group key (res-2)

@@ -2,6 +2,25 @@
 
 > **Status:** Planned — January 2027 release.
 
+## New: the arcx engine answers `min` / `max` over text columns, and a bare `min` / `max` its footers cannot prove ([#2116](https://github.com/Basekick-Labs/arc/pull/2116))
+
+**Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
+
+- **Text min / max.** `min(col)` and `max(col)` over a VARCHAR column are now answered by arcx: ungrouped, grouped, in ORDER BY and in HAVING. Values compare byte by byte, which is DuckDB's default (BINARY) collation. Queries that mention a collation keep going to DuckDB, as before.
+  - Arc already routed these shapes. Until now arcx declined them and DuckDB answered.
+  - Among the ClickBench queries this serves Q22 and Q23.
+- **Bare `SELECT min(col)` / `max(col)`.** When the Parquet footers cannot prove the answer (a text, small-integer or float column, missing statistics, or a column absent from some files), arcx now reads the data instead of declining.
+  - Integer and timestamp columns with statistics are still answered from the footers.
+- **Shadow comparison** of a bare `min` / `max` now reads text and float results. Before tm-1, arcx declined these shapes, so DuckDB answered them and shadow recorded a decline.
+- **Known DuckDB difference:** a bare float `max` on a single file with statistics and no infinities.
+  - DuckDB answers that from Parquet statistics, which leave out NaN, so it returns the largest real value.
+  - Its own full scan, and arcx, return NaN, because NaN sorts above every number.
+  - For a bare `max`, shadow mode records this as an oracle divergence (`arcx shadow: divergence on an oracle-unstable aggregate`), not a mismatch.
+    - A `min` where arcx says NaN and DuckDB a number, or a `max` where DuckDB says ±infinity, stays a mismatch: neither can come from that statistics shortcut.
+    - Accepted risk: an arcx `max` that wrongly returned NaN over NaN-free data would be recorded the same way. The comparator cannot see the statistics; the engine's differential tests guard this case.
+  - The same DuckDB shortcut applies when the float `max` sits beside other aggregates (`SELECT max(v), count(*)`). That multi-aggregate comparison still reports it as a mismatch. It is a known false alarm, tracked for a follow-up.
+- **±0 for float min / max:** shadow compares numerically, so -0 equals +0. DuckDB picks the sign of a zero by encounter order, and its two supported versions differ.
+
 ## New: the arcx engine answers grouped queries with `OFFSET`, and shadow mode checks float-ordered top-N ties more strictly ([#2113](https://github.com/Basekick-Labs/arc/pull/2113))
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.

@@ -1262,7 +1262,7 @@ func (h Deps) compareToOracle(ctx context.Context, d Decision, rec arrow.Record)
 		if err != nil {
 			return "", err
 		}
-		return compareScalar(rec, oracle), nil
+		return compareScalar(rec, oracle, d.Shape), nil
 	}
 	oracle, err := canonicalFromRows(rows)
 	if err != nil {
