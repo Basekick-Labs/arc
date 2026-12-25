@@ -2,6 +2,22 @@
 
 > **Status:** Planned — January 2027 release.
 
+## New: the arcx engine answers `min` / `max` over text columns, and a bare `min` / `max` its footers cannot prove ([#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR))
+
+**Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
+
+- **Text min / max.** `min(col)` and `max(col)` over a VARCHAR column are now answered by arcx: ungrouped, grouped, in ORDER BY and in HAVING. Values compare byte by byte, which is DuckDB's default (BINARY) collation. Queries that mention a collation keep going to DuckDB, as before.
+  - Arc already routed these shapes. Until now arcx declined them and DuckDB answered.
+  - Among the ClickBench queries this serves Q22 and Q23.
+- **Bare `SELECT min(col)` / `max(col)`.** When the Parquet footers cannot prove the answer (a text, small-integer or float column, missing statistics, or a column absent from some files), arcx now reads the data instead of declining.
+  - Integer and timestamp columns with statistics are still answered from the footers.
+- **Shadow comparison** of a bare `min` / `max` now reads text and float results. Before, it skipped them on the arcx side and recorded an oracle error on the DuckDB side.
+- **Known DuckDB difference:** a bare float `max` on a single file with statistics and no infinities.
+  - DuckDB answers that from Parquet statistics, which leave out NaN, so it returns the largest real value.
+  - Its own full scan, and arcx, return NaN, because NaN sorts above every number.
+  - Shadow mode records this as an oracle divergence (`arcx shadow: divergence on an oracle-unstable aggregate`), not a mismatch.
+- **±0 for float min / max:** shadow compares numerically, so -0 equals +0. DuckDB picks the sign of a zero by encounter order, and its two supported versions differ.
+
 ## New: the arcx engine answers grouped queries with `OFFSET`, and shadow mode checks float-ordered top-N ties more strictly ([#2113](https://github.com/Basekick-Labs/arc/pull/2113))
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
