@@ -61,6 +61,8 @@ The router now sends a time predicate against `now()` or `current_timestamp` to 
 
 **Fix (every build): all-caps plural interval units now narrow the files a query reads.** `now() - INTERVAL 30 DAYS`, `'2 HOURS'`, `90 SECONDS` and the other all-caps plurals gave the partition pruner no time range, so DuckDB read every partition of the measurement. They now prune like their lower-case spellings. Unit spellings DuckDB rejects, such as those with the Kelvin sign or the long s that Go's case folding would accept, still give no range.
 
+**Fix (every build): a cached partition list no longer misses the hour an exclusive end reaches.** The partition cache and the rewritten-query cache keyed a relative range by the hour its end falls in. An end exactly on an hour (`time < now() - INTERVAL '1 hour'` evaluated at 11:00:00.000000) lists hours up to 09; an end a microsecond later lists hour 10 too, but both shared a key, so the second query could be answered from the first list without hour 10 for the cache's lifetime. The key is now the last hour the list contains.
+
 ## New: the arcx engine answers computed group keys and computed aggregate arguments (ClickBench Q19, Q28, Q30, Q35, Q36, Q40, Q43) ([#2124](https://github.com/Basekick-Labs/arc/pull/2124))
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
