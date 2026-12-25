@@ -53,6 +53,12 @@ const ShadowMaxRows = 1_000_000
 // and not the other four would have left it live on most shapes.
 const skipPrefix = "skip:"
 
+// skipCapPrefix is a skip for SIZE (go-1: the full tie verification read past its row
+// cap), reported as skipped_cap like the drain's truncation, not as a host failure.
+// It starts with skipPrefix, so every caller that only knows skipPrefix still treats
+// it as a skip.
+const skipCapPrefix = skipPrefix + "cap:"
+
 // drainReaderToRecord pulls every batch from a streaming reader and concatenates them into
 // ONE arrow.Record (the shadow comparators take a single Record). Each batch is Retained on
 // extraction because the reader auto-releases the previous batch on the next Next() (the
