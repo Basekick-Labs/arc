@@ -40,7 +40,6 @@ A Parquet footer says where each column's bytes are. arcx now checks those claim
 
 **Also fixed:** old parquet-cpp files (before 1.5.0) that record a dictionary page offset of 0 to mean "no dictionary" are now read the way DuckDB reads them. Before, arcx returned an error on some queries over them.
 
-## New: the arcx engine answers time bounds relative to `now()` ([#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR))
 
 ## New: the arcx engine answers time bounds relative to `now()` ([#2127](https://github.com/Basekick-Labs/arc/pull/2127))
 
