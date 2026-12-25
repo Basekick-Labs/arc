@@ -530,17 +530,13 @@ func (p *PartitionPruner) SetStorageBackend(backend storage.Backend) {
 // nil. See time_bounds.go for the rule; in short, bounds come only from the
 // top-level AND terms of a single-table query's one WHERE clause that are a
 // bare comparison of the time column (time, "time", alias.time, (time)) with
-// a literal ('…', '…'::timestamp, TIMESTAMP '…'), now()/CURRENT_TIMESTAMP
-// plus or minus one interval, epoch_ms(n), make_timestamp(n) or
+// a literal ('…', '…'::timestamp, TIMESTAMP '…'), now() plus or minus one
+// interval (never a bare current_timestamp, which may name a column), epoch_ms(n), make_timestamp(n) or
 // to_timestamp(x) of one numeric literal (#1491), or a BETWEEN; either
 // operand order. An inclusive end is returned one microsecond past its
 // literal; a to_timestamp bound is widened by a second (epochCallSlack).
-//
-// A bare current_timestamp derives no bound here: it may name a column
-// (boundClock). ExtractTimeRangeCtx reads it as now() under
-// WithCurrentTimestampAsNow.
 func (p *PartitionPruner) ExtractTimeRange(sqlStr string) *TimeRange {
-	return extractTimeRangeAt(sqlStr, time.Now().UTC(), false)
+	return ExtractTimeRangeAt(sqlStr, time.Now().UTC())
 }
 
 // ExtractTimeRangeAt is ExtractTimeRange with now() read as now, and an
@@ -548,11 +544,7 @@ func (p *PartitionPruner) ExtractTimeRange(sqlStr string) *TimeRange {
 // and reads its window here at that same instant; it writes a bare
 // current_timestamp it decided is the time as now() (delete_time_keywords.go).
 func ExtractTimeRangeAt(sqlStr string, now time.Time) *TimeRange {
-	return extractTimeRangeAt(sqlStr, now, false)
-}
-
-func extractTimeRangeAt(sqlStr string, now time.Time, ctNow bool) *TimeRange {
-	b, ok := scanTimeBoundsAt(sqlStr, now, ctNow)
+	b, ok := scanTimeBoundsAt(sqlStr, now)
 	if !ok {
 		return nil
 	}

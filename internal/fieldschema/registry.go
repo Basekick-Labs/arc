@@ -74,6 +74,9 @@ func (o Options) withDefaults() Options {
 type Field struct {
 	Name string `json:"name"`
 	Type string `json:"type"`
+	// EngineType is the type as DuckDB reads it from a file (EngineTypeName),
+	// for a caller that writes it into SQL; set by FreshFields only.
+	EngineType string `json:"-"`
 }
 
 // describeFunc runs DESCRIBE over a read_parquet of the given DuckDB paths
@@ -337,9 +340,7 @@ func withoutIcebergMetadataDir(children []string) []string {
 }
 
 // IsComplete reports whether the measurement's anchor is known to carry
-// every field its files hold. No I/O: it reflects the last loaded state. Not
-// while columns of a file written here wait to be published (pending): they
-// are in storage and not in the anchor.
+// every field its files hold. No I/O: it reflects the last loaded state.
 func (r *Registry) IsComplete(database, measurement string) bool {
 	if !r.Enabled() {
 		return false
@@ -347,7 +348,7 @@ func (r *Registry) IsComplete(database, measurement string) bool {
 	e := r.entry(database, measurement)
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.schema != nil && e.complete && e.pending == nil
+	return e.schema != nil && e.complete
 }
 
 func (r *Registry) logConflicts(e *entry, conflicts []Conflict) {
@@ -703,7 +704,7 @@ func (r *Registry) FreshFields(ctx context.Context, database, measurement string
 	}
 	fields = make([]Field, 0, schema.NumFields())
 	for _, f := range schema.Fields() {
-		fields = append(fields, Field{Name: f.Name, Type: DuckDBTypeName(f.Type)})
+		fields = append(fields, Field{Name: f.Name, Type: DuckDBTypeName(f.Type), EngineType: EngineTypeName(f.Type)})
 	}
 	return fields, e.complete && !e.absent && e.pending == nil, nil
 }

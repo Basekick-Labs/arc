@@ -319,10 +319,6 @@ var errTimeKeywordUnreadable = errors.New("could not read the measurement's colu
 // with one meaning in every file.
 var errTimeKeywordType = errors.New("unsupported column type")
 
-// errTimeKeywordUnreachable: allow_unreachable, with a keyword only the
-// files' footers can decide: files left unread could hold the column.
-var errTimeKeywordUnreachable = errors.New("allow_unreachable cannot be used here")
-
 // timeKeywordHint is how to write the WHERE without the ambiguity.
 const timeKeywordHint = "write now() for the current time"
 
@@ -333,47 +329,35 @@ var onKeywordFooterRead func(files int)
 // decideTimeKeywords decides, for each keyword in names, whether the
 // measurement has a column of that name, after the DELETE's flushes.
 //
-// A fresh, complete field schema anchor (it carries every field the files
-// hold) that has none of the names decides every one absent by itself: no
-// footer is read, so nothing a footer read refuses applies, and neither
-// does the allow_unreachable refusal. That is the common case: a
-// measurement without such a column, and a DELETE that means the time.
-//
-// Otherwise the columns are the anchor's and the footers of the files the
-// DELETE can read, hot and cold: those in window when the anchor is complete,
-// every file of the measurement when it is not. Any read that fails refuses
-// the DELETE (errTimeKeywordUnreadable).
+// The columns are the footers of every file of the measurement, hot and cold,
+// plus the field schema anchor's. The anchor can add a column; it never
+// proves one absent, whatever its completeness flag: completeness is judged
+// from the hot listing only (a column only cold files hold is missed), and on
+// a local-storage cluster files pulled from peers never reach this node's
+// anchor. A keyword decided absent wrongly deletes by the clock rows a single
+// statement keeps, so every footer is read. A write of now() avoids all of it.
+// Any read that fails refuses the DELETE (errTimeKeywordUnreadable).
 //
 // One connection, held for every query of the decision: a second one asked
 // of the pool while it is held waits for ever on a pool of one.
-func (h *DeleteHandler) decideTimeKeywords(ctx context.Context, database, measurement string, names map[string]bool, window *deleteWindow, allowUnreachable bool) (map[string]timeKeywordVerdict, error) {
+func (h *DeleteHandler) decideTimeKeywords(ctx context.Context, database, measurement string, names map[string]bool) (map[string]timeKeywordVerdict, error) {
 	types := make(map[string][]string)
-	complete := false
 	if h.fieldSchema != nil {
-		fields, ok, err := h.fieldSchema.FreshFields(ctx, database, measurement)
+		fields, _, err := h.fieldSchema.FreshFields(ctx, database, measurement)
 		if err != nil {
 			return nil, fmt.Errorf("%w: the field schema anchor: %v", errTimeKeywordUnreadable, err)
 		}
-		complete = ok
 		for _, f := range fields {
 			if n := lowerASCII(f.Name); names[n] {
-				types[n] = append(types[n], f.Type)
+				typ := f.EngineType
+				if typ == "" {
+					typ = f.Type
+				}
+				types[n] = append(types[n], typ)
 			}
 		}
 	}
 	out := make(map[string]timeKeywordVerdict, len(names))
-	if complete && len(types) == 0 {
-		for n := range names {
-			out[n] = timeKeywordVerdict{}
-		}
-		return out, nil
-	}
-	if allowUnreachable {
-		return nil, errTimeKeywordUnreachable
-	}
-	if !complete {
-		window = nil
-	}
 	prefix := database + "/" + measurement + "/"
 	listed, err := h.storage.List(ctx, prefix)
 	if err != nil {
@@ -381,7 +365,7 @@ func (h *DeleteHandler) decideTimeKeywords(ctx context.Context, database, measur
 	}
 	var paths []string
 	for _, p := range listed {
-		if !strings.HasSuffix(strings.ToLower(p), ".parquet") || !window.keeps(p) {
+		if !strings.HasSuffix(strings.ToLower(p), ".parquet") {
 			continue
 		}
 		qp, err := readParquetPath(h.storage, p)
@@ -404,7 +388,7 @@ func (h *DeleteHandler) decideTimeKeywords(ctx context.Context, database, measur
 			return nil, fmt.Errorf("%w: listing cold storage: %v", errTimeKeywordUnreadable, err)
 		}
 		for _, o := range objects {
-			if !strings.HasSuffix(strings.ToLower(o.Path), ".parquet") || !window.keeps(o.Path) {
+			if !strings.HasSuffix(strings.ToLower(o.Path), ".parquet") {
 				continue
 			}
 			if first, _, _ := strings.Cut(o.Path, "/"); storage.IsReservedRootDir(first) {
@@ -417,20 +401,19 @@ func (h *DeleteHandler) decideTimeKeywords(ctx context.Context, database, measur
 			paths = append(paths, qp)
 		}
 	}
+	// countConn's release discards the connection: closed instead, it went
+	// back to the pool with parquet_metadata_cache off for whoever took it
+	// next.
 	var conn *sql.Conn
-	defer func() {
-		if conn != nil {
-			conn.Close()
-		}
-	}()
+	release := func() {}
+	defer func() { release() }()
 	db := func() (*sql.Conn, error) {
 		if conn == nil {
-			c, release, err := h.countConn(ctx)
+			c, rel, err := h.countConn(ctx)
 			if err != nil {
 				return nil, err
 			}
-			_ = release // conn.Close below discards it the same way
-			conn = c
+			conn, release = c, rel
 		}
 		return conn, nil
 	}
@@ -591,12 +574,13 @@ type keywordColumnGate interface {
 	DeleteKeywordColumnBlockers() []string
 }
 
-// keywordColumnBlockers names the nodes that cannot, nil without a
-// coordinator that tracks it.
+// keywordColumnBlockers names what keeps such a record from being written:
+// empty once the cluster's one-way flag is on. A recorder that cannot say
+// is refused: it fails closed.
 func keywordColumnBlockers(coord any) []string {
 	g, ok := coord.(keywordColumnGate)
 	if !ok {
-		return nil
+		return []string{"(this coordinator cannot tell whether every node replays it)"}
 	}
 	return g.DeleteKeywordColumnBlockers()
 }

@@ -3,14 +3,19 @@ package api
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/rs/zerolog"
 
 	"github.com/basekick-labs/arc/internal/fieldschema"
 	"github.com/basekick-labs/arc/internal/pruning"
+	sqlutil "github.com/basekick-labs/arc/internal/sql"
 	"github.com/basekick-labs/arc/internal/tiering"
 )
 
@@ -131,10 +136,11 @@ func TestDeleteTimeKeywordDecisionOnAPoolOfOne(t *testing.T) {
 	}
 }
 
-// MEDIUM 1 and 2: a complete anchor without the keyword decides it the time
-// with no footer read, and the DELETE then behaves exactly as with now():
-// the same files counted, and none of the decision's refusals.
-func TestDeleteTimeKeywordCompleteAnchorWithoutTheColumnReadsNoFooter(t *testing.T) {
+// Follow-up ruling: the anchor never proves a keyword absent. Even under a
+// complete anchor without the column, every footer is read (hot and cold),
+// and the decision's refusals apply. A DELETE without a keyword reads none:
+// it is unchanged.
+func TestDeleteTimeKeywordAlwaysReadsEveryFooter(t *testing.T) {
 	now := time.Now().UTC()
 	recent, older := now.Add(-30*time.Minute), now.Add(-5*time.Hour)
 	anchor := &fakeFieldSchema{complete: true, fields: []fieldschema.Field{{Name: "time", Type: "TIMESTAMP"}, {Name: "host", Type: "VARCHAR"}, {Name: "id", Type: "INTEGER"}}}
@@ -143,48 +149,52 @@ func TestDeleteTimeKeywordCompleteAnchorWithoutTheColumnReadsNoFooter(t *testing
 		{key(recent, "a.parquet"), fmt.Sprintf("SELECT 1 AS id, TIMESTAMP '%s' AS time, 'a' AS host", recent.Format("2006-01-02 15:04:05"))},
 		{key(older, "b.parquet"), fmt.Sprintf("SELECT 2 AS id, TIMESTAMP '%s' AS time, 'a' AS host", older.Format("2006-01-02 15:04:05"))},
 	}
-	footers, counted := 0, 0
+	footers := 0
 	onKeywordFooterRead = func(n int) { footers += n }
-	onDeleteCountQuery = func(n int) { counted += n }
-	t.Cleanup(func() { onKeywordFooterRead, onDeleteCountQuery = nil, nil })
-	type variant struct {
-		name  string
-		setup func(r *coldDeleteRig)
-		body  func(where string) string
-	}
-	allow := func(w string) string {
-		return strings.Replace(windowBody(w), `"confirm":true`, `"confirm":true,"allow_unreachable":true`, 1)
-	}
-	for _, v := range []variant{
-		{"corrupt footer outside the range", func(r *coldDeleteRig) { corrupt(t, r.root, "db/cpu/2020/01/01/00/cpu_bad.parquet") }, windowBody},
-		{"allow_unreachable", nil, allow},
-		{"takeover, a missing file, allow_unreachable", func(r *coldDeleteRig) {
-			var ev []string
-			r.h.SetCoordinator(&recordingCoordinator{active: true, events: &ev, missing: []string{key(recent, "x.parquet")}})
-		}, allow},
-		{"unusable cold tier", func(r *coldDeleteRig) { r.tier.backend = nil }, windowBody},
-	} {
-		run := func(where string) (int, DeleteResponse, int, int) {
-			footers, counted = 0, 0
-			r := windowRig(t)
-			writeCT(t, r, files)
-			r.h.SetFieldSchema(anchor)
-			if v.setup != nil {
-				v.setup(r)
-			}
-			code, out := r.delete(v.body(where))
-			return code, out, footers, counted
+	t.Cleanup(func() { onKeywordFooterRead = nil })
+	run := func(where string, setup func(r *coldDeleteRig), allow bool) (int, DeleteResponse, int) {
+		footers = 0
+		r := windowRig(t)
+		writeCT(t, r, files)
+		r.h.SetFieldSchema(anchor)
+		if setup != nil {
+			setup(r)
 		}
-		kc, ko, kf, kn := run("time > current_timestamp - INTERVAL 1 HOUR")
-		nc, no, _, nn := run("time > now() - INTERVAL 1 HOUR")
-		if kf != 0 || kc != nc || ko.DeletedCount != no.DeletedCount || kn != nn || ko.DeletedCount != 1 {
-			t.Errorf("%s: keyword %d %q deleted %d, %d footers, %d counted; now() %d %q deleted %d, %d counted", v.name, kc, ko.Error, ko.DeletedCount, kf, kn, nc, no.Error, no.DeletedCount, nn)
+		body := windowBody(where)
+		if allow {
+			body = strings.Replace(body, `"confirm":true`, `"confirm":true,"allow_unreachable":true`, 1)
 		}
+		code, out := r.delete(body)
+		return code, out, footers
+	}
+	kw, nw := "time > current_timestamp - INTERVAL 1 HOUR", "time > now() - INTERVAL 1 HOUR"
+	if code, out, f := run(kw, nil, false); code != 200 || out.DeletedCount != 1 || f != 2 {
+		t.Errorf("keyword: %d %q deleted %d, %d footers; want 200, 1, both files read", code, out.Error, out.DeletedCount, f)
+	}
+	if code, out, f := run(nw, nil, false); code != 200 || out.DeletedCount != 1 || f != 0 {
+		t.Errorf("now(): %d %q deleted %d, %d footers; want 200, 1, none read", code, out.Error, out.DeletedCount, f)
+	}
+	corruptOld := func(r *coldDeleteRig) { corrupt(t, r.root, "db/cpu/2020/01/01/00/cpu_bad.parquet") }
+	if code, _, _ := run(kw, corruptOld, false); code != 503 {
+		t.Errorf("keyword, corrupt footer outside the range: %d, want 503", code)
+	}
+	if code, _, _ := run(nw, corruptOld, false); code != 200 {
+		t.Errorf("now(), corrupt footer outside the range: %d, want 200", code)
+	}
+	if code, _, _ := run(kw, nil, true); code != 400 {
+		t.Errorf("keyword, allow_unreachable: %d, want 400", code)
+	}
+	if code, _, _ := run(nw, nil, true); code != 200 {
+		t.Errorf("now(), allow_unreachable: %d, want 200", code)
+	}
+	noCold := func(r *coldDeleteRig) { r.tier.backend = nil }
+	if code, _, _ := run(kw, noCold, false); code != 503 {
+		t.Errorf("keyword, unusable cold tier: %d, want 503", code)
 	}
 }
 
-// BLOCKER: a record holding the column spelling runs only while every node
-// can apply it; a pinned literal any build reads.
+// BLOCKER: a record holding the column spelling runs only once the
+// cluster's one-way flag is on; a pinned literal any build reads.
 type ctGateCoordinator struct {
 	recordingCoordinator
 	blockers []string
@@ -201,12 +211,12 @@ func TestDeleteTimeKeywordColumnRecordNeedsEveryNode(t *testing.T) {
 			r.h.SetCoordinator(&ctGateCoordinator{recordingCoordinator: recordingCoordinator{active: active, events: &ev}, blockers: blockers})
 		}
 	}
-	// An older node: refused, nothing recorded or deleted.
+	// An older node (the flag off): refused, nothing recorded or deleted.
 	got, _, code, out, rec := ctDelete(t, ctMixed, where, ctMode{name: "old", chunk: 64}, gate(true, []string{"node-old"}))
 	if code != 409 || !strings.Contains(out.Error, "upgrade all nodes first") || !strings.Contains(out.Error, "node-old") || rec != "" || fmt.Sprint(got) != "[1 2 3 4 5 6]" {
 		t.Fatalf("old node: %d %q recorded %q left %v", code, out.Error, rec, got)
 	}
-	// Every node can: runs.
+	// The flag on: runs.
 	got, want, code, out, _ := ctDelete(t, ctMixed, where, ctMode{name: "new", chunk: 64}, gate(true, nil))
 	if code != 200 || fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("all new: %d %q left %v, want %v", code, out.Error, got, want)
@@ -221,56 +231,225 @@ func TestDeleteTimeKeywordColumnRecordNeedsEveryNode(t *testing.T) {
 	if code != 200 || fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("takeover off: %d %q left %v, want %v", code, out.Error, got, want)
 	}
+	// A recorder that cannot tell: fails closed.
+	got, _, code, out, rec = ctDelete(t, ctMixed, where, ctMode{name: "cannot tell", chunk: 64}, func(r *coldDeleteRig) {
+		var ev []string
+		r.h.SetCoordinator(&recordingCoordinator{active: true, events: &ev})
+	})
+	if code != 409 || rec != "" || fmt.Sprint(got) != "[1 2 3 4 5 6]" {
+		t.Fatalf("recorder without the check: %d %q recorded %q left %v; want 409", code, out.Error, rec, got)
+	}
 }
 
-// LOW: the registry names a TIME column TIME (it was time64[us], refused).
+// F4: a refused keyword DELETE does not hand the pool a connection with
+// DuckDB's Parquet metadata cache turned off.
+func TestDeleteTimeKeywordRefusalKeepsThePoolSettings(t *testing.T) {
+	fixedDeleteNow(t, ctNow)
+	setting := func(r *coldDeleteRig) string {
+		var s string
+		if err := r.db.DB().QueryRow("SELECT current_setting('parquet_metadata_cache')::VARCHAR").Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	// 409: the gate.
+	r := windowRig(t)
+	writeCT(t, r, ctMixed)
+	var ev []string
+	r.h.SetCoordinator(&ctGateCoordinator{recordingCoordinator: recordingCoordinator{active: true, events: &ev}, blockers: []string{"old"}})
+	before := setting(r)
+	if code, _ := r.delete(windowBody("time < current_timestamp OR host = 'b'")); code != 409 {
+		t.Fatalf("gate: %d", code)
+	}
+	if after := setting(r); before != "true" || after != before {
+		t.Fatalf("409: parquet_metadata_cache %s before, %s after", before, after)
+	}
+	// 400: types that do not combine.
+	r = windowRig(t)
+	writeCT(t, r, []ctFile{
+		{dpH + "a_ts.parquet", `SELECT 1 AS id, TIMESTAMP '2026-03-10 12:01:00' AS time, TIMESTAMP '2000-01-01 00:00:00' AS current_timestamp`},
+		{dpH + "c_vc.parquet", `SELECT 3 AS id, TIMESTAMP '2026-03-10 12:03:00' AS time, '2050-06-01 00:00:00' AS current_timestamp`},
+	})
+	if code, _ := r.delete(windowBody("time < current_timestamp")); code != 400 {
+		t.Fatalf("types: %d", code)
+	}
+	if after := setting(r); after != "true" {
+		t.Fatalf("400: parquet_metadata_cache %s after", after)
+	}
+}
+
+// The anchor's TIME column is read as DuckDB reads it (EngineType), while
+// the schema API keeps its own rendering.
 func TestDeleteTimeKeywordAnchorTimeType(t *testing.T) {
 	fixedDeleteNow(t, ctNow)
-	typ := fieldschema.DuckDBTypeName(arrow.FixedWidthTypes.Time64us)
-	if typ != "TIME" {
+	if typ := fieldschema.EngineTypeName(arrow.FixedWidthTypes.Time64us); typ != "TIME" {
 		t.Fatalf("TIME is named %q", typ)
 	}
 	files := []ctFile{
 		{dpH + "a.parquet", `SELECT 1 AS id, TIMESTAMP '2026-03-10 12:45:00' AS time, 'a' AS host, TIME '23:59:59' AS current_time`},
 		{dpH + "b.parquet", `SELECT * FROM (VALUES (2, TIMESTAMP '2026-03-10 12:50:00', 'b'), (3, TIMESTAMP '2026-03-10 12:51:00', 'a')) v(id, time, host)`},
 	}
-	fs := &fakeFieldSchema{complete: true, fields: []fieldschema.Field{{Name: "current_time", Type: typ}}}
+	fs := &fakeFieldSchema{complete: true, fields: []fieldschema.Field{{Name: "current_time", Type: fieldschema.DuckDBTypeName(arrow.FixedWidthTypes.Time64us), EngineType: fieldschema.EngineTypeName(arrow.FixedWidthTypes.Time64us)}}}
 	ctMatchesEverywhere(t, "time-anchor", files, "CAST(time AS TIME) > current_time OR host = 'b'", func(r *coldDeleteRig) { r.h.SetFieldSchema(fs) })
 }
 
-// MEDIUM 3: a tiered read prunes by a bare current_timestamp under the same
-// condition as a hot-only one.
-func TestTieredReadPrunesByCurrentTimestampWithoutTheColumn(t *testing.T) {
+// A tiered read never prunes by a bare current_timestamp, column or not;
+// now() still prunes.
+func TestTieredReadNeverPrunesByCurrentTimestamp(t *testing.T) {
 	now := time.Now().UTC()
 	old, recent := now.Add(-30*time.Hour), now.Add(-5*time.Minute)
 	e := newFieldSchemaEnv(t, fieldschema.Options{}, true)
 	view := fakeTierView{tiers: map[tiering.Tier]bool{tiering.TierHot: true, tiering.TierCold: true}, cold: emptyCold(t, e)}
 	e.h.tierView = view
-	for _, m := range []string{"plain", "col"} {
-		cols := map[string]interface{}{"v": []int64{1}}
-		if m == "col" {
-			cols = map[string]interface{}{"current_timestamp": []int64{1}}
-		}
-		e.write("sch", m, old, cols)
-		e.write("sch", m, recent, map[string]interface{}{"v": []int64{2}})
-	}
-	read := func(m, sql string) string {
+	e.write("sch", "plain", old, map[string]interface{}{"v": []int64{1}})
+	e.write("sch", "plain", recent, map[string]interface{}{"v": []int64{2}})
+	read := func(sql string) string {
 		paths := map[tiering.Tier]string{
-			tiering.TierHot:  e.h.getStoragePath(context.Background(), "sch", m),
-			tiering.TierCold: e.h.storagePathForBackend(context.Background(), view.cold, "sch", m),
+			tiering.TierHot:  e.h.getStoragePath(context.Background(), "sch", "plain"),
+			tiering.TierCold: e.h.storagePathForBackend(context.Background(), view.cold, "sch", "plain"),
 		}
-		return e.h.buildMultiTierReadParquet(pruning.WithQueryFacts(context.Background()), "sch", m, sql, paths, "FROM")
+		return e.h.buildMultiTierReadParquet(pruning.WithQueryFacts(context.Background()), "sch", "plain", sql, paths, "FROM")
 	}
 	readsOld := func(tr string) bool {
 		return strings.Contains(tr, old.Format("2006/01/02/15")) || strings.Contains(tr, "/**/")
 	}
-	if tr := read("plain", "SELECT * FROM sch.plain WHERE time > current_timestamp - INTERVAL '1 hour'"); readsOld(tr) {
-		t.Fatalf("anchor without the column, tiered: %s", tr)
+	if tr := read("SELECT * FROM sch.plain WHERE time > current_timestamp - INTERVAL '1 hour'"); !readsOld(tr) {
+		t.Fatalf("pruned by a bare current_timestamp: %s", tr)
 	}
-	if tr := read("plain", "SELECT * FROM sch.plain WHERE time > now() - INTERVAL '1 hour'"); readsOld(tr) {
-		t.Fatalf("now(), tiered: %s", tr)
+	if tr := read("SELECT * FROM sch.plain WHERE time > now() - INTERVAL '1 hour'"); readsOld(tr) {
+		t.Fatalf("now() did not prune: %s", tr)
 	}
-	if tr := read("col", "SELECT * FROM sch.col WHERE time > current_timestamp - INTERVAL '1 hour'"); !readsOld(tr) {
-		t.Fatalf("anchor with the column, tiered, was pruned: %s", tr)
+}
+
+// ctAllIDs is the ids left in hot and cold storage.
+func ctAllIDs(t *testing.T, r *coldDeleteRig) []int {
+	t.Helper()
+	ids := append(ctIDs(t, r, "db/cpu"), ctIDsUnder(t, r, r.coldRoot)...)
+	sort.Ints(ids)
+	return ids
+}
+
+func ctIDsUnder(t *testing.T, r *coldDeleteRig, root string) []int {
+	t.Helper()
+	var keys []string
+	_ = filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() && strings.HasSuffix(p, ".parquet") && isParquet(p) {
+			keys = append(keys, sqlutil.QuoteStringLiteral(p))
+		}
+		return nil
+	})
+	if len(keys) == 0 {
+		return nil
+	}
+	return queryIDs(t, r, "SELECT id FROM "+sqlutil.ReadParquetList(keys, "union_by_name=true"))
+}
+
+// oneStatement is what one union_by_name statement over every file, hot and
+// cold, leaves.
+func oneStatement(t *testing.T, r *coldDeleteRig, where string) []int {
+	t.Helper()
+	var keys []string
+	for _, root := range []string{filepath.Join(r.root, "db"), r.coldRoot} {
+		_ = filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
+			if err == nil && !info.IsDir() && strings.HasSuffix(p, ".parquet") && isParquet(p) {
+				keys = append(keys, sqlutil.QuoteStringLiteral(p))
+			}
+			return nil
+		})
+	}
+	return queryIDs(t, r, fmt.Sprintf("SELECT id FROM %s AS cpu WHERE (%s) IS NOT TRUE", sqlutil.ReadParquetList(keys, "union_by_name=true"), where))
+}
+
+func coldWrite(t *testing.T, r *coldDeleteRig, key, sel string) {
+	t.Helper()
+	full := filepath.Join(r.coldRoot, key)
+	if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.db.DB().Exec(fmt.Sprintf("COPY (%s) TO '%s' (FORMAT PARQUET)", sel, full)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+var ctHotSchema = arrow.NewSchema([]arrow.Field{{Name: "id", Type: arrow.PrimitiveTypes.Int32}, {Name: "time", Type: &arrow.TimestampType{Unit: arrow.Microsecond}}, {Name: "host", Type: arrow.BinaryTypes.String}}, nil)
+
+const ctColdA = "SELECT 7 AS id, TIMESTAMP '2026-03-09 10:00:00' AS time, 'a' AS host, TIMESTAMPTZ '2000-01-01 00:00:00+00' AS current_timestamp"
+
+// P5: the column is only in a cold file; the next ingest makes the anchor
+// complete from the hot listing alone (it lacks the column). The DELETE
+// still reads the cold footer: the rows left are one statement's.
+func TestDeleteTimeKeywordColdOnlyColumnUnderACompleteAnchor(t *testing.T) {
+	fixedDeleteNow(t, ctNow)
+	r := windowRig(t)
+	coldWrite(t, r, "db/cpu/2026/03/09/10/cold_a.parquet", ctColdA)
+	writeCT(t, r, ctMixed[1:2])
+	reg := fieldschema.New(r.backend, r.db.DB(), fieldschema.Options{Enabled: true, LocalDir: t.TempDir()}, zerolog.Nop())
+	if err := reg.EnsureFile(context.Background(), "db", "cpu", ctHotSchema, nil, ctMixed[1].key); err != nil {
+		t.Fatal(err)
+	}
+	if _, complete, _ := reg.FreshFields(context.Background(), "db", "cpu"); !complete {
+		t.Fatal("fixture: the anchor should be complete (hot listing only)")
+	}
+	r.h.SetFieldSchema(reg)
+	where := "time < current_timestamp OR host = 'b'"
+	want := oneStatement(t, r, where)
+	code, out := r.delete(windowBody(where))
+	if got := ctAllIDs(t, r); code != 200 || fmt.Sprint(got) != fmt.Sprint(want) || fmt.Sprint(want) != "[4 7]" {
+		t.Fatalf("%d %q left %v, one statement leaves %v", code, out.Error, got, want)
+	}
+}
+
+// P5b: the same anchor built by bootstrap (an upgrade, or POST
+// …/schema/rebuild), which lists the hot tier only.
+func TestDeleteTimeKeywordColdOnlyColumnUnderABootstrappedAnchor(t *testing.T) {
+	fixedDeleteNow(t, ctNow)
+	r := windowRig(t)
+	coldWrite(t, r, "db/cpu/2026/03/09/10/cold_a.parquet", ctColdA)
+	writeCT(t, r, ctMixed[1:])
+	reg := fieldschema.New(r.backend, r.db.DB(), fieldschema.Options{Enabled: true, Bootstrap: true, LocalDir: t.TempDir()}, zerolog.Nop())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reg.Start(ctx)
+	defer reg.Stop()
+	reg.Rebuild("db", "cpu")
+	complete := false
+	for i := 0; i < 200 && !complete; i++ {
+		time.Sleep(25 * time.Millisecond)
+		_, complete, _ = reg.FreshFields(context.Background(), "db", "cpu")
+	}
+	if !complete {
+		t.Fatal("fixture: the bootstrapped anchor should be complete")
+	}
+	r.h.SetFieldSchema(reg)
+	where := "time < current_timestamp OR host = 'b'"
+	want := oneStatement(t, r, where)
+	code, out := r.delete(windowBody(where))
+	if got := ctAllIDs(t, r); code != 200 || fmt.Sprint(got) != fmt.Sprint(want) || fmt.Sprint(want) != "[4 7]" {
+		t.Fatalf("%d %q left %v, one statement leaves %v", code, out.Error, got, want)
+	}
+}
+
+// P2: a local-storage cluster. The anchor is complete from this node's own
+// file; files pulled from a peer, one with the column, never pass through
+// this node's registry. The rows left are one statement's.
+func TestDeleteTimeKeywordPeerPulledFileUnderACompleteAnchor(t *testing.T) {
+	fixedDeleteNow(t, ctNow)
+	for _, where := range []string{"time < current_timestamp OR host = 'b'", "current_timestamp IS NULL"} {
+		r := windowRig(t)
+		writeCT(t, r, ctMixed[1:2])
+		reg := fieldschema.New(r.backend, r.db.DB(), fieldschema.Options{Enabled: true, LocalDir: t.TempDir()}, zerolog.Nop())
+		if err := reg.EnsureFile(context.Background(), "db", "cpu", ctHotSchema, nil, ctMixed[1].key); err != nil {
+			t.Fatal(err)
+		}
+		writeCT(t, r, []ctFile{ctMixed[0], ctMixed[2]}) // pulled from a peer
+		if _, complete, _ := reg.FreshFields(context.Background(), "db", "cpu"); !complete {
+			t.Fatal("fixture: the anchor should be complete")
+		}
+		r.h.SetFieldSchema(reg)
+		want := oneStatement(t, r, where)
+		code, out := r.delete(windowBody(where))
+		if got := ctAllIDs(t, r); code != 200 || fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Errorf("%s: %d %q left %v, one statement leaves %v", where, code, out.Error, got, want)
+		}
 	}
 }

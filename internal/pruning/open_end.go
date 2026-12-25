@@ -308,20 +308,3 @@ func hasCompleteSchemaAnchor(ctx context.Context) bool {
 	v, _ := ctx.Value(schemaAnchorKey{}).(bool)
 	return v
 }
-
-// currentTimestampAsNowKey marks a context whose read carries the
-// measurement's complete schema anchor, which has no column named
-// current_timestamp: no file has one, so a bare current_timestamp is the
-// time, and the time-range scan may read it as now() (boundClock).
-type currentTimestampAsNowKey struct{}
-
-// WithCurrentTimestampAsNow marks ctx as described for
-// currentTimestampAsNowKey.
-func WithCurrentTimestampAsNow(ctx context.Context) context.Context {
-	return context.WithValue(ctx, currentTimestampAsNowKey{}, true)
-}
-
-func readsCurrentTimestamp(ctx context.Context) bool {
-	v, _ := ctx.Value(currentTimestampAsNowKey{}).(bool)
-	return v
-}

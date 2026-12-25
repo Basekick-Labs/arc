@@ -77,10 +77,7 @@ func (p *PartitionPruner) CacheEpochCtx(ctx context.Context, sql string) string 
 	if !relativeTimeWord.MatchString(sql) {
 		return strconv.FormatInt(p.liveEpoch(), 10)
 	}
-	// A bare current_timestamp is read as now() here, column or not: the
-	// pruning this keys may have read it so (WithCurrentTimestampAsNow), and
-	// a key that moves when it need not costs only a recompute.
-	return p.epochFor(extractTimeRangeAt(sql, nowFor(ctx), true))
+	return p.epochFor(ExtractTimeRangeAt(sql, nowFor(ctx)))
 }
 
 // epochFor is CacheEpoch for an already extracted range: the first and the

@@ -1539,45 +1539,6 @@ func (h *QueryHandler) SetEmptyRangeAnchorScan(enabled bool) {
 	h.emptyRangeAnchor = enabled
 }
 
-// currentTimestampIsNow reports whether a bare current_timestamp in a read of
-// database/measurement is the time: the read lists the measurement's anchor
-// first, the anchor is complete (pending-aware), and it has no column of that
-// name, so no file has one. Without the anchor in memory (nil folds) it is
-// not known.
-func (h *QueryHandler) currentTimestampIsNow(database, measurement string) bool {
-	if h.fieldSchema == nil || !h.fieldSchema.IsComplete(database, measurement) {
-		return false
-	}
-	folds := h.fieldSchema.KnownColumnFolds(database, measurement)
-	return folds != nil && folds["current_timestamp"] == ""
-}
-
-// withCurrentTimestampAsNow lets the pruner read a bare current_timestamp as
-// now() for this read (pruning.boundClock) when currentTimestampIsNow, and
-// records the measurement with the transform, whose cached SQL goes stale
-// once that stops holding (the column appears): its partition list was
-// pruned by the time.
-func (h *QueryHandler) withCurrentTimestampAsNow(ctx context.Context, anchor, database, measurement string) context.Context {
-	if anchor == "" || !h.currentTimestampIsNow(database, measurement) {
-		return ctx
-	}
-	if f, ok := ctx.Value(storagePathCtxKey{}).(*storagePathFailure); ok {
-		f.ctNow = append(f.ctNow, [2]string{database, measurement})
-	}
-	return pruning.WithCurrentTimestampAsNow(ctx)
-}
-
-// lostCurrentTimestampAsNow reports a measurement a transform pruned with a
-// bare current_timestamp read as now() for which that no longer holds.
-func (h *QueryHandler) lostCurrentTimestampAsNow(refs [][2]string) bool {
-	for _, r := range refs {
-		if !h.currentTimestampIsNow(r[0], r[1]) {
-			return true
-		}
-	}
-	return false
-}
-
 // pruneWithAnchor runs partition pruning for one table reference. When the
 // empty-range shortcut is on and the measurement's anchor is complete, the
 // pruner is asked for a proof; a proven-empty range is answered by the
@@ -1590,7 +1551,6 @@ func (h *QueryHandler) pruneWithAnchor(ctx context.Context, path, originalSQL, k
 	if anchor != "" && h.fieldSchema != nil && h.fieldSchema.IsComplete(database, measurement) {
 		ctx = pruning.WithCompleteSchemaAnchor(ctx)
 	}
-	ctx = h.withCurrentTimestampAsNow(ctx, anchor, database, measurement)
 	if h.emptyRangeAnchor && anchor != "" && h.fieldSchema.IsComplete(database, measurement) {
 		optimized, was, empty := h.pruner.OptimizeTablePathVerdict(ctx, path, originalSQL)
 		if empty {
@@ -4201,11 +4161,8 @@ func (h *QueryHandler) getTransformedSQLWithRefs(ctx context.Context, sql, heade
 		}
 		pruner := h.pruner
 		coldOnly := pathFailure.coldOnly
-		ctNow := pathFailure.ctNow
 		h.queryCache.SetWithMetadataCheck(cacheKey, transformed, encodeStoragePathReferences(refs),
-			func() bool {
-				return !pruner.StampsCurrent(stamps) || h.gainedHotTier(coldOnly) || h.lostCurrentTimestampAsNow(ctNow)
-			})
+			func() bool { return !pruner.StampsCurrent(stamps) || h.gainedHotTier(coldOnly) })
 	}
 	return transformed, false, refs, nil
 }
@@ -4559,9 +4516,6 @@ type storagePathFailure struct {
 	// before that lookup (#1765). The cached SQL goes stale once a version
 	// moves.
 	coldOnly []coldOnlyRef
-	// ctNow: measurements this transform pruned with a bare
-	// current_timestamp read as now() (withCurrentTimestampAsNow).
-	ctNow [][2]string
 }
 
 // errColdTierUnavailable refuses a read that needs the cold tier on a node
@@ -5279,9 +5233,6 @@ func (h *QueryHandler) buildMultiTierReadParquet(ctx context.Context, database, 
 		return readParquetExpr(keyword, h.anchorFor(ctx, database, measurement), []string{h.getStoragePath(ctx, database, measurement)}, options)
 	}
 
-	// Read here, before the range: the tiers are pruned by it too.
-	anchor := h.anchorFor(ctx, database, measurement)
-	ctx = h.withCurrentTimestampAsNow(ctx, anchor, database, measurement)
 	timeRange := h.pruner.ExtractTimeRangeCtx(ctx, originalSQL)
 	// A cluster node whose rows hold no cold row for this measurement still
 	// reads the cold tier when the trusted cold mark says the range may hold
@@ -5488,6 +5439,7 @@ func (h *QueryHandler) buildMultiTierReadParquet(ctx context.Context, database, 
 		return h.noTierRead(ctx, database, measurement, keyword, options, hotWasSource)
 	}
 
+	anchor := h.anchorFor(ctx, database, measurement)
 	if len(paths) == 1 {
 		// Single tier - use standard read_parquet
 		h.logger.Debug().

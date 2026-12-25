@@ -84,6 +84,21 @@ func DuckDBTypeName(t arrow.DataType) string {
 		return "TIMESTAMP"
 	case arrow.DATE32, arrow.DATE64:
 		return "DATE"
+	case arrow.BINARY, arrow.LARGE_BINARY:
+		return "BLOB"
+	case arrow.DECIMAL128, arrow.DECIMAL256:
+		d := t.(arrow.DecimalType)
+		return fmt.Sprintf("DECIMAL(%d,%d)", d.GetPrecision(), d.GetScale())
+	}
+	return t.String()
+}
+
+// EngineTypeName is the type DuckDB gives a Parquet column holding t, for SQL
+// that casts to it (a DELETE's time-keyword column, pr-ct): DuckDBTypeName,
+// with TIME and the unsigned integers as DuckDB names them. DuckDBTypeName
+// keeps its Arrow fallback for those, which the schema API shows.
+func EngineTypeName(t arrow.DataType) string {
+	switch t.ID() {
 	case arrow.TIME32, arrow.TIME64:
 		return "TIME"
 	case arrow.UINT8:
@@ -94,11 +109,6 @@ func DuckDBTypeName(t arrow.DataType) string {
 		return "UINTEGER"
 	case arrow.UINT64:
 		return "UBIGINT"
-	case arrow.BINARY, arrow.LARGE_BINARY:
-		return "BLOB"
-	case arrow.DECIMAL128, arrow.DECIMAL256:
-		d := t.(arrow.DecimalType)
-		return fmt.Sprintf("DECIMAL(%d,%d)", d.GetPrecision(), d.GetScale())
 	}
-	return t.String()
+	return DuckDBTypeName(t)
 }

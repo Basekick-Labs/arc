@@ -193,7 +193,8 @@ func ctDelete(t *testing.T, files []ctFile, where string, m ctMode, setup func(r
 	want := ctOracle(t, r, files, where)
 	var events []string
 	if m.takeover {
-		r.h.SetCoordinator(&recordingCoordinator{active: true, events: &events})
+		// The cluster's flag on: every node replays a column record.
+		r.h.SetCoordinator(&ctGateCoordinator{recordingCoordinator: recordingCoordinator{active: true, events: &events}})
 	}
 	if setup != nil {
 		setup(r)
@@ -461,16 +462,16 @@ func TestDeleteTimeKeywordRefusals(t *testing.T) {
 		t.Fatalf("bad footer: %d %+v", code, out)
 	}
 	untouched(r)
-	// The same file under a complete anchor, outside the DELETE's range, is
-	// not read; inside it, it refuses.
+	// The same under a complete anchor: the anchor never proves a column
+	// absent, so every footer is still read.
 	r = windowRig(t)
 	writeCT(t, r, ctMixed)
 	corrupt(t, r.root, "db/cpu/2020/01/01/00/cpu_bad.parquet")
-	r.h.SetFieldSchema(&fakeFieldSchema{complete: true, fields: []fieldschema.Field{{Name: "current_timestamp", Type: "TIMESTAMP WITH TIME ZONE"}}})
-	// (The anchor lists the column: id 2, at 2100, is the one row before it.)
-	if code, out := r.delete(windowBody("time >= '2026-03-10 12:00:00' AND time < current_timestamp")); code != 200 || out.DeletedCount != 1 {
-		t.Fatalf("complete anchor, file outside the range: %d %+v", code, out)
+	r.h.SetFieldSchema(&fakeFieldSchema{complete: true, fields: []fieldschema.Field{{Name: "time", Type: "TIMESTAMP"}}})
+	if code, out := r.delete(windowBody("time >= '2026-03-10 12:00:00' AND time < current_timestamp")); code != 503 {
+		t.Fatalf("complete anchor, corrupt file outside the range: %d %+v", code, out)
 	}
+	untouched(r)
 	// An anchor that cannot be read.
 	r = windowRig(t)
 	writeCT(t, r, ctMixed)
@@ -716,7 +717,7 @@ func TestDeleteTimeKeywordDryRunPreviewsTheDelete(t *testing.T) {
 			deleteScanChunk = chunk
 			writeCT(t, r, ctMixed)
 			var events []string
-			r.h.SetCoordinator(&recordingCoordinator{active: true, events: &events})
+			r.h.SetCoordinator(&ctGateCoordinator{recordingCoordinator: recordingCoordinator{active: true, events: &events}})
 			r.h.SetFlusher(&recordingFlusher{events: &events})
 			code, dry := r.delete(strings.Replace(windowBody(where), `"confirm":true`, `"dry_run":true`, 1))
 			if len(events) != 0 {

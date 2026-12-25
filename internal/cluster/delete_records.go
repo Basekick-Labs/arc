@@ -150,12 +150,16 @@ func (c *Coordinator) DeleteRecordsActive() bool {
 	return fsm != nil && fsm.StreamClaimsEnabled()
 }
 
-// DeleteKeywordColumnBlockers names the nodes that cannot apply a DELETE
-// record holding a time-keyword column spelling (pr-ct): those whose last join
-// did not advertise raft.CapabilityDeleteKeywordColumns, an older build or one
-// rolled back to it, and voters the FSM has no record of. Such a node would
-// read the spelling as unbindable on a file without the column and skip the
-// record there, so replicas would keep rows the others deleted.
+// ErrDeleteKeywordColumnsNotEnabled: the flag is not on yet.
+var ErrDeleteKeywordColumnsNotEnabled = errors.New("DELETE records with time-keyword columns are not enabled yet: every node must run a release that supports them")
+
+// DeleteKeywordColumnBlockers is empty once a DELETE record holding a
+// time-keyword column spelling (pr-ct) may be written: the cluster's one-way
+// flag is on (raft/delete_keyword_columns.go), so every node replays it and
+// no node without that rule can join. Before, it names what holds the flag
+// back: nodes whose last join did not advertise the capability (an older
+// build, or one rolled back to it), voters the FSM has no record of, or the
+// enable pass not having run yet.
 func (c *Coordinator) DeleteKeywordColumnBlockers() []string {
 	if c == nil || c.raftNode == nil {
 		return []string{"raft unavailable"}
@@ -164,8 +168,13 @@ func (c *Coordinator) DeleteKeywordColumnBlockers() []string {
 	if fsm == nil {
 		return []string{"raft unavailable"}
 	}
-	_, blockers := capabilityCandidates(fsm.GetAllNodes(), c.raftNode.ConfigurationServerIDs, raft.CapabilityDeleteKeywordColumns)
-	return blockers
+	if fsm.DeleteKeywordColumnsEnabled() {
+		return nil
+	}
+	if _, blockers := capabilityCandidates(fsm.GetAllNodes(), c.raftNode.ConfigurationServerIDs, raft.CapabilityDeleteKeywordColumns); len(blockers) > 0 {
+		return blockers
+	}
+	return []string{"(the cluster has not enabled it yet; retry shortly)"}
 }
 
 // RecordDelete records a row DELETE (where "" = every row; measurement "" =

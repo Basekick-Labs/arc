@@ -558,8 +558,15 @@ func (h *DeleteHandler) handleDelete(c *fiber.Ctx) error {
 
 	// A bare time keyword is a column or the time depending on the
 	// measurement's columns (delete_time_keywords.go): decided below, once,
-	// after the flushes.
+	// after the flushes, from every file's footer. Files the DELETE could not
+	// read could hold the column, so allow_unreachable cannot run with one.
 	keywords := timeKeywordNames(req.Where)
+	if len(keywords) > 0 && req.AllowUnreachable {
+		return c.Status(fiber.StatusBadRequest).JSON(DeleteResponse{
+			Success: false,
+			Error:   "Delete rejected: allow_unreachable cannot be used with a bare " + strings.Join(sortedKeys(keywords), ", ") + ", which means a column of that name if any file of the measurement has one and the time otherwise; files left unread could decide it; " + timeKeywordHint + ", or run it without allow_unreachable",
+		})
+	}
 
 	h.logger.Info().
 		Str("database", req.Database).
@@ -602,15 +609,7 @@ func (h *DeleteHandler) handleDelete(c *fiber.Ctx) error {
 	// a file it lists that is not here yet (a compaction output on its way)
 	// is waited for.
 	if rec != nil {
-		waitWhere := scan.whereForWindow(where)
-		if len(keywords) > 0 {
-			// Not decided yet: the keyword read as the time, as it is in the
-			// common case (a complete anchor without the column), so the wait
-			// covers the WHERE's range and not the whole measurement. Decided
-			// a column, the wait after the record covers the wider range.
-			waitWhere = applyTimeKeywords(req.Where, nil, scan.windowNow, true)
-		}
-		if unreachable, err = h.waitLocalFiles(ctx, rec, req.Database, req.Measurement, req.AllowUnreachable, h.windowFor(req.Database, req.Measurement, waitWhere, scan.nowForWindow()), scan.track); err != nil {
+		if unreachable, err = h.waitLocalFiles(ctx, rec, req.Database, req.Measurement, req.AllowUnreachable, h.windowFor(req.Database, req.Measurement, scan.whereForWindow(where), scan.nowForWindow()), scan.track); err != nil {
 			return respondDeleteUnavailable(c, DeleteResponse{Error: "Delete rejected: " + err.Error() + "; retry, or set allow_unreachable=true to skip them", UnreachableFiles: unreachable})
 		}
 	}
@@ -623,15 +622,9 @@ func (h *DeleteHandler) handleDelete(c *fiber.Ctx) error {
 		if now.IsZero() {
 			now = deleteNow().UTC()
 		}
-		verdicts, err := h.decideTimeKeywords(ctx, req.Database, req.Measurement, keywords, h.windowFor(req.Database, req.Measurement, req.Where, now), req.AllowUnreachable)
+		verdicts, err := h.decideTimeKeywords(ctx, req.Database, req.Measurement, keywords)
 		if errors.Is(err, errTimeKeywordType) {
 			return c.Status(fiber.StatusBadRequest).JSON(DeleteResponse{Success: false, Error: "Delete rejected: " + err.Error() + "; " + timeKeywordHint})
-		}
-		if errors.Is(err, errTimeKeywordUnreachable) {
-			return c.Status(fiber.StatusBadRequest).JSON(DeleteResponse{
-				Success: false,
-				Error:   "Delete rejected: allow_unreachable cannot be used with a bare " + strings.Join(sortedKeys(keywords), ", ") + " here: it means a column of that name if any file of the measurement has one and the time otherwise, the field schema anchor cannot settle it, and files left unread could; " + timeKeywordHint + ", or run it without allow_unreachable",
-			})
 		}
 		if err != nil {
 			return respondDeleteUnavailable(c, DeleteResponse{Error: "Delete rejected: " + strings.Join(sortedKeys(keywords), ", ") + " means a column of that name if any file of the measurement has one, and the time otherwise, and that could not be decided (" + err.Error() + "); retry, or " + timeKeywordHint})

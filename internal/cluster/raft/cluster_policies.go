@@ -173,6 +173,9 @@ var policyKindFlags = map[string]policyKindFlagSpec{
 	// Not adopted: see node_local_tokens.go.
 	PolicyKindNodeLocalTokens: {func(f *ClusterFSM) *bool { return &f.nodeLocalTokensEnabled },
 		"node-local token names", "Cluster node-local token names enabled"},
+	// Not adopted: see delete_keyword_columns.go.
+	PolicyKindDeleteKeywordColumns: {func(f *ClusterFSM) *bool { return &f.deleteKeywordColumnsEnabled },
+		"DELETE records with time-keyword columns", "DELETE records with time-keyword columns enabled"},
 }
 
 // policyKindFlag returns the field holding kind's own flag, or nil for a kind
@@ -294,6 +297,8 @@ type clusterPoliciesState struct {
 	// Node-local token names (#1992). Written only once their flag is on.
 	NodeLocalTokensEnabled bool                        `json:"node_local_tokens_enabled,omitempty"`
 	NodeLocalTokens        map[string][]NodeLocalToken `json:"node_local_tokens,omitempty"`
+	// DELETE records with time-keyword columns (pr-ct).
+	DeleteKeywordColumnsEnabled bool `json:"delete_keyword_columns_enabled,omitempty"`
 }
 
 // EnableClusterPoliciesPayload turns the flag on; see
@@ -671,6 +676,7 @@ func (f *ClusterFSM) snapshotClusterPoliciesLocked() *clusterPoliciesState {
 	f.snapshotGovernanceLocked(st)
 	f.snapshotDatabasesLocked(st)
 	f.snapshotNodeLocalTokensLocked(st)
+	f.snapshotDeleteKeywordColumnsLocked(st)
 	return st
 }
 
@@ -696,6 +702,7 @@ func (f *ClusterFSM) restoreClusterPoliciesLocked(st *clusterPoliciesState) {
 	f.restoreGovernanceLocked(st)
 	f.restoreDatabasesLocked(st)
 	f.restoreNodeLocalTokensLocked(st)
+	f.restoreDeleteKeywordColumnsLocked(st)
 	if st == nil {
 		return
 	}

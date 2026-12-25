@@ -84,32 +84,18 @@ func TestFreshFields(t *testing.T) {
 	}
 }
 
-// IsComplete is pending-aware, as FreshFields is: the query path's
-// current_timestamp pruning reads it.
-func TestIsCompleteWithPendingColumns(t *testing.T) {
-	ctx := context.Background()
-	r, b, _ := newTestRegistry(t, Options{})
-	data, _ := EncodeAnchorComplete(fields("time", tTsTZ), true)
-	_ = b.Write(ctx, AnchorKey("db", "cpu"), data)
-	if _, _, err := r.FreshFields(ctx, "db", "cpu"); err != nil || !r.IsComplete("db", "cpu") {
-		t.Fatalf("complete: %v %v", r.IsComplete("db", "cpu"), err)
-	}
-	e := r.entry("db", "cpu")
-	e.mu.Lock()
-	e.pending = fields("current_timestamp", tTsTZ)
-	e.mu.Unlock()
-	if r.IsComplete("db", "cpu") {
-		t.Fatal("complete with a column waiting to be published")
-	}
-}
-
-func TestDuckDBTypeNameTimeAndUnsigned(t *testing.T) {
+func TestEngineTypeNameTimeAndUnsigned(t *testing.T) {
 	for typ, want := range map[arrow.DataType]string{
 		arrow.FixedWidthTypes.Time64us: "TIME", arrow.FixedWidthTypes.Time32ms: "TIME",
 		arrow.PrimitiveTypes.Uint64: "UBIGINT", arrow.PrimitiveTypes.Uint8: "UTINYINT",
+		arrow.PrimitiveTypes.Int64: "BIGINT",
 	} {
-		if got := DuckDBTypeName(typ); got != want {
+		if got := EngineTypeName(typ); got != want {
 			t.Errorf("%v = %q, want %q", typ, got, want)
 		}
+	}
+	// The schema API's rendering is unchanged.
+	if got := DuckDBTypeName(arrow.FixedWidthTypes.Time64us); got != "time64[us]" {
+		t.Errorf("DuckDBTypeName(time64[us]) = %q", got)
 	}
 }

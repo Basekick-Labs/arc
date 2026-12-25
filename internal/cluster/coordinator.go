@@ -223,6 +223,9 @@ type Coordinator struct {
 	nodeLocalTokensGate clusterPoliciesGate
 	nodeLocalTokens     nodeLocalTokensState
 	databaseRegistry    databaseRegistryState
+	// deleteKeywordColumnsGate: DELETE records with time-keyword columns
+	// (pr-ct).
+	deleteKeywordColumnsGate clusterPoliciesGate
 	// adoptMu serializes adoption passes: the loop's and an admin's nudge.
 	adoptMu         sync.Mutex
 	policyListersMu sync.Mutex

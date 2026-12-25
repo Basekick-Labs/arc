@@ -21,11 +21,8 @@ func TestExtractTimeRangeCapitalisedUnits(t *testing.T) {
 		{"time >= now() - INTERVAL 5 MINUTES", now.Add(-5 * time.Minute)},
 		{"time >= now() - INTERVAL '2 WEEKS'", now.AddDate(0, 0, -14)},
 		{"time >= now() - INTERVAL 1 MONTHS", time.Date(2026, 2, 28, 10, 30, 0, 123456000, time.UTC)},
-		// A bare current_timestamp bounds only where no column can have
-		// that name (pr-ct, boundClock): read as such here.
-		{"time >= CURRENT_TIMESTAMP - INTERVAL 1 DAYS", now.AddDate(0, 0, -1)},
 	} {
-		tr := extractTimeRangeAt("SELECT * FROM cpu WHERE "+c.where, now, true)
+		tr := ExtractTimeRangeAt("SELECT * FROM cpu WHERE "+c.where, now)
 		if tr == nil || !tr.Start.Equal(c.want) {
 			t.Errorf("%s: range %v, want start %s", c.where, tr, c.want)
 		}
@@ -35,6 +32,8 @@ func TestExtractTimeRangeCapitalisedUnits(t *testing.T) {
 	for _, where := range []string{
 		"time >= now() - INTERVAL '2 weeK'",
 		"time >= now() - INTERVAL '2 ſeconds'",
+		// A bare current_timestamp may name a column (pr-ct): never a bound.
+		"time >= CURRENT_TIMESTAMP - INTERVAL 1 DAYS",
 	} {
 		if tr := ExtractTimeRangeAt("SELECT * FROM cpu WHERE "+where, now); tr != nil {
 			t.Errorf("%s: range %v, want none", where, tr)
