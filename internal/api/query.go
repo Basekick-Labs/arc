@@ -4067,6 +4067,13 @@ func (h *QueryHandler) queryTransformCacheKey(ctx context.Context, sql, headerDB
 // If headerDB is non-empty, uses the optimized path with that database for all tables.
 // Returns the transformed SQL and whether it was a cache hit.
 func (h *QueryHandler) getTransformedSQLWithRefs(ctx context.Context, sql, headerDB string) (string, bool, []TableReference, error) {
+	// One instant for the cache key and the list, for a caller that pinned
+	// none (estimate, queryMeasurement, the Flight SQL schema route, the
+	// fresh-flush dry run, the bench). Two clock reads could store an entry
+	// keyed to an hour its list starts after, which a pinned request then hits.
+	if _, ok := pruning.QueryNow(ctx); !ok {
+		ctx = pruning.WithQueryNow(ctx, h.requestNow())
+	}
 	// Fast path: queries already using read_parquet don't need transformation
 	sqlLower := strings.ToLower(sql)
 	if strings.Contains(sqlLower, "read_parquet") {

@@ -30,7 +30,7 @@ var rtBoundaries = []time.Time{
 	rtPin.Add(-time.Hour),    // now() - INTERVAL '1 hour'
 	rtPin.AddDate(0, 0, -30), // now() - INTERVAL 30 DAY
 	rtPin,                    // now()
-	rtPin.AddDate(0, 0, -2),  // current_timestamp - INTERVAL '2 days'
+	rtPin.AddDate(0, 0, -2),  // now() - INTERVAL '2 days'
 	time.Date(2026, 2, 28, 10, 30, 0, 123456000, time.UTC), // now() - INTERVAL '1 month'
 }
 
@@ -113,7 +113,7 @@ var rtPredicates = []struct {
 	{"time > now() - INTERVAL '1 hour'", func(r time.Time) bool { return r.After(rtPin.Add(-time.Hour)) }},
 	{"time >= now() - INTERVAL 30 DAY", func(r time.Time) bool { return !r.Before(rtPin.AddDate(0, 0, -30)) }},
 	{"time <= now()", func(r time.Time) bool { return !r.After(rtPin) }},
-	{"time >= current_timestamp - INTERVAL '2 days'", func(r time.Time) bool { return !r.Before(rtPin.AddDate(0, 0, -2)) }},
+	{"time >= now() - INTERVAL '2 days'", func(r time.Time) bool { return !r.Before(rtPin.AddDate(0, 0, -2)) }},
 	{"time >= now() - INTERVAL '1 month'", func(r time.Time) bool {
 		return !r.Before(time.Date(2026, 2, 28, 10, 30, 0, 123456000, time.UTC))
 	}},
@@ -209,7 +209,7 @@ func TestRelativeTimeShadowOutcomes(t *testing.T) {
 		oracle, want string
 	}{
 		{f.converted(q), metrics.ShadowMatch},
-		{strings.Replace(f.converted(q), " GROUP BY", " AND current_timestamp > TIMESTAMPTZ '2000-01-01 00:00:00+00' GROUP BY", 1), metrics.ShadowSkippedHost},
+		{strings.Replace(f.converted(q), " GROUP BY", " AND now() > TIMESTAMPTZ '2000-01-01 00:00:00+00' GROUP BY", 1), metrics.ShadowSkippedHost},
 	} {
 		deps := f.deps
 		deps.ConvertedSQL = f.converted(q)
@@ -343,7 +343,7 @@ func TestRelativeTimeErrorAgreementNeedsThePin(t *testing.T) {
 	engineErr := errors.New("arcx: Invalid Input Error: boom")
 	for _, c := range []struct{ oracle, want string }{
 		{raising, metrics.ShadowErrorAgree},
-		{raising + " AND current_timestamp > TIMESTAMPTZ '2000-01-01 00:00:00+00'", metrics.ShadowError},
+		{raising + " AND now() > TIMESTAMPTZ '2000-01-01 00:00:00+00'", metrics.ShadowError},
 	} {
 		rec := &shadowRecorder{}
 		sd := deps
@@ -352,6 +352,51 @@ func TestRelativeTimeErrorAgreementNeedsThePin(t *testing.T) {
 		sd.shadowEngineError(ctx, d, plan.sql, engineErr, "arcx shadow: engine ERROR")
 		if len(rec.got) != 1 || rec.got[0] != c.want {
 			t.Errorf("oracle %s: outcomes %v, want [%s]", c.oracle, rec.got, c.want)
+		}
+	}
+}
+
+// A bare current_timestamp is never routed: DuckDB binds a column of that
+// name before the function, so over files that carry a TIMESTAMPTZ
+// "current_timestamp" column, `time > current_timestamp` compares with the
+// column. Read as now(), arcx would answer at the pin, and an oracle pinned
+// the same way could not see it (deep review, rt-1a).
+func TestRelativeTimeCurrentTimestampColumnIsNotRouted(t *testing.T) {
+	f := newRTFixture(t)
+	db := f.deps.DB.(*sql.DB)
+	base := strings.TrimSuffix(f.glob, "prod/cpu/**/*.parquet")
+	dir := filepath.Join(base, "prod", "shadowed", "2026", "03", "31", "10")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "f.parquet")
+	if _, err := db.Exec("COPY (SELECT TIMESTAMPTZ '2026-03-31 10:00:00+00' + to_seconds(r) AS time, " +
+		"TIMESTAMPTZ '2026-03-31 10:00:00+00' + to_seconds(r) - INTERVAL '1 hour' AS current_timestamp " +
+		"FROM range(2) t(r)) TO '" + file + "' (FORMAT parquet)"); err != nil {
+		t.Fatal(err)
+	}
+	// DuckDB reads the column: both rows are later than it, none later than now().
+	var n int
+	if err := db.QueryRow("SELECT count(*) FROM read_parquet('" + file + "') WHERE time > current_timestamp").Scan(&n); err != nil || n != 2 {
+		t.Fatalf("DuckDB must bind the column: count %d, %v", n, err)
+	}
+	for _, q := range []string{
+		"SELECT time FROM shadowed WHERE time > current_timestamp",
+		"SELECT time FROM shadowed WHERE time > current_timestamp - INTERVAL '1 hour'",
+		"SELECT count(*) FROM shadowed WHERE time >= current_timestamp",
+		"SELECT host, count(*) FROM shadowed WHERE time > current_timestamp GROUP BY host",
+		"SELECT date_trunc('hour', time), count(*) FROM shadowed WHERE time > current_timestamp GROUP BY 1",
+	} {
+		deps := f.deps
+		deps.ConvertedSQL = strings.Replace(q, "FROM shadowed", "FROM read_parquet("+quotePath(file)+", hive_partitioning=false)", 1)
+		d := Decide(q, "prod", deps)
+		if d.Eligible {
+			if _, ok := deps.planEngine(context.Background(), d); ok {
+				t.Errorf("%s: planned (literals %q); a current_timestamp column would be read as now()", q, d.NowLits)
+			}
+		}
+		if got, _ := CensusClassifyAt(q, "prod", rtPin); got == "eligible" {
+			t.Errorf("%s: the census counts it eligible", q)
 		}
 	}
 }

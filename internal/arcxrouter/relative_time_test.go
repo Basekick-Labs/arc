@@ -28,8 +28,8 @@ func TestRelativeTimeGrammarAccepts(t *testing.T) {
 		{rtNow, "time <= now()", []string{"2026-03-31T10:30:00.123456Z"}},
 		{rtNow, "time = now()", []string{"2026-03-31T10:30:00.123456Z"}},
 		{rtNow, "time < NOW ( )", []string{"2026-03-31T10:30:00.123456Z"}},
-		{rtNow, "time >= current_timestamp - INTERVAL '2 days'", []string{"2026-03-29T10:30:00.123456Z"}},
-		{rtNow, "TIME >= Current_Timestamp - interval '2 Days'", []string{"2026-03-29T10:30:00.123456Z"}},
+		{rtNow, "time >= now() - INTERVAL '2 days'", []string{"2026-03-29T10:30:00.123456Z"}},
+		{rtNow, "TIME >= NoW() - interval '2 Days'", []string{"2026-03-29T10:30:00.123456Z"}},
 		// All-caps plurals: the pruner read none of these before rt-1a.
 		{rtNow, "time >= now() - INTERVAL 30 DAYS", []string{"2026-03-01T10:30:00.123456Z"}},
 		{rtNow, "time >= now() - INTERVAL '2 HOURS'", []string{"2026-03-31T08:30:00.123456Z"}},
@@ -71,7 +71,13 @@ func TestRelativeTimeGrammarAccepts(t *testing.T) {
 
 func TestRelativeTimeGrammarRejects(t *testing.T) {
 	for _, pred := range []string{
-		"time > current_timestamp() - INTERVAL '1 hour'", // a DuckDB Catalog Error
+		// current_timestamp is not routed: DuckDB binds a column of that name
+		// before the function. current_timestamp() is a DuckDB Catalog Error.
+		"time > current_timestamp",
+		"time >= current_timestamp - INTERVAL '2 days'",
+		"TIME >= Current_Timestamp - interval '2 Days'",
+		"time BETWEEN now() - INTERVAL '1 day' AND current_timestamp",
+		"time > current_timestamp() - INTERVAL '1 hour'",
 		"time > current_timestamp()",
 		"time > now() - INTERVAL '1h'",
 		"time > now() - INTERVAL '1 day 2 hours'",
@@ -204,7 +210,7 @@ func TestRelativeTimeLiteralEqualsDuckDB(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, fn := range []string{"now()", "current_timestamp"} {
+		for _, fn := range []string{"now()", "NOW ( )"} {
 			q := "SELECT time FROM cpu WHERE time >= " + fn + " " + c.expr
 			m, ok := eligibleShapeAt(q, pin)
 			if !ok || len(m.nowLits) != 1 {
@@ -226,14 +232,16 @@ func TestPinOracleNow(t *testing.T) {
 		n        int
 	}{
 		{"SELECT * FROM t WHERE time > now() - INTERVAL '1 hour'", "SELECT * FROM t WHERE time > " + p + " - INTERVAL '1 hour'", 1},
-		{"SELECT * FROM t WHERE time > NOW ( ) AND time < Current_Timestamp", "SELECT * FROM t WHERE time > " + p + " AND time < " + p, 2},
+		{"SELECT * FROM t WHERE time > NOW ( ) AND time < now()", "SELECT * FROM t WHERE time > " + p + " AND time < " + p, 2},
+		// Never current_timestamp: it may be a column (DuckDB binds one first).
+		{"SELECT * FROM t WHERE time > now() AND x < Current_Timestamp", "SELECT * FROM t WHERE time > " + p + " AND x < Current_Timestamp", 1},
 		{"SELECT 'now()', \"now()\", now_col, my_now(), x.now(), a$now() FROM t", "SELECT 'now()', \"now()\", now_col, my_now(), x.now(), a$now() FROM t", 0},
-		{"SELECT * FROM t WHERE s = 'it''s now() and current_timestamp' AND time > now()", "SELECT * FROM t WHERE s = 'it''s now() and current_timestamp' AND time > " + p, 1},
-		{"SELECT * FROM t -- now()\nWHERE time > now() /* current_timestamp */", "SELECT * FROM t -- now()\nWHERE time > " + p + " /* current_timestamp */", 1},
+		{"SELECT * FROM t WHERE s = 'it''s now()' AND time > now()", "SELECT * FROM t WHERE s = 'it''s now()' AND time > " + p, 1},
+		{"SELECT * FROM t -- now()\nWHERE time > now() /* now() */", "SELECT * FROM t -- now()\nWHERE time > " + p + " /* now() */", 1},
 		{"SELECT * FROM t WHERE time > current_timestamp()", "SELECT * FROM t WHERE time > current_timestamp()", 0},
 		{"SELECT * FROM t WHERE time > current_timestamp ()", "SELECT * FROM t WHERE time > current_timestamp ()", 0},
 		{"SELECT * FROM read_parquet('/d/now()/x.parquet') WHERE time > now()", "SELECT * FROM read_parquet('/d/now()/x.parquet') WHERE time > " + p, 1},
-		{"SELECT nowx(), current_timestamps FROM t", "SELECT nowx(), current_timestamps FROM t", 0},
+		{"SELECT nowx(), now FROM t", "SELECT nowx(), now FROM t", 0},
 	} {
 		got, n := pinOracleNow(c.in, now)
 		if got != c.want || n != c.n {
@@ -259,7 +267,7 @@ func TestPinnedOracleSQLCountGate(t *testing.T) {
 	if _, ok := pinnedOracleSQL(conv, now, 2); ok {
 		t.Error("the router read two operands, the oracle pinned one: no compare")
 	}
-	if _, ok := pinnedOracleSQL(conv+" AND v < extract(epoch FROM current_timestamp)", now, 1); ok {
+	if _, ok := pinnedOracleSQL(conv+" AND v < extract(epoch FROM now())", now, 1); ok {
 		t.Error("the oracle pinned an operand the router did not read: no compare")
 	}
 }

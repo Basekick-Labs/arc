@@ -1,9 +1,14 @@
-// rt-1a: relative time bounds. A time predicate against now() or
-// current_timestamp, bare or plus or minus one interval, is routed by
+// rt-1a: relative time bounds. A time predicate against now(), bare or plus
+// or minus one interval, is routed by
 // evaluating the expression at the request's pinned instant (Deps.Now, the
 // same instant the pruner built the file list at: pruning.WithQueryNow) and
 // handing the engine the RFC3339-UTC literal it already serves. The engine
 // never sees now(); neither it nor the router reads a clock.
+//
+// now() only, never a bare current_timestamp: DuckDB binds a column of that
+// name before the function, so `time > current_timestamp` compares with the
+// column when the files carry one (deep review, rt-1a). Call syntax cannot be
+// shadowed by a column.
 
 package arcxrouter
 
@@ -27,9 +32,8 @@ var nowOperandEnd = map[string]bool{
 	"having": true, "qualify": true, "window": true, "offset": true, "fetch": true,
 }
 
-// substituteNow replaces each now() / current_timestamp operand of a time
-// comparison in toks with the literal it evaluates to at now, and returns the
-// literals in order. The operand grammar is the pruner's
+// substituteNow replaces each now() operand of a time comparison in toks with
+// the literal it evaluates to at now, and returns the literals in order. The operand grammar is the pruner's
 // (pruning/time_bounds.go): one optional `+`/`-` INTERVAL, quoted
 // ('<int> <unit>') or not (<int> <UNIT>), units second through month and
 // week. It is recognised only as the right side of `time <op>` (op one of
@@ -41,8 +45,8 @@ var nowOperandEnd = map[string]bool{
 // anywhere else is left as it is, and declines as it always did.
 func substituteNow(toks []token, now time.Time) (out []token, lits []string, ok bool) {
 	has := false
-	for _, t := range toks {
-		if t.kind == tokIdent && (t.lower == "now" || t.lower == "current_timestamp") {
+	for i := range toks {
+		if isNowCall(toks, i) {
 			has = true
 			break
 		}
@@ -53,7 +57,7 @@ func substituteNow(toks []token, now time.Time) (out []token, lits []string, ok 
 	out = make([]token, 0, len(toks))
 	for i := 0; i < len(toks); {
 		t := toks[i]
-		if t.kind != tokIdent || (t.lower != "now" && t.lower != "current_timestamp") || !nowOperandContext(out) {
+		if !isNowCall(toks, i) || !nowOperandContext(out) {
 			out = append(out, t)
 			i++
 			continue
@@ -73,19 +77,20 @@ func substituteNow(toks []token, now time.Time) (out []token, lits []string, ok 
 	return out, lits, true
 }
 
-// evalNowOperand evaluates the operand starting at toks[i] (now or
-// current_timestamp) and returns the index just past it.
+// isNowCall: toks[i] starts the call now(). A `now` that is not followed by
+// "(" is a column name and stays one.
+func isNowCall(toks []token, i int) bool {
+	return toks[i].kind == tokIdent && toks[i].lower == "now" && isPunctAt(toks, i+1, '(')
+}
+
+// evalNowOperand evaluates the operand starting at toks[i] (now) and returns
+// the index just past it.
 func evalNowOperand(toks []token, i int, now time.Time) (time.Time, int, bool) {
 	j := i + 1
-	if toks[i].lower == "now" {
-		if !isPunctAt(toks, j, '(') || !isPunctAt(toks, j+1, ')') {
-			return time.Time{}, 0, false
-		}
-		j += 2
-	} else if isPunctAt(toks, j, '(') {
-		// current_timestamp() is a DuckDB Catalog Error, not now().
+	if !isPunctAt(toks, j, '(') || !isPunctAt(toks, j+1, ')') {
 		return time.Time{}, 0, false
 	}
+	j += 2
 	if !isPunctAt(toks, j, '+') && !isPunctAt(toks, j, '-') {
 		return now, j, true
 	}

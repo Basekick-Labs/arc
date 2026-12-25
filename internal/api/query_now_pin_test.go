@@ -170,3 +170,43 @@ func TestRequestPinIsWiredToTransformAndRouter(t *testing.T) {
 	order("tryArcxRouter", body("arcx_hook.go", "tryArcxRouter"), "Now:", "queryNowOf(ctx)", "arcxrouter.Decide(")
 	order("tryArcxRouterArrow", body("arcx_hook.go", "tryArcxRouterArrow"), "Now:", "queryNowOf(execCtx)", "arcxrouter.Decide(")
 }
+
+// A transform-cache producer that pinned nothing (estimate, queryMeasurement,
+// the Flight SQL schema route, the fresh-flush dry run) takes one instant for
+// the key and the list. Its clock steps across the hour a relative bound
+// reaches (now() - 10 minutes at 11:10:00): the entry it stores is keyed to the
+// hour its list starts at, so a pinned request at the first instant that hits
+// it reads hour 10.
+func TestUnpinnedProducerKeysAndListsAtOneInstant(t *testing.T) {
+	h := newPinTestHandler(t)
+	h.pruner.SetClock(func() time.Time { return time.Date(2026, 3, 31, 11, 30, 0, 0, time.UTC) })
+	const q = "SELECT time, v FROM db.cpu WHERE time > now() - INTERVAL '10 minutes'"
+	before := time.Date(2026, 3, 31, 11, 9, 59, 999999000, time.UTC)
+	after := time.Date(2026, 3, 31, 11, 10, 0, 1000, time.UTC)
+	reads := 0
+	h.requestClock = func() time.Time {
+		reads++
+		if reads == 1 {
+			return before
+		}
+		return after
+	}
+	prod, cached, _, err := h.getTransformedSQLWithRefs(context.Background(), q, "")
+	if err != nil || cached {
+		t.Fatalf("producer: cached=%v err=%v", cached, err)
+	}
+	if reads != 1 {
+		t.Fatalf("the producer read its clock %d times, want once", reads)
+	}
+	if !hourIn(prod, "10") {
+		t.Fatalf("the list must start at the key's hour 10:\n%s", prod)
+	}
+	keyCtx := pruning.WithQueryNow(context.Background(), before)
+	if got, _, ok := h.queryCache.GetWithMetadata(h.queryTransformCacheKey(keyCtx, q, "")); !ok || got != prod {
+		t.Fatalf("the entry must be keyed at the instant its list was built (hit=%v)", ok)
+	}
+	cons, hit, _ := pinnedTransform(t, h, before, q, "")
+	if !hit || !hourIn(cons, "10") {
+		t.Fatalf("pinned consumer: cached=%v\n%s", hit, cons)
+	}
+}

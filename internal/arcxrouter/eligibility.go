@@ -506,7 +506,7 @@ type matchResult struct {
 	// agg-3b epoch-math bucket: width secs (0 = not this form) + mandatory alias.
 	epochWidthSecs int
 	bucketAlias    string
-	// rt-1a: the literal each now() / current_timestamp operand became, in
+	// rt-1a: the literal each now() operand became, in
 	// query order (substituteNow); its length is how many the oracle pins.
 	nowLits []string
 }
@@ -516,8 +516,8 @@ func eligibleShape(sql string) (matchResult, bool) {
 	return eligibleShapeAt(sql, time.Time{})
 }
 
-// eligibleShapeAt recognizes the arcx shapes on the raw user SQL, a now() /
-// current_timestamp time bound read at now (substituteNow). ok=false means
+// eligibleShapeAt recognizes the arcx shapes on the raw user SQL, a now() time
+// bound read at now (substituteNow). ok=false means
 // "not one of our shapes" — decline silently, the overwhelmingly common path, so
 // it must be cheap (a token-level session-setting guard, then the shape matchers).
 func eligibleShapeAt(sql string, now time.Time) (matchResult, bool) {

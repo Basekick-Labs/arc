@@ -233,7 +233,7 @@ type Decision struct {
 	// select list (hidden items the engine computes and projects away). Non-zero
 	// allows a select list with no aggregate at all.
 	HavingHidden int
-	// rt-1a: the literal each now() / current_timestamp time bound became, in
+	// rt-1a: the literal each now() time bound became, in
 	// query order, and the instant they were read at (Deps.Now). The engine SQL
 	// carries the literals; the shadow oracle pins its own now() to Now and
 	// compares only when it pinned exactly len(NowLits) of them.
@@ -1809,8 +1809,8 @@ func classifyVerify(v, tieDiff string) string {
 // exactly the operands the router evaluated (oracleSQL).
 const nowPinSkip = "the oracle's now() could not be pinned to the router's operands"
 
-// oracleSQL is the DuckDB oracle for d: ConvertedSQL, with its now() and
-// current_timestamp pinned to d.Now when the router evaluated any
+// oracleSQL is the DuckDB oracle for d: ConvertedSQL, with its now() pinned
+// to d.Now when the router evaluated any
 // (pinOracleNow). ok is false when the pin did not replace exactly the operands
 // the router evaluated: one left unpinned would be read at DuckDB's later
 // instant, one pinned that the router did not read is a query it did not

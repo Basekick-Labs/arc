@@ -8,12 +8,13 @@ import (
 	sqlutil "github.com/basekick-labs/arc/internal/sql"
 )
 
-// oracleNowToken finds now() and current_timestamp in masked SQL. A
-// current_timestamp followed by "(" is matched only to be skipped: it is a
-// DuckDB Catalog Error, never a now() the router read (RE2 has no lookahead).
-var oracleNowToken = regexp.MustCompile(`(?i)\b(?:now\s*\(\s*\)|current_timestamp\b(?:\s*\()?)`)
+// oracleNowToken finds now() in masked SQL. Not current_timestamp: the router
+// does not read it (a column of that name binds before the function), so a
+// query holding one is not routed on it, and pinning it here would rewrite a
+// column reference.
+var oracleNowToken = regexp.MustCompile(`(?i)\bnow\s*\(\s*\)`)
 
-// pinOracleNow returns sql with each now() and current_timestamp outside
+// pinOracleNow returns sql with each now() outside
 // string literals, quoted identifiers and comments replaced by a TIMESTAMPTZ
 // literal of now, and how many it replaced.
 //
@@ -30,7 +31,7 @@ func pinOracleNow(sql string, now time.Time) (string, int) {
 	var b strings.Builder
 	last, n := 0, 0
 	for _, m := range oracleNowToken.FindAllStringIndex(masked, -1) {
-		if strings.HasSuffix(masked[m[0]:m[1]], "(") || inSpans(comments, m[0]) || continuesName(masked, m[0]) {
+		if inSpans(comments, m[0]) || continuesName(masked, m[0]) {
 			continue
 		}
 		b.WriteString(masked[last:m[0]])
