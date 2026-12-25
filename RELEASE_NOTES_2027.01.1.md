@@ -4727,6 +4727,42 @@ write_page_index = false      # true writes column + offset indexes (no reader i
 Env vars: `ARC_INGEST_MAX_ROW_GROUP_ROWS`, `ARC_INGEST_WRITE_PAGE_INDEX`.
 Measurements: plannings `Arc/Arc_research_ingest_writer_knobs.md`.
 
+## arcx router: grouped queries with two to four tag keys route to the engine ([#2114](https://github.com/Basekick-Labs/arc/pull/2114))
+
+A grouped query with up to four plain column keys, such as `GROUP BY host, region`, now routes to
+the arcx engine, with or without `ORDER BY … LIMIT` (arcX mk-1). Until now the router sent any
+second key column to DuckDB. This makes ClickBench Q12, 15, 17, 31, 32 and 33 eligible.
+
+**What routes:**
+- `HAVING` over any of the keys;
+- `ORDER BY` any key or aggregate;
+- keys referenced by name or position in `GROUP BY` and `ORDER BY`;
+- `GROUP BY` in a different order from the select list.
+
+**Still runs on DuckDB:**
+- five or more key columns;
+- a time bucket (`date_trunc` or the epoch-math form) together with two or more key columns;
+  one bucket with one key still routes;
+- a key repeated in the select list in any case (`SELECT host, HOST …`);
+- a bucket alias spelled like a key (`date_trunc('hour', time) AS host, host`). The engine always
+  refused it, so routing it only cost a second run.
+
+**Speed: two or more keys are slower on arcx today.** Through Arc, a two-key group (2,400
+`host, region` groups over 48 M rows) runs 1.5–1.75× DuckDB's time; one key runs 0.43×. Queries
+are routed for correct answers first, and the composite-key path is the next engine work.
+
+**Until a coming engine change, large multi-key results fall back late.** A two-key group over
+many distinct values (ClickBench Q15, Q17, Q31–33 on 100 M rows) passes the engine's group-memory
+limit part-way through the scan. DuckDB then answers, correctly. Under `ARC_ROUTER=serve` that
+costs about 0.3 s of extra time per such query. Shadow mode (the default) runs the engine off the
+response path, so clients see no extra latency there.
+
+**Logging:**
+- With `ARC_LOG_LEVEL=debug`, a query the engine declines under `ARC_ROUTER=serve` now logs
+  `arcx serve: engine declined an eligible shape; falling back to DuckDB`.
+- The line carries the shape, the number of key columns and the engine time spent.
+- Before this change a serve-mode decline left no trace.
+
 ## arcx router: arithmetic and more predicates in `HAVING` route to the engine
 
 These `HAVING` forms now route to the arcx engine (arcX feat/res-3c):
