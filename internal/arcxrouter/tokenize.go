@@ -989,7 +989,7 @@ func matchScanAgg(toks []token) (items, aliases []string, whereText string, meas
 		return nil, nil, "", "", false
 	}
 	fail := func() ([]string, []string, string, string, bool) { return nil, nil, "", "", false }
-	var exprArgs []scalarExpr // ex-1: the computed arguments, for the engine's expression cap
+	hasExprArg := false // ex-1: a computed argument, for the ex-1c rule below
 
 	for {
 		f, ok := c.next()
@@ -1025,11 +1025,11 @@ func matchScanAgg(toks []token) (items, aliases []string, whereText string, meas
 				items = append(items, f.lower+"("+text+")")
 			} else if aggExprFns[f.lower] && atScalarExpr(c) {
 				// arcX ex-1: `sum(col ± lit)`, `sum(lit + col)`, `fn(strlen(col))` (expr.go).
-				item, e, ok := readAggExprArg(c, f.lower)
+				item, _, ok := readAggExprArg(c, f.lower)
 				if !ok {
 					return fail()
 				}
-				exprArgs = append(exprArgs, e)
+				hasExprArg = true
 				items = append(items, item)
 			} else {
 				arg, ok := c.next()
@@ -1088,10 +1088,15 @@ func matchScanAgg(toks []token) (items, aliases []string, whereText string, meas
 		}
 		break
 	}
-	if !scanAggExprsOK(exprArgs) {
-		return fail()
+	if hasExprArg {
+		countDistinct := false
+		for _, it := range items {
+			countDistinct = countDistinct || strings.HasPrefix(it, "count(DISTINCT ")
+		}
+		if !exprsBesideCountDistinctOK(countDistinct) {
+			return fail()
+		}
 	}
-
 	if !c.ident("from") {
 		return fail()
 	}
@@ -1796,8 +1801,7 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 		for _, it := range items {
 			countDistinct = countDistinct || strings.HasPrefix(it, "count(DISTINCT ")
 		}
-		hasPlainKey := bucketItem >= 0 || len(tagItems) > 0
-		if !groupedExprsOK(exprKeys, exprAggArgs, countDistinct || havingCountDistinct(havingText), havingText != "", hasPlainKey) {
+		if !exprsBesideCountDistinctOK(countDistinct || havingCountDistinct(havingText)) {
 			return fail()
 		}
 	}
