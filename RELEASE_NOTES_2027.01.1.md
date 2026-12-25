@@ -12,7 +12,9 @@
   - the rewritten read lists no anchor (the feature is off, or the measurement's anchor is still being built on its first query);
   - files that add different columns beyond the anchor, so the order would depend on file order;
   - a column whose type changed, where the anchor and older files disagree;
-  - a MAP column.
+  - a MAP column;
+  - while a compaction of the measurement is open, or when the read includes a cold tier: DuckDB's read then covers files the arcx engine's list does not.
+- **Why a `*` went to DuckDB** is logged at debug level (`arcx: SELECT * not planned`, with a reason).
 - **Shadow tie check over `*`.** The re-run that verifies rows tied at the LIMIT now breaks ties on every output column. Before, it used one column for `*`, which would have reported a false mismatch.
 
 ## New: the arcx engine answers `ORDER BY … LIMIT n` scans without holding the whole result, and sorts by text columns; shadow mode compares them in order ([#2117](https://github.com/Basekick-Labs/arc/pull/2117))
