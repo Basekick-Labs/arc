@@ -22,7 +22,10 @@
 
 package arcxrouter
 
-import "strings"
+import (
+	"strings"
+	"unicode"
+)
 
 // Shape fingerprints, used as the arcx result Shape and as the metric label.
 const (
@@ -100,8 +103,12 @@ func isSubHour(unit string) bool {
 	}
 }
 
-// tzInjectionTokens are lowercased substrings whose presence forces a decline:
-// arcx buckets to UTC partition boundaries only, so any explicit timezone
+// tzInjectionTokens, collationTokens and nullOrderTokens are the session-setting
+// guards' vocabulary. Since rt-2 the guards decide on TOKENS (sessionSettingGuard);
+// these lists drive the fail-closed substring scan for SQL the tokens cannot be
+// trusted on (unlexable, or carrying a block comment), and the null-order names.
+//
+// tzInjectionTokens: arcx buckets to UTC partition boundaries only, so any explicit timezone
 // manipulation makes the answer potentially non-UTC and thus ineligible (M3).
 // Arc's pooled DuckDB connection is UTC-pinned and pre-rewrites time functions to
 // UTC epoch math, so the common case never contains these; this is the guard
@@ -113,7 +120,7 @@ var tzInjectionTokens = []string{"time zone", "timezone", "at time zone"}
 // ONLY under the default BINARY collation. A `COLLATE` clause or an in-query
 // `default_collation` change makes DuckDB order differently (e.g. NOCASE/ICU), so any
 // string inequality/BETWEEN answer would silently diverge. Decline whenever the SQL body
-// mentions collation. NOTE: this guards only the in-query case — an out-of-band
+// mentions collation (in the substring fallback; tokens since rt-2). NOTE: this guards only the in-query case — an out-of-band
 // `SET default_collation` on the pooled DuckDB connection is invisible here and must be
 // upheld by Arc keeping its pooled session at default BINARY collation (2b-4 review H1).
 var collationTokens = []string{"collate", "default_collation"}
@@ -161,20 +168,69 @@ const (
 //     costs nothing.
 func sessionSettingGuard(sql string) settingGuard {
 	if strings.Contains(sql, "/*") {
-		// The raw text first (a token inside a comment still declines, as before), then
-		// the text with comments removed — `timezone/**/(` and `AT TIME/**/ZONE` are
-		// calls and clauses to DuckDB. Both scans can only add catches.
-		low := strings.ToLower(sql)
-		if g := substringSettingGuard(low); g != guardNone {
-			return g
-		}
-		return substringSettingGuard(withoutBlockComments(low))
+		return fallbackSettingGuard(sql)
 	}
 	toks, ok := tokenize(sql)
 	if !ok {
-		return substringSettingGuard(strings.ToLower(sql))
+		return fallbackSettingGuard(sql)
 	}
 	return tokenSettingGuard(toks)
+}
+
+// fallbackSettingGuard scans the raw text first (a token inside a comment still
+// declines, as before), then a normalized copy: block and `--` comments removed and
+// every whitespace run — Unicode spaces and U+200B included, which DuckDB accepts
+// between `TIME` and `ZONE` — collapsed to one space. `timezone/**/(`,
+// `AT TIME /* c */ ZONE` and `AT TIME -- c⏎ ZONE` are calls and clauses to DuckDB. Both
+// scans can only add catches.
+func fallbackSettingGuard(sql string) settingGuard {
+	low := strings.ToLower(sql)
+	if g := substringSettingGuard(low); g != guardNone {
+		return g
+	}
+	stripped := withoutBlockComments(low)
+	if g := substringSettingGuard(stripped); g != guardNone {
+		return g
+	}
+	return substringSettingGuard(collapseSpace(withoutLineComments(stripped)))
+}
+
+// withoutLineComments drops each `--` to the end of its line. Approximate on purpose
+// (a `--` inside a string literal is dropped too): only an extra scan reads it.
+func withoutLineComments(s string) string {
+	var b strings.Builder
+	for {
+		i := strings.Index(s, "--")
+		if i < 0 {
+			b.WriteString(s)
+			return b.String()
+		}
+		b.WriteString(s[:i])
+		j := strings.IndexByte(s[i:], '\n')
+		if j < 0 {
+			return b.String()
+		}
+		s = s[i+j:]
+	}
+}
+
+// collapseSpace turns every run of whitespace (unicode.IsSpace, plus U+200B, which
+// DuckDB's lexer also skips) into one ASCII space.
+func collapseSpace(s string) string {
+	var b strings.Builder
+	space := false
+	for _, r := range s {
+		if unicode.IsSpace(r) || r == '\u200b' {
+			if !space {
+				b.WriteByte(' ')
+			}
+			space = true
+			continue
+		}
+		space = false
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 // withoutBlockComments deletes each `/* … */` (an unterminated one runs to the end),
@@ -223,21 +279,27 @@ func substringSettingGuard(low string) settingGuard {
 //   - tz: an identifier whose function name CONTAINS `timezone` called with `(`
 //     (`timezone(…)`, `timezone_hour(…)`, `pg_timezone_names()`, `x.timezone(…)`);
 //     `extract(timezone…`; adjacent identifiers `time` `zone` (`AT TIME ZONE`, `WITH
-//     TIME ZONE`, whatever whitespace); `timezone` set by SET/RESET/PRAGMA (census
-//     only — Arc rejects those statements upstream); a string literal holding a word
+//     TIME ZONE`, whatever whitespace); `timezone` set by SET/RESET/PRAGMA (unreachable
+//     in production — Arc's dangerousSQLPattern rejects those statements before the
+//     census and the router — kept as defence in depth); a string literal holding a word
 //     that STARTS with `timezone`, or `time` then `zone` (`current_setting('TimeZone')`,
 //     `date_part('timezone_hour', …)`).
-//   - collation: an identifier `collate` or `default_collation`, or one CONTAINING
-//     `collate` called with `(` (`icu_collate_de(x)`); either word in a literal.
-//   - null order: an identifier or literal word `default_null_order`, `null_order` or
-//     `default_order`.
+//   - collation: the `COLLATE` keyword (reserved, so never a column), an identifier
+//     CONTAINING `collate` called with `(` (`icu_collate_de(x)`), `default_collation`
+//     called or set; either word in a literal.
+//   - null order: `default_null_order`, `null_order` or `default_order` called or set,
+//     or as a literal word.
 //
 // A bare identifier that is neither called nor set is a column in DuckDB's grammar
-// (`timezone` is not a keyword on either pin), so `GROUP BY timezone` passes. Adjacent
+// (none of these setting names is a keyword on either pin), so `GROUP BY timezone`
+// and `GROUP BY null_order` pass. Adjacent
 // string literals are joined first (DuckDB joins `'Time'\n'Zone'`). The one literal
-// NOT scanned is a map subscript key — `tags['timezone']`: identifier, `[`, literal,
-// `]` — which is always data, never a setting name; a function inside the subscript
-// (`tags[current_setting('timezone')]`) is still scanned.
+// NOT scanned is a map subscript key — `tags['timezone']`: a COLUMN identifier, `[`,
+// literal, `]`, not followed by another `[` — which is always data, never a setting
+// name. A keyword before the bracket makes it a list literal, which IS scanned:
+// `current_setting(ARRAY['TimeZone'][1])` and `date_part(ARRAY['timezone'], ts)` read
+// the zone (deep review H1). A function inside the subscript
+// (`tags[current_setting('timezone')]`) is scanned too.
 func tokenSettingGuard(toks []token) settingGuard {
 	isPunct := func(i int, c byte) bool {
 		return i >= 0 && i < len(toks) && toks[i].kind == tokPunct && toks[i].punct == c
@@ -250,21 +312,23 @@ func tokenSettingGuard(toks []token) settingGuard {
 		}
 		return id
 	}
-	// The scanned literals, adjacent ones joined, map-subscript keys left out.
-	var lits []string
+	// The scanned literals' words, adjacent literals joined, map-subscript keys left out.
+	var lits [][]literalWord
 	for i := 0; i < len(toks); i++ {
 		if toks[i].kind != tokStr {
 			continue
 		}
-		if isPunct(i-1, '[') && isIdent(i-2) && isPunct(i+1, ']') {
+		if isPunct(i-1, '[') && isIdent(i-2) && !duckdbNonColumnKeywords[toks[i-2].lower] &&
+			isPunct(i+1, ']') && !isPunct(i+2, '[') {
 			continue
 		}
-		joined := toks[i].str
+		var joined strings.Builder
+		joined.WriteString(toks[i].str)
 		for i+1 < len(toks) && toks[i+1].kind == tokStr {
 			i++
-			joined += toks[i].str
+			joined.WriteString(toks[i].str)
 		}
-		lits = append(lits, strings.ToLower(joined))
+		lits = append(lits, literalWords(strings.ToLower(joined.String())))
 	}
 
 	for i, t := range toks {
@@ -286,8 +350,7 @@ func tokenSettingGuard(toks []token) settingGuard {
 			return guardTZ
 		}
 	}
-	for _, l := range lits {
-		ws := literalWords(l)
+	for _, ws := range lits {
 		for k, w := range ws {
 			if strings.HasPrefix(w.text, "timezone") {
 				return guardTZ
@@ -303,12 +366,14 @@ func tokenSettingGuard(toks []token) settingGuard {
 			continue
 		}
 		fn := last(t.lower)
-		if fn == "collate" || fn == "default_collation" || (isPunct(i+1, '(') && strings.Contains(fn, "collate")) {
+		called := isPunct(i+1, '(')
+		if fn == "collate" || (called && strings.Contains(fn, "collate")) ||
+			(fn == "default_collation" && (called || settingVerbBefore(toks, i))) {
 			return guardCollation
 		}
 	}
-	for _, l := range lits {
-		for _, w := range literalWords(l) {
+	for _, ws := range lits {
+		for _, w := range ws {
 			if w.text == "collate" || w.text == "default_collation" {
 				return guardCollation
 			}
@@ -323,13 +388,13 @@ func tokenSettingGuard(toks []token) settingGuard {
 		}
 		return false
 	}
-	for _, t := range toks {
-		if t.kind == tokIdent && nullOrder(last(t.lower)) {
+	for i, t := range toks {
+		if t.kind == tokIdent && nullOrder(last(t.lower)) && (isPunct(i+1, '(') || settingVerbBefore(toks, i)) {
 			return guardNullOrder
 		}
 	}
-	for _, l := range lits {
-		for _, w := range literalWords(l) {
+	for _, ws := range lits {
+		for _, w := range ws {
 			if nullOrder(w.text) {
 				return guardNullOrder
 			}
@@ -444,7 +509,7 @@ type matchResult struct {
 
 // eligibleShape recognizes the arcx shapes on the raw user SQL. ok=false means
 // "not one of our shapes" — decline silently, the overwhelmingly common path, so
-// it must be cheap (a lowercased Contains guard + one tokenize pass).
+// it must be cheap (a token-level session-setting guard, then the shape matchers).
 func eligibleShape(sql string) (matchResult, bool) {
 	// Session-setting guards first (M3 tz, 2b-4 collation, null order): correctness
 	// gates — never let a non-UTC, non-BINARY or reordered-NULLs query reach arcx. A

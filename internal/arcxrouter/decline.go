@@ -117,7 +117,8 @@ func CensusClassify(sql, headerDB string) (string, int) {
 		return reasonNullOrder.String(), 0
 	}
 
-	if m, ok := eligibleShape(sql); ok {
+	// The guard already ran above: the matchers alone (one guard pass, not two).
+	if m, ok := matchShape(sql); ok {
 		if _, _, ok := resolveMeasurementToken(m.measurement, headerDB); ok {
 			return reasonEligible.String(), 0
 		}

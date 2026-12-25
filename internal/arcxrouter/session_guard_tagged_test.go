@@ -14,9 +14,9 @@ import (
 )
 
 // rt-2 end to end: columns whose names only CONTAIN a session-setting token — the
-// motivating `ClientTimeZone`, an IoT `device_timezone` tag, a column named exactly
-// `timezone`, `collated_at`, `default_ordering` — route, are served by the engine, and
-// match DuckDB. Before rt-2 each declined as `tz_setting` / `collation` / `null_order`.
+// motivating `ClientTimeZone`, an IoT `device_timezone` tag, columns named exactly
+// `timezone` or `null_order`, `collated_at`, `default_ordering`, a map key
+// `tags['timezone']` — route, are served by the engine, and match DuckDB. Before rt-2 each declined as `tz_setting` / `collation` / `null_order`.
 func TestRT2NamesContainingATokenAreServed(t *testing.T) {
 	db, err := sql.Open("duckdb", "")
 	if err != nil {
@@ -37,6 +37,8 @@ func TestRT2NamesContainingATokenAreServed(t *testing.T) {
 		       ['utc', 'cet', 'pst'][1 + r % 3] AS timezone,
 		       (1700000000 + r * 13)::BIGINT AS collated_at,
 		       (r % 5)::INTEGER AS default_ordering,
+		       (r % 3)::INTEGER AS null_order,
+		       MAP {'timezone': ['utc', 'cet'][1 + r % 2], 'site': 's' || (r % 3)} AS tags,
 		       (r * 0.25)::DOUBLE AS value
 		FROM range(6000) t(r)
 		) TO '` + file + `' (FORMAT parquet, ROW_GROUP_SIZE 1000)`); err != nil {
@@ -54,6 +56,10 @@ func TestRT2NamesContainingATokenAreServed(t *testing.T) {
 		"SELECT default_ordering, count(*) FROM sensors GROUP BY default_ordering",
 		"SELECT count(*) FROM sensors WHERE device_timezone = 'Europe/Berlin'",
 		"SELECT host, avg(ClientTimeZone) FROM sensors WHERE timezone = 'cet' GROUP BY host",
+		"SELECT null_order, count(*) FROM sensors GROUP BY null_order",
+		// A map key named like a setting is data (tech-lead decision).
+		"SELECT count(DISTINCT tags['timezone']) FROM sensors",
+		"SELECT count(*) FROM sensors WHERE tags['timezone'] = 'cet'",
 	} {
 		ctx := context.Background()
 		d := Decide(q, "iot", deps)

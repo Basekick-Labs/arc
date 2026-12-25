@@ -13,7 +13,8 @@ func TestSessionSettingGuardCatchesEveryRealForm(t *testing.T) {
 		sql  string
 		want settingGuard
 	}{
-		// tz: statements (census-only upstream), calls, AT/WITH TIME ZONE, literals.
+		// tz: statements (unreachable upstream, kept as defence in depth), calls, AT/WITH
+		// TIME ZONE, literals.
 		{"SET TimeZone='America/New_York'; SELECT count(*) FROM cpu", guardTZ},
 		{"SET timezone = 'UTC'", guardTZ},
 		{"SET SESSION TimeZone TO 'UTC'", guardTZ},
@@ -38,6 +39,22 @@ func TestSessionSettingGuardCatchesEveryRealForm(t *testing.T) {
 		{"SELECT count(*) FROM cpu WHERE note = 'time  zone'", guardTZ},
 		{"SELECT count(*) FROM cpu WHERE kind = 'timezone'", guardTZ},
 		{"SELECT tags[current_setting('timezone')] FROM cpu", guardTZ},
+		// A keyword before `[` is a list literal, not a map key (deep review H1), and a
+		// chained subscript is not a plain map key either.
+		{"SELECT current_setting(ARRAY['TimeZone'][1])", guardTZ},
+		{"SELECT date_part(ARRAY['timezone_hour'], time) FROM cpu", guardTZ},
+		{"SELECT CASE WHEN x THEN ['timezone'] END FROM cpu", guardTZ},
+		{"SELECT tags['timezone']['x'] FROM cpu", guardTZ},
+		{"SELECT current_setting(CASE WHEN true THEN ['TimeZone'] END[1])", guardTZ},
+		{"SELECT ['TimeZone'][1]", guardTZ},
+		{"SELECT count(*) FROM cpu WHERE host IN ['TimeZone']", guardTZ},
+		{"SELECT current_setting(ARRAY['default_collation'][1])", guardCollation},
+		{"SELECT current_setting(ARRAY['default_null_order'][1])", guardNullOrder},
+		// Fallback normalization: comments and Unicode whitespace between TIME and ZONE.
+		{"SELECT count(*) FROM cpu WHERE time AT TIME /* c */ ZONE 'UTC' > 1", guardTZ},
+		{"SELECT count(*) FROM cpu WHERE time AT TIME -- c\n ZONE 'UTC' > 1", guardTZ},
+		{"SELECT count(*) FROM cpu WHERE time AT TIME\u00a0ZONE 'UTC' > 1", guardTZ},
+		{"SELECT count(*) FROM cpu WHERE time AT TIME\u3000ZONE 'UTC' > 1", guardTZ},
 		// The fallbacks: unlexable (quoted identifier, `--`), and any block comment.
 		{`SELECT "TimeZone" FROM cpu`, guardTZ},
 		{"SELECT count(*) FROM cpu -- timezone", guardTZ},
@@ -80,6 +97,11 @@ func TestSessionSettingGuardPassesNamesThatOnlyContainAToken(t *testing.T) {
 		{"SELECT default_ordering, count(*) FROM m GROUP BY default_ordering", "SELECT neutral_ordering, count(*) FROM m GROUP BY neutral_ordering"},
 		{"SELECT null_ordered, count(*) FROM m GROUP BY null_ordered", "SELECT null_neutral, count(*) FROM m GROUP BY null_neutral"},
 		{"SELECT min(time_zoned) FROM m", "SELECT min(time_neutral) FROM m"},
+		// A column named exactly like a setting is still a column when it is neither
+		// called nor set (as `timezone` above).
+		{"SELECT null_order, count(*) FROM m GROUP BY null_order", "SELECT neutral, count(*) FROM m GROUP BY neutral"},
+		{"SELECT default_collation, count(*) FROM m GROUP BY default_collation", "SELECT neutral, count(*) FROM m GROUP BY neutral"},
+		{"SELECT max(default_order) FROM m", "SELECT max(neutral) FROM m"},
 		// A map-subscript key is data, never a setting name (tech-lead decision).
 		{"SELECT count(DISTINCT tags['timezone']) FROM m", "SELECT count(DISTINCT tags['neutral']) FROM m"},
 		{"SELECT tags['TimeZone'] FROM m", "SELECT tags['Neutral'] FROM m"},
@@ -128,6 +150,9 @@ func TestTZAndCollationConstructsStayOutsideTheMatchers(t *testing.T) {
 		"icu_collate_de(host)", "collate_de(host)", "current_setting('TimeZone')",
 		"current_setting('default_collation')", "time AT TIME ZONE 'UTC'",
 		"CAST(time AS TIMESTAMP WITH TIME ZONE)", "time::TIMESTAMPTZ",
+		"date_part(ARRAY['timezone'], time)", "current_setting(ARRAY['TimeZone'][1])",
+		"icu_sort_key(host, 'de')", "list_sort(['b', 'a'])",
+		"current_setting(ARRAY['default_collation'][1])",
 	}
 	for _, b := range bases {
 		for _, c := range constructs {
