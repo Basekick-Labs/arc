@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/rs/zerolog"
 
 	"github.com/basekick-labs/arc/internal/fieldschema"
 	sqlutil "github.com/basekick-labs/arc/internal/sql"
@@ -622,8 +624,6 @@ func TestUnionTypeOfAKeywordColumn(t *testing.T) {
 	}
 }
 
-var _ = sort.Strings
-
 // The validator's probes (val-prct), kept as regressions.
 //
 // D: two files with a current_timestamp column (far past) and two without,
@@ -692,6 +692,71 @@ func TestDeleteTimeKeywordProbeReplay(t *testing.T) {
 		res, err := r.h.RewriteForRecords(ctx, ctMixed[1].key, []string{where})
 		if err != nil || res.Matched != want[0] || res.Left != want[1] {
 			t.Errorf("%s: %+v %v, want matched %d left %d", where, res, err, want[0], want[1])
+		}
+	}
+}
+
+// A dry run previews what the DELETE removes: the same decision, without
+// a flush or a record.
+func TestDeleteTimeKeywordDryRunPreviewsTheDelete(t *testing.T) {
+	fixedDeleteNow(t, ctNow)
+	for _, where := range []string{"time < current_timestamp", "time < current_timestamp OR host = 'b'", "current_timestamp IS NULL"} {
+		for _, chunk := range []int{64, 1} {
+			r := windowRig(t)
+			old := deleteScanChunk
+			deleteScanChunk = chunk
+			writeCT(t, r, ctMixed)
+			var events []string
+			r.h.SetCoordinator(&recordingCoordinator{active: true, events: &events})
+			r.h.SetFlusher(&recordingFlusher{events: &events})
+			code, dry := r.delete(strings.Replace(windowBody(where), `"confirm":true`, `"dry_run":true`, 1))
+			if len(events) != 0 {
+				t.Fatalf("%s: the dry run flushed or recorded: %v", where, events)
+			}
+			code2, real := r.delete(windowBody(where))
+			deleteScanChunk = old
+			if code != 200 || code2 != 200 || dry.DeletedCount != real.DeletedCount {
+				t.Errorf("%s [chunk %d]: dry run %d %d, delete %d %d", where, chunk, code, dry.DeletedCount, code2, real.DeletedCount)
+			}
+		}
+	}
+}
+
+// The real registry: a column its stored anchor lists is a column, read on
+// every DELETE whatever RefreshTTL says.
+func TestDeleteTimeKeywordWithTheRegistry(t *testing.T) {
+	fixedDeleteNow(t, ctNow)
+	r := windowRig(t)
+	reg := fieldschema.New(r.backend, r.db.DB(), fieldschema.Options{Enabled: true, LocalDir: t.TempDir(), RefreshTTL: time.Hour}, zerolog.Nop())
+	r.h.SetFieldSchema(reg)
+	writeCT(t, r, ctMixed[1:])
+	// No anchor yet: every footer is read; no column, so the instant.
+	if code, out := r.delete(windowBody("time < current_timestamp AND host = 'a'")); code != 200 || out.DeletedCount != 1 {
+		t.Fatalf("no anchor: %d %+v", code, out)
+	}
+	// Another node publishes an anchor with the column (complete). Read now.
+	schema := arrow.NewSchema([]arrow.Field{{Name: "time", Type: arrow.FixedWidthTypes.Timestamp_us, Nullable: true}, {Name: "current_timestamp", Type: &arrow.TimestampType{Unit: arrow.Microsecond, TimeZone: "UTC"}, Nullable: true}}, nil)
+	data, err := fieldschema.EncodeAnchorComplete(schema, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.backend.Write(context.Background(), fieldschema.AnchorKey("db", "cpu"), data); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := r.delete(windowBody("time < current_timestamp OR host = 'b'")); code != 200 || out.DeletedCount != 2 {
+		t.Fatalf("anchor with the column: %d %+v, want hosts b only (5, 6)", code, out)
+	}
+}
+
+// Bare current_localtimestamp is not a keyword: with stream takeover it is
+// left to DuckDB, which binds the column (it was pinned before).
+func TestDeleteCurrentLocaltimestampIsAColumnUnderTakeover(t *testing.T) {
+	fixedDeleteNow(t, ctNow)
+	files := []ctFile{{ctHour + "cpu_a.parquet", "SELECT * FROM (VALUES (1, TIMESTAMP '2026-03-10 12:45:00', TIMESTAMP '2000-01-01 00:00:00'), (2, TIMESTAMP '2026-03-10 12:46:00', TIMESTAMP '2100-01-01 00:00:00')) v(id, time, current_localtimestamp)"}}
+	for _, m := range []ctMode{{name: "takeover", chunk: 64, takeover: true}, {name: "plain", chunk: 64}} {
+		got, want, code, out, rec := ctDelete(t, files, "time < current_localtimestamp", m, nil)
+		if code != 200 || fmt.Sprint(got) != "[1]" || fmt.Sprint(want) != "[1]" {
+			t.Errorf("[%s]: %d %+v left %v (one statement %v), want [1]; recorded %q", m.name, code, out, got, want, rec)
 		}
 	}
 }
