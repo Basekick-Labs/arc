@@ -27,29 +27,30 @@ func TestBuildScanSQLStar(t *testing.T) {
 	}
 }
 
-func TestAnchorFromConvertedSQL(t *testing.T) {
+func TestStarAnchor(t *testing.T) {
 	isAnchor := func(p string) bool { return strings.HasPrefix(p, "/up/schema/") }
 	for _, c := range []struct {
-		name, sql, want string
-		ok              bool
+		name, sql, want, reason string
 	}{
-		{"listed first", "SELECT * FROM read_parquet(['/up/schema/abc.parquet', '/data/db/m/2026/01/01/00/a.parquet'], hive_partitioning=false, union_by_name=true) WHERE x = 1", "/up/schema/abc.parquet", true},
-		{"alone (#928 empty range)", "SELECT * FROM read_parquet('/up/schema/abc.parquet', hive_partitioning=false, union_by_name=true)", "/up/schema/abc.parquet", true},
-		{"quote in the path", "SELECT * FROM read_parquet(['/up/schema/o''k.parquet', '/d/a.parquet'], hive_partitioning=false)", "/up/schema/o'k.parquet", true},
-		{"excluded files wrapper", "SELECT * FROM (SELECT * EXCLUDE (_f) FROM read_parquet(['/up/schema/abc.parquet', '/d/a.parquet'], filename='_f') WHERE _f NOT IN ('/d/b.parquet'))", "/up/schema/abc.parquet", true},
-		{"no anchor", "SELECT * FROM read_parquet(['/data/db/m/a.parquet', '/data/db/m/b.parquet'], hive_partitioning=false)", "", false},
-		{"bare data path", "SELECT * FROM read_parquet('/data/db/m/**/*.parquet', hive_partitioning=false)", "", false},
-		{"anchor not first", "SELECT * FROM read_parquet(['/data/a.parquet', '/up/schema/abc.parquet'])", "", false},
-		{"two reads (tiering)", "SELECT * FROM read_parquet(['/up/schema/abc.parquet']) UNION ALL SELECT * FROM read_parquet(['/up/schema/abc.parquet'])", "", false},
-		{"unterminated", "SELECT * FROM read_parquet(['/up/schema/abc.parquet", "", false},
-		{"empty", "", "", false},
+		{"listed first", "SELECT * FROM read_parquet(['/up/schema/abc.parquet', '/data/db/m/2026/01/01/00/a.parquet'], hive_partitioning=false, union_by_name=true) WHERE x = 1", "/up/schema/abc.parquet", ""},
+		{"alone (#928 empty range)", "SELECT * FROM read_parquet('/up/schema/abc.parquet', hive_partitioning=false, union_by_name=true)", "/up/schema/abc.parquet", ""},
+		{"quote in the path", "SELECT * FROM read_parquet(['/up/schema/o''k.parquet', '/d/a''b.parquet'], hive_partitioning=false)", "/up/schema/o'k.parquet", ""},
+		{"open-compaction exclusion", "SELECT * FROM (SELECT * EXCLUDE (__arc_file) FROM read_parquet(['/up/schema/abc.parquet', '/d/a.parquet'], filename='__arc_file') WHERE __arc_file NOT IN ('/d/b.parquet'))", "", "open-compaction"},
+		{"cold tier", "SELECT * FROM read_parquet(['/up/schema/abc.parquet', '/d/a.parquet', 's3://cold/db/m/2025/01/01/x.parquet'], hive_partitioning=false)", "", "remote"},
+		{"no anchor", "SELECT * FROM read_parquet(['/data/db/m/a.parquet', '/data/db/m/b.parquet'], hive_partitioning=false)", "", "no schema anchor first"},
+		{"bare data path", "SELECT * FROM read_parquet('/data/db/m/**/*.parquet', hive_partitioning=false)", "", "no schema anchor first"},
+		{"anchor not first", "SELECT * FROM read_parquet(['/data/a.parquet', '/up/schema/abc.parquet'])", "", "no schema anchor first"},
+		{"two reads", "SELECT * FROM read_parquet(['/up/schema/abc.parquet']) UNION ALL SELECT * FROM read_parquet(['/up/schema/abc.parquet'])", "", "exactly one"},
+		{"unterminated", "SELECT * FROM read_parquet(['/up/schema/abc.parquet", "", "does not parse"},
+		{"unclosed list", "SELECT * FROM read_parquet(['/up/schema/abc.parquet' '/d/a.parquet'])", "", "does not parse"},
+		{"empty", "", "", "exactly one"},
 	} {
-		got, ok := anchorFromConvertedSQL(c.sql, isAnchor)
-		if ok != c.ok || got != c.want {
-			t.Errorf("%s: got %q ok=%v, want %q ok=%v", c.name, got, ok, c.want, c.ok)
+		got, reason := starAnchor(c.sql, isAnchor)
+		if got != c.want || (c.reason == "") != (reason == "") || !strings.Contains(reason, c.reason) {
+			t.Errorf("%s: got %q reason %q, want %q reason ~%q", c.name, got, reason, c.want, c.reason)
 		}
 	}
-	if _, ok := anchorFromConvertedSQL("SELECT * FROM read_parquet(['/up/schema/abc.parquet'])", nil); ok {
+	if _, reason := starAnchor("SELECT * FROM read_parquet(['/up/schema/abc.parquet'])", nil); reason == "" {
 		t.Error("no registry predicate: no anchor")
 	}
 }

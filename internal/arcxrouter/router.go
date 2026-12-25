@@ -56,8 +56,8 @@ type Deps struct {
 	Metrics Metrics
 	Mode    Mode
 	// IsAnchorPath reports whether a path is one of this process's materialized
-	// schema anchors (fieldschema.Registry.IsLocalAnchorPath). nil: `SELECT *` is
-	// not served.
+	// schema anchors (fieldschema.Registry.IsLocalAnchorPath, which is nil-safe and
+	// false when the registry is off). nil only in tests: `SELECT *` is not served.
 	IsAnchorPath func(string) bool
 	// ConvertedSQL is the rewrite the caller already computed for this query
 	// (the oracle SQL for shadow compare). time_bucket and date_trunc arrive in
@@ -357,29 +357,40 @@ func (h Deps) planEngine(ctx context.Context, d Decision) (enginePlan, bool) {
 	basePath := local.GetBasePath()
 
 	prefix := d.Ctx.Database + "/" + d.Ctx.Measurement + "/"
-	entries, err := engineQueryEntries(
+	// `*`'s column order is the read's FIRST file followed by the columns only the
+	// data files carry (union_by_name is first-seen). DuckDB's read lists the
+	// measurement's schema anchor first; the engine must list the SAME one, taken from
+	// the SQL DuckDB runs rather than a second registry lookup, which a TTL refresh, a
+	// concurrent ingest or the transform cache can make disagree. With no anchor there
+	// the first file is whichever data file each side lists first, which need not
+	// agree: `*` is not served. Checked before the listing, which it makes moot.
+	star := d.Shape == ShapeScan && isStarProjection(d.Cols)
+	var anchor string
+	if star {
+		var reason string
+		if anchor, reason = starAnchor(h.ConvertedSQL, h.IsAnchorPath); reason != "" {
+			h.logStarDecline(d, reason)
+			return enginePlan{}, false
+		}
+	}
+	entries, excluded, err := engineQueryEntries(
 		ctx, local, d.Shape, d.Ctx.Database, d.Ctx.Measurement, d.WhereText, d.Preds, h.Pruner, h.Exclude,
 	)
 	if err != nil {
 		h.Logger.Warn().Err(err).Str("prefix", prefix).Msg("arcx: storage list failed; declining")
 		return enginePlan{}, false
 	}
+	if star && excluded > 0 {
+		// The engine's list dropped open-compaction files DuckDB's read may still
+		// union the columns of (starAnchor refuses the wrapper when the rewrite saw
+		// it; this is the router's own, later snapshot).
+		h.logStarDecline(d, "open-compaction files are excluded from the engine's list")
+		return enginePlan{}, false
+	}
 	var arr strings.Builder
 	arr.WriteByte('[')
 	n := 0
-	if d.Shape == ShapeScan && isStarProjection(d.Cols) {
-		// `*`'s column order is the read's FIRST file followed by the columns only the
-		// data files carry (union_by_name is first-seen). DuckDB's read lists the
-		// measurement's schema anchor first; the engine must list the SAME one, taken
-		// from the SQL DuckDB runs rather than a second registry lookup, which a TTL
-		// refresh, a concurrent ingest or the transform cache can make disagree. With
-		// no anchor there the first file is whichever data file each side lists
-		// first, which need not agree: `*` is not served.
-		anchor, ok := anchorFromConvertedSQL(h.ConvertedSQL, h.IsAnchorPath)
-		if !ok {
-			h.Logger.Debug().Msg("arcx: SELECT * without a schema anchor in the rewritten read; declining")
-			return enginePlan{}, false
-		}
+	if star {
 		arr.WriteString(quotePath(anchor))
 		arr.WriteString(", ")
 	}
@@ -403,6 +414,13 @@ func (h Deps) planEngine(ctx context.Context, d Decision) (enginePlan, bool) {
 		return enginePlan{}, false
 	}
 	return enginePlan{sql: sql, basePath: basePath, entries: entries}, true
+}
+
+// logStarDecline records why a `SELECT *` was not planned: the query goes to DuckDB.
+func (h Deps) logStarDecline(d Decision, reason string) {
+	h.Logger.Debug().Str("shape", d.Shape).Str("database", d.Ctx.Database).
+		Str("measurement", d.Ctx.Measurement).Str("reason", reason).
+		Msg("arcx: SELECT * not planned; declining")
 }
 
 // engineSQLFor builds the arcx SQL for a decision over a quoted path array.

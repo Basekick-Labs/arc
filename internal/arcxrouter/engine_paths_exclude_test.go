@@ -50,7 +50,7 @@ func TestEngineQueryEntries_ExcludesBeforePrunedOrFullListing(t *testing.T) {
 				write(output)
 				return []string{input}
 			}
-			actual, err := engineQueryEntries(ctx, local, shape, "db", "m", "time >= '2026-02-03T10:00:00Z' AND time < '2026-02-03T11:00:00Z'", nil, pruning.NewPartitionPruner(zerolog.Nop()), exclude)
+			actual, _, err := engineQueryEntries(ctx, local, shape, "db", "m", "time >= '2026-02-03T10:00:00Z' AND time < '2026-02-03T11:00:00Z'", nil, pruning.NewPartitionPruner(zerolog.Nop()), exclude)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -89,7 +89,7 @@ func TestEngineQueryEntries_SymlinkFallbackStillExcludesInputs(t *testing.T) {
 		t.Fatal(err)
 	}
 	exclude := func(context.Context, string) []string { return []string{"db/m/2026/02/03/in.parquet"} }
-	actual, err := engineQueryEntries(context.Background(), local, ShapeDateTruncCent, "db", "m", "time >= '2026-02-03T10:00:00Z' AND time < '2026-02-03T11:00:00Z'", nil, pruning.NewPartitionPruner(zerolog.Nop()), exclude)
+	actual, _, err := engineQueryEntries(context.Background(), local, ShapeDateTruncCent, "db", "m", "time >= '2026-02-03T10:00:00Z' AND time < '2026-02-03T11:00:00Z'", nil, pruning.NewPartitionPruner(zerolog.Nop()), exclude)
 	if err != nil {
 		t.Fatal(err)
 	}

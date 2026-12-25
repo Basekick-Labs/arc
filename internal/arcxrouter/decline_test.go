@@ -27,7 +27,8 @@ func TestCensusClassifySeparatesShapes(t *testing.T) {
 		{"SELECT host FROM cpu GROUP BY host HAVING count(host) // 2 > 1", "having"},
 		{"SELECT DISTINCT host FROM cpu", "distinct"},
 		{"SELECT host FROM cpu LIMIT 10 OFFSET 5", "offset"},
-		{"SELECT * FROM cpu", "star_projection"},
+		// A bare `*` routes since sel-1; `*` beside a column still declines here.
+		{"SELECT *, host FROM cpu", "star_projection"},
 		{"SELECT approx_quantile(value, 0.5) FROM cpu", "agg_fn"},
 		{"SELECT upper(host) FROM cpu", "fn_other"},
 		// Guards keep their own buckets (correctness gates, not missing features).

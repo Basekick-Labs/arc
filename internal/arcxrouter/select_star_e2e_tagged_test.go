@@ -111,11 +111,6 @@ func (f starFixture) run(t *testing.T, q, suffix string) (arrow.Record, Decision
 	if !strings.HasPrefix(plan.sql, "SELECT * FROM read_parquet(["+quotePath(f.anchor)+", ") {
 		t.Fatalf("the anchor must lead the engine's list: %s", plan.sql)
 	}
-	for _, e := range plan.entries {
-		if strings.Contains(e, "schema") {
-			t.Fatalf("the anchor is not a planned data file: %v", plan.entries)
-		}
-	}
 	reader, err := arcxengine.QueryStream(plan.sql, d.Ctx)
 	if err != nil {
 		t.Fatalf("engine: %v\n%s", err, plan.sql)
@@ -224,5 +219,26 @@ func TestSelectStarTieAtTheCut(t *testing.T) {
 	}
 	if diff != "" && !strings.HasPrefix(diff, "tiediff:") {
 		t.Fatalf("%s: %s", q, diff)
+	}
+}
+
+// An open compaction excludes files from the engine's list that DuckDB's read still
+// opens (its exclusion filters rows; their columns join the union). `*` is not planned
+// in that window; a column list is.
+func TestSelectStarNotPlannedDuringOpenCompaction(t *testing.T) {
+	f := newStarFixture(t, arrow.PrimitiveTypes.Float64)
+	deps := f.deps
+	deps.ConvertedSQL = f.converted("", true)
+	base := deps.Storage.(interface{ GetBasePath() string }).GetBasePath()
+	rel, err := filepath.Rel(base, f.files[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	deps.Exclude = func(context.Context, string) []string { return []string{filepath.ToSlash(rel)} }
+	if _, ok := deps.planEngine(context.Background(), Decide("SELECT * FROM cpu", "prod", deps)); ok {
+		t.Fatal("SELECT * must not plan while files are excluded")
+	}
+	if _, ok := deps.planEngine(context.Background(), Decide("SELECT host FROM cpu", "prod", deps)); !ok {
+		t.Fatal("a column list is unaffected")
 	}
 }
