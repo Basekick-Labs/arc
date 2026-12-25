@@ -53,6 +53,12 @@ func TestTierGuardAndStarAnchor(t *testing.T) {
 		{"unterminated", "SELECT * FROM read_parquet(['/up/schema/abc.parquet", "", "does not parse"},
 		{"unclosed list", "SELECT * FROM read_parquet(['/up/schema/abc.parquet' '/data/db/m/a.parquet'])", "", "does not parse"},
 		{"no read", "SELECT 1", "", "does not parse"},
+		{"path expression", "SELECT * FROM read_parquet('/data/db/m/' || 'a.parquet')", "", "does not parse"},
+		{"quoted call", "SELECT * FROM \"read_parquet\"(['/up/schema/abc.parquet', '/data/db/m/a.parquet'])", "", "does not parse"},
+		{"parquet_scan", "SELECT * FROM read_parquet(['/up/schema/abc.parquet', '/data/db/m/a.parquet']) UNION ALL SELECT * FROM parquet_scan('/x.parquet')", "", "does not parse"},
+		{"dot-dot", "SELECT * FROM read_parquet(['/up/schema/abc.parquet', '/data/db/m/../other/a.parquet'])", "", "not canonical"},
+		{"brace set", "SELECT * FROM read_parquet(['/up/schema/abc.parquet', '/data/db/m/{a,b}/x.parquet'])", "", "not canonical"},
+		{"column named like the wrapper's", "SELECT * FROM read_parquet(['/up/schema/abc.parquet', '/data/db/m/a.parquet']) WHERE host = '__arc_file'", "/up/schema/abc.parquet", ""},
 		{"empty", "", "", "does not parse"},
 	} {
 		reads, reason := tierGuard(c.sql, hot, isAnchor)

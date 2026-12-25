@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	sqlutil "github.com/basekick-labs/arc/internal/sql"
 	"github.com/basekick-labs/arc/internal/storage"
 )
 
@@ -55,9 +56,10 @@ func TestTierGuardEveryShape(t *testing.T) {
 		{"hot + cold", read(anchor, hotGlob, "s3://cold/prod/cpu/**/*.parquet"), false},
 		{"cold only", read(anchor, "gs://cold/prod/cpu/**/*.parquet"), false},
 		{"anchor only (cold-only, stale local files)", read(anchor), false},
-		{"open-compaction exclusion", "SELECT * FROM (SELECT * EXCLUDE (__arc_file) FROM " +
-			strings.TrimPrefix(read(anchor, hotGlob), "SELECT * FROM ") +
-			" WHERE __arc_file NOT IN ('" + filepath.ToSlash(file) + "'))", false},
+		// Built by the same helper the open-compaction path uses.
+		{"open-compaction exclusion", "SELECT * FROM " + sqlutil.ExcludeFiles(
+			strings.TrimPrefix(read(anchor, hotGlob), "SELECT * FROM "), "__arc_file",
+			[]string{quotePath(filepath.ToSlash(file))}), false},
 	}
 	for _, q := range []string{
 		"SELECT count(*) FROM cpu",

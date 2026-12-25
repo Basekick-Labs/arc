@@ -39,7 +39,17 @@ func convertedReads(sql string) (reads [][]string, ok bool) {
 			if end < 0 {
 				return nil, false
 			}
+			// A quoted function name is still a call DuckDB runs; this parser does not
+			// read it, so refuse rather than miss a read.
+			if strings.EqualFold(sql[i+1:i+1+end], call) {
+				return nil, false
+			}
 			i += end + 2
+		case len(sql)-i >= len("parquet_scan") && strings.EqualFold(sql[i:i+len("parquet_scan")], "parquet_scan") &&
+			(i == 0 || !isIdentByte(sql[i-1])):
+			// read_parquet's alias: the rewriter never emits it, so its reads are not
+			// ones this parser vouches for.
+			return nil, false
 		case len(sql)-i >= len(call) && strings.EqualFold(sql[i:i+len(call)], call) &&
 			(i == 0 || !isIdentByte(sql[i-1])):
 			rest := strings.TrimLeft(sql[i+len(call):], " \t\n")
@@ -48,7 +58,9 @@ func convertedReads(sql string) (reads [][]string, ok bool) {
 				continue
 			}
 			paths, after, pok := readPathArg(rest[1:])
-			if !pok {
+			// The first argument must END there (options follow a comma): a path
+			// expression such as `'/a/' || 'b'` is not a path this parser can vouch for.
+			if next := strings.TrimLeft(after, " \t\n"); !pok || !(strings.HasPrefix(next, ",") || strings.HasPrefix(next, ")")) {
 				return nil, false
 			}
 			reads = append(reads, paths)
@@ -102,8 +114,9 @@ func tierGuard(sql, hotPrefix string, isAnchor func(string) bool) (reads [][]str
 	if !ok || len(reads) == 0 {
 		return nil, "the rewritten read does not parse"
 	}
-	// api.openCompactionFileColumn: the exclusion wrapper's file-name column.
-	if strings.Contains(sql, "__arc_file") {
+	// sqlutil.ExcludeFiles with api.openCompactionFileColumn: the wrapper's file-name
+	// option.
+	if strings.Contains(sql, "filename='__arc_file'") {
 		return nil, "the read excludes open-compaction files"
 	}
 	local := 0
@@ -112,7 +125,13 @@ func tierGuard(sql, hotPrefix string, isAnchor func(string) bool) (reads [][]str
 			if isAnchor != nil && isAnchor(p) {
 				continue
 			}
-			if !strings.HasPrefix(filepath.ToSlash(p), hotPrefix) {
+			sp := filepath.ToSlash(p)
+			// `..` could climb out of the prefix after the string test, and a brace set
+			// could name another directory: the rewriter emits neither.
+			if strings.Contains(sp, "/../") || strings.HasSuffix(sp, "/..") || strings.ContainsAny(sp, "{}") {
+				return nil, "the read names a path that is not canonical"
+			}
+			if !strings.HasPrefix(sp, hotPrefix) {
 				return nil, "the read covers files outside the measurement's local directory (cold tier or remote)"
 			}
 			local++

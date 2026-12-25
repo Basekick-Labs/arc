@@ -11,7 +11,7 @@
 - **The fix.** The router now plans an arcx query only when the read DuckDB runs consists of the measurement's own local files (plus its schema anchor). Everything else goes to DuckDB, with the reason logged at debug level (`arcx: not planned`):
   - a read reaching the cold tier, or any remote path;
   - a read that lists no local data file (a cold-only measurement, or a range proven empty);
-  - a read during an open compaction.
+  - a read during an open compaction. A compaction whose input deletes failed stays open until the next cycle's recovery, so its measurement uses DuckDB until then.
 - **What still uses arcx on a tiered measurement:** a time range that only touches local (hot) data. In that case both engines read the same files.
 - arcx will answer cold-tier reads once the engine reads object storage.
 
