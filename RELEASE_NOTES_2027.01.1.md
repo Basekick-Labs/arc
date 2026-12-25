@@ -2,7 +2,7 @@
 
 > **Status:** Planned — January 2027 release.
 
-## Fix: arcx is not used for reads that touch the cold tier ([#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR))
+## Fix: arcx is not used for reads that touch the cold tier ([#2120](https://github.com/Basekick-Labs/arc/pull/2120))
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode, and tiering on. Stock builds have no arcx engine and are unchanged.
 
