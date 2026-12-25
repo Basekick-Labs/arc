@@ -1566,9 +1566,9 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 		if !(kw == "limit" && !seenLimit) && !(kw == "offset" && !seenOffset) {
 			break
 		}
-		if len(m.orderKeys) == 0 {
-			return fail() // an unordered LIMIT / OFFSET is nondeterministic
-		}
+		// arcX gl-1: without ORDER BY too — SQL leaves the rows to the engine and arcx
+		// returns the first groups of its deterministic order; the shadow checks
+		// membership, not identity (member.go).
 		c.next()
 		lt, tok := c.next()
 		if !tok || lt.kind != tokNum {

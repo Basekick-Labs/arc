@@ -109,7 +109,6 @@ func TestMultiTagDeclines(t *testing.T) {
 		"SELECT date_trunc('hour', time), host, region, count(*) FROM cpu GROUP BY 1, 2, 3", // bucket + 2 tags
 		"SELECT host, date_trunc('hour', time), region, count(*) FROM cpu GROUP BY 1, 2, 3", // same, bucket in the middle
 		"SELECT host, region, avg(x) FROM cpu GROUP BY host, region ORDER BY avg(x), host",  // tolerant key not last
-		"SELECT host, region, count(*) FROM cpu GROUP BY host, region LIMIT 5",              // unordered LIMIT
 		"SELECT host, region, count(*) FROM cpu GROUP BY 1, 3",                              // position at an aggregate
 		"SELECT host, region, mode(x) FROM cpu GROUP BY host, region",                       // grouped mode stays refused
 		"SELECT date_trunc('hour', time) AS host, host, count(*) FROM cpu GROUP BY 1, 2",    // bucket alias = tag key (engine declines)
