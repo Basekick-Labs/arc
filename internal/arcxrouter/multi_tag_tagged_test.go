@@ -63,7 +63,7 @@ func TestBuildMultiTagEngineSQL(t *testing.T) {
 func TestBuildMultiTagRejects(t *testing.T) {
 	paths := "['/p.parquet']"
 	for _, d := range []Decision{
-		{AggItems: []string{"a", "b", "count(*)"}, TagKeys: []string{"a", "A"}},                                                                    // repeated key
+		{AggItems: []string{"a", "A", "count(*)"}, TagKeys: []string{"a", "A"}},                                                                    // repeated key
 		{AggItems: []string{"a", "a", "count(*)"}, TagKeys: []string{"a", "a"}},                                                                    // repeated key and item
 		{AggItems: []string{"a", "b", "count(*)"}, TagKeys: []string{"a", "b; DROP"}},                                                              // unsafe key
 		{AggItems: []string{"a", "count(*)"}, TagKeys: []string{"a", "b"}},                                                                         // key not projected
@@ -99,7 +99,7 @@ func TestMultiTagEndToEnd(t *testing.T) {
 		       CASE WHEN r % 41 = 3 THEN NULL ELSE [5, -5, -2147483648, 2147483647, 0, 77][1 + (r * 13) % 6] END::INTEGER AS ClientIP,
 		       CASE WHEN r % 43 = 4 THEN NULL ELSE ((r * 17) % 40) * 1000000007 - 9 END::BIGINT AS WatchID,
 		       CASE WHEN r % 47 = 5 THEN NULL ELSE (r * 19) % 4 END::SMALLINT AS MobilePhone,
-		       CASE WHEN r % 53 = 6 THEN NULL ELSE ['', 'iPad', 'iPhone', 'A500'][1 + (r * 23) % 4] END AS MobilePhoneModel,
+		       CASE WHEN r % 53 = 6 THEN NULL ELSE ['', 'iPad', 'iPhone', 'A500'][1 + (r * 23 + r // 7) % 4] END AS MobilePhoneModel,
 		       (r % 2)::SMALLINT AS IsRefresh,
 		       CASE WHEN r % 59 = 7 THEN NULL ELSE (r * 29) % 2000 END::SMALLINT AS ResolutionWidth
 		FROM range(6000) t(r)
@@ -111,8 +111,10 @@ func TestMultiTagEndToEnd(t *testing.T) {
 	deps.AllowedDirs = []string{base + "/"}
 	ctx := context.Background()
 	queries := []string{}
+	six := map[string]bool{}
 	for _, c := range clickBenchMultiKey {
 		queries = append(queries, c.sql)
+		six[c.sql] = true
 	}
 	queries = append(queries,
 		// Unordered, 2–4 keys.
@@ -140,6 +142,10 @@ func TestMultiTagEndToEnd(t *testing.T) {
 		rec, err := arcxengine.Query(esql, d.Ctx)
 		if err != nil {
 			t.Fatalf("engine did not serve a routed multi-tag shape (%v):\n user %s\n engine %s", err, q, esql)
+		}
+		// The fixture must make each ClickBench LIMIT 10 actually cut.
+		if six[q] && rec.NumRows() != 10 {
+			t.Fatalf("%d rows, want a full LIMIT 10: %s", rec.NumRows(), q)
 		}
 		deps.ConvertedSQL = strings.Replace(q, "FROM hits", "FROM read_parquet('"+file+"')", 1)
 		diff, err := deps.compareToOracle(ctx, d, rec)

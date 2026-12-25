@@ -77,7 +77,7 @@ func TestBuildGroupedSQL(t *testing.T) {
 		t.Fatalf("got (%q, %t), want %q", got, ok, want)
 	}
 	// agg-3 bucket key + ORDER BY: the bucket text is REBUILT from the validated
-	// parts (BucketUnit/BucketCol), never taken from GroupKey.
+	// parts (BucketUnit/BucketCol), never taken from an item's text.
 	got, ok = buildGroupedSQL(Decision{
 		AggItems:   []string{"date_trunc('minute', time)", "count(*)", "avg(cpu_user)"},
 		BucketUnit: "minute",

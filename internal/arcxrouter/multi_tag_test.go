@@ -93,9 +93,13 @@ func TestMultiTagRecognized(t *testing.T) {
 
 func TestMultiTagDeclines(t *testing.T) {
 	for _, sql := range []string{
-		"SELECT a, b, c, d, e, count(*) FROM m GROUP BY a, b, c, d, e",                      // fifth key (maxTagKeys)
-		"SELECT host, host, count(*) FROM cpu GROUP BY host",                                // repeated key
-		"SELECT host, HOST, count(*) FROM cpu GROUP BY host, HOST",                          // repeated, other case
+		"SELECT a, b, c, d, e, count(*) FROM m GROUP BY a, b, c, d, e", // fifth key (maxTagKeys)
+		"SELECT host, host, count(*) FROM cpu GROUP BY host",           // repeated key
+		"SELECT host, HOST, count(*) FROM cpu GROUP BY host, HOST",     // repeated, other case
+		// Positional GROUP BY covers both items, so only the select-list repeat
+		// check stands between these and the engine (lens 3 M1: mutation-proven).
+		"SELECT host, host, count(*) FROM cpu GROUP BY 1, 2",
+		"SELECT host, HOST, count(*) FROM cpu GROUP BY 1, 2",
 		"SELECT host, count(*) FROM cpu GROUP BY host, region",                              // unprojected GROUP BY key
 		"SELECT host, region, count(*) FROM cpu GROUP BY host",                              // projected key not grouped
 		"SELECT host, region, count(*) FROM cpu GROUP BY host, region, host",                // duplicate GROUP BY ref
@@ -108,6 +112,8 @@ func TestMultiTagDeclines(t *testing.T) {
 		"SELECT host, region, count(*) FROM cpu GROUP BY host, region LIMIT 5",              // unordered LIMIT
 		"SELECT host, region, count(*) FROM cpu GROUP BY 1, 3",                              // position at an aggregate
 		"SELECT host, region, mode(x) FROM cpu GROUP BY host, region",                       // grouped mode stays refused
+		"SELECT date_trunc('hour', time) AS host, host, count(*) FROM cpu GROUP BY 1, 2",    // bucket alias = tag key (engine declines)
+		"SELECT host, date_trunc('hour', time) AS HOST, count(*) FROM cpu GROUP BY 1, 2",    // same, other case
 	} {
 		if m, ok := eligibleShape(sql); ok && m.shape == ShapeScanAggGrouped {
 			t.Fatalf("must not match scan_agg_grouped: %s (keys %v)", sql, m.tagKeys)
@@ -115,14 +121,32 @@ func TestMultiTagDeclines(t *testing.T) {
 	}
 }
 
-// The 4-key cap is the harness's, stated in one place.
-func TestMaxTagKeysIsTheHarnessCount(t *testing.T) {
+// maxTagKeys keys route. The cap is the count arcX's multikey differential proves;
+// this pins the value so raising it is a deliberate, reviewed change.
+func TestMaxTagKeysRoutes(t *testing.T) {
 	keys := []string{"a", "b", "c", "d"}
 	sql := "SELECT " + strings.Join(keys, ", ") + ", count(*) FROM m GROUP BY " + strings.Join(keys, ", ")
 	if len(keys) != maxTagKeys {
-		t.Fatalf("maxTagKeys = %d; extend arcX tests/multikey_topn_differential.rs before changing it", maxTagKeys)
+		t.Fatalf("maxTagKeys = %d: extend arcX tests/multikey_topn_differential.rs before changing it", maxTagKeys)
 	}
 	if m, ok := eligibleShape(sql); !ok || len(m.tagKeys) != maxTagKeys {
 		t.Fatalf("%d keys must route: %s", maxTagKeys, sql)
+	}
+}
+
+// The no-GROUP-BY early exit (before the WHERE is re-serialized) must not change
+// what a plain scan matches, including a WHERE literal that spells `group by`.
+func TestMultiColumnScanUnaffectedByGroupByProbe(t *testing.T) {
+	for _, sql := range []string{
+		"SELECT time, host, usage_idle FROM cpu WHERE host = 'a' AND usage_idle > 1 ORDER BY time LIMIT 10",
+		"SELECT host, region FROM cpu WHERE region = 'group by'",
+		"SELECT a, b, c, d FROM m WHERE a > 1 OR b = 'x'",
+	} {
+		if m, ok := eligibleShape(sql); !ok || m.shape != ShapeScan {
+			t.Fatalf("should still be a scan: %s (got %q, %t)", sql, m.shape, ok)
+		}
+	}
+	if hasGroupBy([]token{{kind: tokStr, str: "group by"}}) {
+		t.Fatal("a string literal must not count as GROUP BY")
 	}
 }

@@ -288,7 +288,7 @@ type hNode struct {
 	l, r *hNode // hBin children; l is the operand of hNeg / hParen
 	text string // the emitted text of the whole node
 	info havingRefInfo
-	tag  bool  // hRef: the bare tag key
+	tag  bool  // hRef: one of the bare tag keys
 	tok  token // hLit
 }
 
@@ -512,7 +512,7 @@ func isZeroSci(n *hNode) bool {
 
 // arithNodeOK checks every node of a derived-comparison operand: references the
 // engine can type in arithmetic (an aggregate item other than bool_*, regr_count
-// and the time-typed min/max; never the tag key — Arc tags are VARCHAR — nor the
+// and the time-typed min/max; never a tag key — its type is invisible here (ClickBench keys are integers) — nor the
 // bucket alias), servable literals, no constant-only binary node (DuckDB folds it
 // in INTEGER/DECIMAL), no negative-zero DOUBLE.
 func arithNodeOK(n *hNode) bool {

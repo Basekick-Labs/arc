@@ -289,9 +289,12 @@ func RunArrow(ctx context.Context, d Decision, h Handler, mode Mode) (reader arr
 		h.runShadowAsync(ctx, d, plan.sql)
 		return nil, false // DuckDB serves in shadow
 	case ModeServe:
+		t0 := time.Now()
 		r, err := arcxengine.QueryStream(plan.sql, d.Ctx)
 		if err != nil {
-			if _, unsupported := err.(arcxengine.ErrUnsupported); !unsupported && !h.logRemovedBeforeRead(d, plan, err) {
+			if _, unsupported := err.(arcxengine.ErrUnsupported); unsupported {
+				h.logServeDecline(d, time.Since(t0), "arcx serve (arrow)")
+			} else if !h.logRemovedBeforeRead(d, plan, err) {
 				h.Logger.Error().Err(err).Str("shape", d.Shape).Str("sql", sqlutil.ForLog(plan.sql)).
 					Msg("arcx serve (arrow): engine ERROR; falling back to DuckDB")
 				h.Metrics.ArcxServeError(d.Shape)
@@ -484,7 +487,8 @@ func buildScanAggSQL(d Decision, pathArray string) (string, bool) {
 
 // buildGroupedSQL constructs the engine SQL for the allow-listed grouped class:
 // `SELECT <items> FROM read_parquet([...]) [WHERE <tree>] GROUP BY <keys>`. Items
-// re-validate as agg-1 aggregate items (`isAggItem`) or exactly the bare key;
+// re-validate as agg-1 aggregate items (`isAggItem`), the rebuilt bucket, or
+// exactly one of the bare tag keys;
 // decline rather than emit unsafe SQL — same defense-in-depth as the other
 // builders. WhereText is reserializeWhere's rebuilt-from-validated-tokens text,
 // the same already-reviewed injection surface the scan/agg builders emit.
@@ -547,6 +551,7 @@ func buildGroupedSQL(d Decision, pathArray string) (string, bool) {
 	b.WriteString("SELECT ")
 	for i, item := range d.AggItems {
 		alias := itemAlias(d.AggAliases, i)
+		tag := tagIndex(d.TagKeys, item, sawTag)
 		switch {
 		case isAggItem(item):
 			sawAgg = true
@@ -555,8 +560,8 @@ func buildGroupedSQL(d Decision, pathArray string) (string, bool) {
 		case bucketText != "" && item == bucketText && !sawBucket:
 			sawBucket = true
 			keyPositions = append(keyPositions, i+1)
-		case tagIndex(d.TagKeys, item, sawTag) >= 0:
-			sawTag[tagIndex(d.TagKeys, item, sawTag)] = true
+		case tag >= 0:
+			sawTag[tag] = true
 			keyPositions = append(keyPositions, i+1)
 		default:
 			return "", false
@@ -1137,7 +1142,7 @@ func (h Deps) compareToOracle(ctx context.Context, d Decision, rec arrow.Record)
 		return compareAgg(rec, oracle, d.AggItems), nil
 	}
 	if d.Shape == ShapeScanAggGrouped {
-		// agg-3c: keys are every NON-aggregate item (a bare tag and/or a bucket
+		// keys are every NON-aggregate item (bare tags and/or a bucket
 		// — the item texts were re-serialized by the recognizer, so isAggItem
 		// is the robust discriminator; no bucket-text reconstruction needed).
 		var keyCols []int
@@ -1182,15 +1187,11 @@ func (h Deps) compareToOracle(ctx context.Context, d Decision, rec arrow.Record)
 // decline; on a real error it alarms and falls back too (Phase 1 keeps DuckDB the
 // safety net rather than surfacing arcx errors to users).
 func (h Deps) runServe(c *fiber.Ctx, ctx context.Context, d Decision, plan enginePlan, start time.Time) bool {
+	t0 := time.Now()
 	reader, err := arcxengine.QueryStream(plan.sql, d.Ctx)
 	if err != nil {
 		if _, unsupported := err.(arcxengine.ErrUnsupported); unsupported {
-			// Fallback is the router contract (gotcha #4); the debug line exists
-			// because a shape can route and still decline mid-scan (mk-1: the group
-			// ceiling, until gm-3), and serve mode otherwise leaves no trace of it.
-			// No metric yet: ArcxServeDeclined is a ledgered follow-up.
-			h.Logger.Debug().Err(err).Str("shape", d.Shape).
-				Msg("arcx serve: engine declined an eligible shape; falling back to DuckDB")
+			h.logServeDecline(d, time.Since(t0), "arcx serve")
 			return false
 		}
 		if h.logRemovedBeforeRead(d, plan, err) {
@@ -1216,6 +1217,19 @@ func (h Deps) runServe(c *fiber.Ctx, ctx context.Context, d Decision, plan engin
 	// A file removed while the stream runs surfaces from Err as a
 	// *FileVanishedError (#1357).
 	return h.ServeStream(c, h.vanishChecked(reader, d, plan), start)
+}
+
+// logServeDecline records an engine decline on a serve path. Falling back is the
+// router contract (gotcha #4); the line exists because a shape can route and still
+// decline mid-scan (mk-1: the group ceiling, until gm-3), and serve mode otherwise
+// leaves no trace. arcx_elapsed is the engine work the fallback threw away. The
+// FFI carries no decline reason (by contract), so the line cannot say why; no
+// metric yet — serve outcome counters are a ledgered follow-up. Debug: it fires on
+// every such query, and a disabled zerolog level costs nothing.
+func (h Deps) logServeDecline(d Decision, elapsed time.Duration, path string) {
+	h.Logger.Debug().Str("shape", d.Shape).Int("tag_keys", len(d.TagKeys)).
+		Dur("arcx_elapsed", elapsed).
+		Msg(path + ": engine declined an eligible shape; falling back to DuckDB")
 }
 
 // vanishChecked wraps a serve-mode engine reader so a mid-stream failure
