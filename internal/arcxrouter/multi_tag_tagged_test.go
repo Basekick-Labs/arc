@@ -188,6 +188,7 @@ func TestServeDeclineIsLogged(t *testing.T) {
 	deps.AllowedDirs = []string{base + "/"}
 	deps.Mode = ModeServe
 	deps.Logger = zerolog.New(&buf).Level(zerolog.DebugLevel)
+	deps.Metrics = &outcomeRecorder{}
 	d := Decide("SELECT time, SearchPhrase, count(*) FROM hits GROUP BY 1, 2", "clickbench", deps)
 	if !d.Eligible || len(d.TagKeys) != 2 {
 		t.Fatalf("should route with two tag keys: %+v", d)

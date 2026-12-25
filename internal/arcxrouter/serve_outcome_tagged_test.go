@@ -1,0 +1,157 @@
+// Serve outcome counters: every serve-mode engine call lands in exactly one
+// bucket, through the real engine. The recorder embeds a nil Metrics, so any
+// OTHER metric call on these paths panics — which also proves a serve error no
+// longer reaches the shadow `error` counter.
+
+//go:build cgo && arcx_engine
+
+package arcxrouter
+
+import (
+	"context"
+	"database/sql"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/gofiber/fiber/v2"
+
+	"github.com/basekick-labs/arc/internal/metrics"
+)
+
+type outcomeRecorder struct {
+	Metrics  // nil: any method other than ArcxServeOutcome panics
+	outcomes []string
+}
+
+func (r *outcomeRecorder) ArcxServeOutcome(_, outcome string) {
+	r.outcomes = append(r.outcomes, outcome)
+}
+
+// serveFixture writes clickbench/hits/.../a.parquet: a good file, or garbage
+// that the engine fails to read (an execution error, not a decline).
+func serveFixture(t *testing.T, corrupt bool) (Deps, *outcomeRecorder, string) {
+	t.Helper()
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	base := t.TempDir()
+	dir := filepath.Join(base, "clickbench", "hits", "2026", "02", "03", "10")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "a.parquet")
+	if corrupt {
+		if err := os.WriteFile(file, []byte("PAR1this is not a parquet footerPAR1"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	} else if _, err := db.Exec(`COPY (SELECT TIMESTAMPTZ '2026-02-03 10:00:00+00' + to_seconds(r) AS time,
+		['a', 'b'][1 + r % 2] AS SearchPhrase FROM range(100) t(r)) TO '` + file + `' (FORMAT parquet)`); err != nil {
+		t.Fatal(err)
+	}
+	rec := &outcomeRecorder{}
+	deps := newLocalDeps(t, base)
+	deps.DB = db
+	deps.AllowedDirs = []string{base + "/"}
+	deps.Mode = ModeServe
+	deps.Metrics = rec
+	return deps, rec, file
+}
+
+func decide(t *testing.T, deps Deps, q string) Decision {
+	t.Helper()
+	d := Decide(q, "clickbench", deps)
+	if !d.Eligible {
+		t.Fatalf("should route: %s", q)
+	}
+	return d
+}
+
+func wantOutcomes(t *testing.T, rec *outcomeRecorder, want ...string) {
+	t.Helper()
+	if len(rec.outcomes) != len(want) {
+		t.Fatalf("outcomes %v, want %v", rec.outcomes, want)
+	}
+	for i := range want {
+		if rec.outcomes[i] != want[i] {
+			t.Fatalf("outcomes %v, want %v", rec.outcomes, want)
+		}
+	}
+}
+
+const (
+	servedQuery   = "SELECT SearchPhrase, count(*) FROM hits GROUP BY 1"
+	declinedQuery = "SELECT time, SearchPhrase, count(*) FROM hits GROUP BY 1, 2" // raw timestamp key
+)
+
+func TestServeOutcomeArrowServed(t *testing.T) {
+	deps, rec, _ := serveFixture(t, false)
+	r, served := RunArrow(context.Background(), decide(t, deps, servedQuery), deps, ModeServe)
+	if !served || r == nil {
+		t.Fatal("should serve")
+	}
+	r.Release()
+	wantOutcomes(t, rec, metrics.ServeServed)
+}
+
+func TestServeOutcomeArrowDeclined(t *testing.T) {
+	deps, rec, _ := serveFixture(t, false)
+	if _, served := RunArrow(context.Background(), decide(t, deps, declinedQuery), deps, ModeServe); served {
+		t.Fatal("the engine must decline a raw timestamp key")
+	}
+	wantOutcomes(t, rec, metrics.ServeDeclined)
+}
+
+func TestServeOutcomeArrowError(t *testing.T) {
+	deps, rec, _ := serveFixture(t, true)
+	if _, served := RunArrow(context.Background(), decide(t, deps, servedQuery), deps, ModeServe); served {
+		t.Fatal("a corrupt file cannot serve")
+	}
+	wantOutcomes(t, rec, metrics.ServeError)
+}
+
+// A planned file removed before the engine reads it is DuckDB's to answer, not an
+// arcx error: planned, removed, then queried.
+func TestServeOutcomeFileRemoved(t *testing.T) {
+	deps, rec, file := serveFixture(t, false)
+	d := decide(t, deps, servedQuery)
+	plan, ok := deps.planEngine(context.Background(), d)
+	if !ok {
+		t.Fatal("planEngine declined")
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := deps.serveQuery(d, plan, "arcx serve"); ok {
+		t.Fatal("a removed file cannot serve")
+	}
+	wantOutcomes(t, rec, metrics.ServeFileRemoved)
+}
+
+func TestServeOutcomeRunServeServedAndNoStreamer(t *testing.T) {
+	deps, rec, _ := serveFixture(t, false)
+	d := decide(t, deps, servedQuery)
+	plan, ok := deps.planEngine(context.Background(), d)
+	if !ok {
+		t.Fatal("planEngine declined")
+	}
+	// No streamer wired: the reader is released and DuckDB answers.
+	if deps.runServe(nil, context.Background(), d, plan, time.Now()) {
+		t.Fatal("no streamer: must fall back")
+	}
+	wantOutcomes(t, rec, metrics.ServeNoStreamer)
+
+	rec.outcomes = nil
+	deps.ServeStream = func(_ *fiber.Ctx, r array.RecordReader, _ time.Time) bool {
+		r.Release()
+		return true
+	}
+	if !deps.runServe(nil, context.Background(), d, plan, time.Now()) {
+		t.Fatal("with a streamer: must serve")
+	}
+	wantOutcomes(t, rec, metrics.ServeServed)
+}

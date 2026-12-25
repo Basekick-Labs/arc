@@ -395,10 +395,14 @@ func (m arcxMetrics) ArcxShadowError(shape string) {
 	metrics.Get().IncArcxShadowOutcome(metrics.ShadowError)
 	m.logger.Warn().Str("shape", shape).Msg("arcx shadow: error metric")
 }
-func (m arcxMetrics) ArcxServeError(shape string) {
-	// SERVE-path engine failure. Kept out of the shadow counters so a serve-mode
-	// dashboard does not report "shadow errors" while no shadow run exists.
-	m.logger.Warn().Str("shape", shape).Msg("arcx serve: error metric")
+func (m arcxMetrics) ArcxServeOutcome(shape, outcome string) {
+	// Kept out of the shadow counters so a serve-mode dashboard does not report
+	// "shadow errors" while no shadow run exists. Only the alarm bucket logs: the
+	// router already logged the cause, and `served` fires on every served query.
+	metrics.Get().IncArcxServeOutcome(outcome)
+	if outcome == metrics.ServeError {
+		m.logger.Warn().Str("shape", shape).Msg("arcx serve: error metric")
+	}
 }
 func (m arcxMetrics) ArcxShadowOracleError(shape string) {
 	metrics.Get().IncArcxShadowOutcome(metrics.ShadowOracleError)

@@ -108,10 +108,13 @@ type Metrics interface {
 	// class returned a different (equally valid) member of that class (res-2).
 	ArcxShadowTieDivergence(shape string)
 	ArcxShadowError(shape string)
-	// ArcxServeError: an engine failure on the SERVE path. Separate from
-	// ArcxShadowError because feeding both into one counter made a serve-mode
-	// dashboard read "shadow errors > 0" while no shadow comparison was running.
-	ArcxServeError(shape string)
+	// ArcxServeOutcome: one serve-mode engine call's outcome, `outcome` one of
+	// metrics.Serve{Served,Declined,Error,FileRemoved,NoStreamer}. Every engine
+	// call on a serve path lands in exactly one, so the counts sum to calls. Kept
+	// apart from the shadow outcomes: feeding a serve error into the shadow
+	// counter made a serve-mode dashboard read "shadow errors > 0" while no shadow
+	// comparison ran.
+	ArcxServeOutcome(shape, outcome string)
 	// ArcxShadowOracleError: the DuckDB oracle failed. Says nothing about arcx,
 	// but must be counted or the outcome buckets no longer sum to attempts.
 	ArcxShadowOracleError(shape string)
@@ -289,18 +292,11 @@ func RunArrow(ctx context.Context, d Decision, h Handler, mode Mode) (reader arr
 		h.runShadowAsync(ctx, d, plan.sql)
 		return nil, false // DuckDB serves in shadow
 	case ModeServe:
-		t0 := time.Now()
-		r, err := arcxengine.QueryStream(plan.sql, d.Ctx)
-		if err != nil {
-			if _, unsupported := err.(arcxengine.ErrUnsupported); unsupported {
-				h.logServeDecline(d, time.Since(t0), "arcx serve (arrow)")
-			} else if !h.logRemovedBeforeRead(d, plan, err) {
-				h.Logger.Error().Err(err).Str("shape", d.Shape).Str("sql", sqlutil.ForLog(plan.sql)).
-					Msg("arcx serve (arrow): engine ERROR; falling back to DuckDB")
-				h.Metrics.ArcxServeError(d.Shape)
-			}
+		r, ok := h.serveQuery(d, plan, "arcx serve (arrow)")
+		if !ok {
 			return nil, false
 		}
+		h.Metrics.ArcxServeOutcome(d.Shape, metrics.ServeServed)
 		// A file removed while the stream runs surfaces from Err as a
 		// *FileVanishedError (#1357).
 		r = h.vanishChecked(r, d, plan)
@@ -1187,27 +1183,18 @@ func (h Deps) compareToOracle(ctx context.Context, d Decision, rec arrow.Record)
 // decline; on a real error it alarms and falls back too (Phase 1 keeps DuckDB the
 // safety net rather than surfacing arcx errors to users).
 func (h Deps) runServe(c *fiber.Ctx, ctx context.Context, d Decision, plan enginePlan, start time.Time) bool {
-	t0 := time.Now()
-	reader, err := arcxengine.QueryStream(plan.sql, d.Ctx)
-	if err != nil {
-		if _, unsupported := err.(arcxengine.ErrUnsupported); unsupported {
-			h.logServeDecline(d, time.Since(t0), "arcx serve")
-			return false
-		}
-		if h.logRemovedBeforeRead(d, plan, err) {
-			return false
-		}
-		h.Logger.Error().Err(err).Str("shape", d.Shape).Str("sql", sqlutil.ForLog(plan.sql)).
-			Msg("arcx serve: engine ERROR; falling back to DuckDB")
-		h.Metrics.ArcxShadowError(d.Shape)
+	reader, ok := h.serveQuery(d, plan, "arcx serve")
+	if !ok {
 		return false
 	}
 	if h.ServeStream == nil {
 		// No streamer wired (shadow-only build/config) — release the reader (this
 		// frees its current batch and drops the engine stream) and fall back.
 		reader.Release()
+		h.Metrics.ArcxServeOutcome(d.Shape, metrics.ServeNoStreamer)
 		return false
 	}
+	h.Metrics.ArcxServeOutcome(d.Shape, metrics.ServeServed)
 	// ServeStream owns the reader across the async wire writer: it must
 	// runtime.KeepAlive(reader) until AFTER the last batch is encoded — a reader
 	// that goes unreachable mid-encode is the design doc's FFI use-after-free
@@ -1219,12 +1206,41 @@ func (h Deps) runServe(c *fiber.Ctx, ctx context.Context, d Decision, plan engin
 	return h.ServeStream(c, h.vanishChecked(reader, d, plan), start)
 }
 
+// serveQuery runs the engine for a serve path. On failure it logs, counts the
+// outcome (declined / file_removed / error) and returns ok=false: the caller falls
+// back to DuckDB. On success the caller owns the reader and counts what it does
+// with it (served / no_streamer), so every engine call lands in one bucket.
+func (h Deps) serveQuery(d Decision, plan enginePlan, path string) (array.RecordReader, bool) {
+	t0 := time.Now()
+	reader, err := arcxengine.QueryStream(plan.sql, d.Ctx)
+	if err == nil {
+		return reader, true
+	}
+	switch {
+	case isUnsupported(err):
+		h.logServeDecline(d, time.Since(t0), path)
+		h.Metrics.ArcxServeOutcome(d.Shape, metrics.ServeDeclined)
+	case h.logRemovedBeforeRead(d, plan, err):
+		h.Metrics.ArcxServeOutcome(d.Shape, metrics.ServeFileRemoved)
+	default:
+		h.Logger.Error().Err(err).Str("shape", d.Shape).Str("sql", sqlutil.ForLog(plan.sql)).
+			Msg(path + ": engine ERROR; falling back to DuckDB")
+		h.Metrics.ArcxServeOutcome(d.Shape, metrics.ServeError)
+	}
+	return nil, false
+}
+
+func isUnsupported(err error) bool {
+	_, ok := err.(arcxengine.ErrUnsupported)
+	return ok
+}
+
 // logServeDecline records an engine decline on a serve path. Falling back is the
 // router contract (gotcha #4); the line exists because a shape can route and still
 // decline mid-scan (mk-1: the group ceiling, until gm-3), and serve mode otherwise
 // leaves no trace. arcx_elapsed is the engine work the fallback threw away. The
-// FFI carries no decline reason (by contract), so the line cannot say why; no
-// metric yet — serve outcome counters are a ledgered follow-up. Debug, because it
+// FFI carries no decline reason (by contract), so the line cannot say why; the
+// count is metrics.ServeDeclined (serveQuery). Debug, because it
 // fires on every such query; the message concatenation runs even when debug is
 // off, one small allocation per decline, against an engine run already wasted.
 func (h Deps) logServeDecline(d Decision, elapsed time.Duration, path string) {

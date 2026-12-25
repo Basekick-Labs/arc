@@ -4727,6 +4727,32 @@ write_page_index = false      # true writes column + offset indexes (no reader i
 Env vars: `ARC_INGEST_MAX_ROW_GROUP_ROWS`, `ARC_INGEST_WRITE_PAGE_INDEX`.
 Measurements: plannings `Arc/Arc_research_ingest_writer_knobs.md`.
 
+## New: arcx serve outcomes in the JSON metrics, and serve errors no longer count as shadow errors
+
+Applies only to Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) and run with
+`ARC_ROUTER=serve`. Stock builds and the default `shadow` mode are unchanged; the new counters read 0
+there.
+
+The JSON metrics endpoint has a new `arcx_serve` map. Each time the serve path runs the arcx engine
+it counts exactly one of:
+- `served`: arcx returned a result and it was sent to the client. Whether the stream then completed
+  is counted, as for every query, in `query_engine_executions` under `arcx`.
+- `declined`: arcx does not serve this query; DuckDB answered.
+- `error`: arcx failed; DuckDB answered. This is the one to alert on.
+- `file_removed`: a file the query planned to read was removed first (compaction, retention or a
+  delete); DuckDB answered. Not an arcx fault.
+- `no_streamer`: arcx returned a result but this configuration cannot stream it; DuckDB answered.
+- `invalid` stays 0 unless Arc itself records an unknown outcome.
+
+`served / (served + declined + error + file_removed)` is the share of routed queries arcx answered
+itself. Before this change the serve path counted none of these: a decline left no trace at all.
+
+**Upgrade note:** an arcx engine failure on the JSON / MessagePack serve path used to be counted in
+`arcx_shadow.error`, even on a node running no shadow comparisons. It is now counted in
+`arcx_serve.error` only, so `arcx_shadow.error` counts shadow failures alone. The Arrow IPC serve path
+counted its failures nowhere and now counts them in `arcx_serve.error` too. The `arcx serve: error
+metric` warning is still logged for each one.
+
 ## arcx router: grouped queries with two to four tag keys route to the engine ([#2114](https://github.com/Basekick-Labs/arc/pull/2114))
 
 A grouped query with up to four plain column keys, such as `GROUP BY host, region`, now routes to
