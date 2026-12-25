@@ -44,6 +44,16 @@ func memberRec(t *testing.T, users []*int64, phrases []*string) arrow.Record {
 func i64(v int64) *int64   { return &v }
 func str(v string) *string { return &v }
 
+// mq builds the membership query for every row of rec (record → key tuples → SQL).
+func mq(base string, nItems int, keyCols []int, buckets map[int]bool, rec arrow.Record) (string, []any, bool) {
+	rows, _ := pickRows(int(rec.NumRows()))
+	keys, ok := recordKeys(rec, keyCols, buckets, rows)
+	if !ok {
+		return "", nil, false
+	}
+	return memberQuery(base, nItems, keyCols, buckets, keys)
+}
+
 const memberBase = "SELECT UserID, SearchPhrase, count(*) FROM read_parquet(['/p.parquet'], union_by_name=true) GROUP BY 1, 2"
 
 // The SQL text depends only on positions and on which keys are NULL — never on a
@@ -56,8 +66,8 @@ func TestMemberQueryTextIndependentOfValues(t *testing.T) {
 	b := memberRec(t, []*int64{i64(-9223372036854775807), nil, i64(42)},
 		[]*string{str("'; DROP TABLE t; --"), str("é"), nil})
 	defer b.Release()
-	qa, argsA, okA := memberQuery(memberBase, 3, []int{0, 1}, nil, a)
-	qb, argsB, okB := memberQuery(memberBase, 3, []int{0, 1}, nil, b)
+	qa, argsA, okA := mq(memberBase, 3, []int{0, 1}, nil, a)
+	qb, argsB, okB := mq(memberBase, 3, []int{0, 1}, nil, b)
 	if !okA || !okB {
 		t.Fatal("both must build")
 	}
@@ -83,7 +93,7 @@ func TestMemberQueryTextIndependentOfValues(t *testing.T) {
 	// A different NULL pattern is a different text (that is the only thing it encodes).
 	c := memberRec(t, []*int64{i64(1), i64(2), i64(3)}, []*string{str("x"), str("y"), nil})
 	defer c.Release()
-	if qc, _, _ := memberQuery(memberBase, 3, []int{0, 1}, nil, c); qc == qa {
+	if qc, _, _ := mq(memberBase, 3, []int{0, 1}, nil, c); qc == qa {
 		t.Fatal("a different NULL pattern must change the text")
 	}
 }
@@ -113,7 +123,7 @@ func TestMemberQueryTypesAndBuckets(t *testing.T) {
 		"bool":   {arrow.FixedWidthTypes.Boolean, func(b array.Builder) { b.(*array.BooleanBuilder).Append(true) }, true},
 	} {
 		r := mk(c.dt, c.app)
-		q, args, ok := memberQuery(base, 2, []int{0}, nil, r)
+		q, args, ok := mq(base, 2, []int{0}, nil, r)
 		r.Release()
 		if !ok || !strings.HasSuffix(q, "WHERE (c1 = ?)") || !reflect.DeepEqual(args, []any{c.want}) {
 			t.Fatalf("%s: (%q, %#v, %t)", name, q, args, ok)
@@ -122,19 +132,19 @@ func TestMemberQueryTypesAndBuckets(t *testing.T) {
 	// A time-bucket key compares as epoch µs.
 	ts := &arrow.TimestampType{Unit: arrow.Microsecond, TimeZone: "UTC"}
 	r := mk(ts, func(b array.Builder) { b.(*array.TimestampBuilder).Append(arrow.Timestamp(1_700_000_000_000_000)) })
-	q, args, ok := memberQuery(base, 2, []int{0}, map[int]bool{0: true}, r)
+	q, args, ok := mq(base, 2, []int{0}, map[int]bool{0: true}, r)
 	r.Release()
 	if !ok || !strings.HasSuffix(q, "WHERE (epoch_us(c1) = ?)") || !reflect.DeepEqual(args, []any{int64(1_700_000_000_000_000)}) {
 		t.Fatalf("bucket: (%q, %#v, %t)", q, args, ok)
 	}
 	// A float key, or a timestamp that is not the bucket, is not bound: the caller skips.
 	r = mk(arrow.PrimitiveTypes.Float64, func(b array.Builder) { b.(*array.Float64Builder).Append(1.5) })
-	if _, _, ok := memberQuery(base, 2, []int{0}, nil, r); ok {
+	if _, _, ok := mq(base, 2, []int{0}, nil, r); ok {
 		t.Fatal("a float key must not bind")
 	}
 	r.Release()
 	r = mk(ts, func(b array.Builder) { b.(*array.TimestampBuilder).Append(1) })
-	if _, _, ok := memberQuery(base, 2, []int{0}, nil, r); ok {
+	if _, _, ok := mq(base, 2, []int{0}, nil, r); ok {
 		t.Fatal("a non-bucket timestamp key must not bind")
 	}
 	r.Release()

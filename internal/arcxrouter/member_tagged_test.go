@@ -9,6 +9,7 @@ package arcxrouter
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -194,9 +195,9 @@ func TestUnorderedLimitMembershipCatchesWrongAnswers(t *testing.T) {
 	ghost.Release()
 }
 
-// Above memberVerifyMaxKeys the first memberVerifyMaxKeys rows are verified exactly and
-// the full count is still checked: a wrong cell among the first rows, or a short answer
-// of any size, is caught.
+// Above memberVerifyMaxKeys a stride sample of rows is verified (arcx's and DuckDB's),
+// the full count and every key's uniqueness are still checked, and a clean result is a
+// skip_cap: a wrong cell on a sampled row, a short answer or a repeated key is caught.
 func TestUnorderedLimitMembershipAboveTheKeyCap(t *testing.T) {
 	e := memberFixture(t)
 	q := "SELECT UserID, SearchPhrase, COUNT(*) FROM hits GROUP BY UserID, SearchPhrase LIMIT 2000"
@@ -232,4 +233,113 @@ func TestUnorderedLimitMembershipAboveTheKeyCap(t *testing.T) {
 		t.Fatalf("a repeated key outside the sample must mismatch, got %q", diff)
 	}
 	dup.Release()
+}
+
+// faultFixture: two files sharing a small key domain (7 SearchEngineID groups, each in
+// both files) and a column a WHERE can filter on, so a router fault — a dropped WHERE, a
+// missing file — changes the aggregates of the groups DuckDB picks.
+func faultFixture(t *testing.T) (Deps, [2]string) {
+	t.Helper()
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	base := t.TempDir()
+	var files [2]string
+	for i := range files {
+		dir := filepath.Join(base, "clickbench", "hits", "2026", "02", "03", fmt.Sprintf("1%d", i))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		files[i] = filepath.Join(dir, "a.parquet")
+		if _, err := db.Exec(fmt.Sprintf(`COPY (SELECT TIMESTAMPTZ '2026-02-03 1%d:00:00+00' + to_seconds(r %% 3600) AS time,
+			(r %% 7)::SMALLINT AS SearchEngineID, ((r * 37 + %d) %% 1000)::BIGINT AS v
+			FROM range(5000) t(r)) TO '%s' (FORMAT parquet)`, i, i*11, files[i])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deps := newLocalDeps(t, base)
+	deps.DB = db
+	deps.AllowedDirs = []string{base + "/"}
+	return deps, files
+}
+
+// faultVerdict runs the engine SQL of `faulty` (a decision as a faulty router would
+// build it) over `pathArray`, builds the membership base the same faulty way, and
+// verifies against DuckDB running the USER's correct query over both files.
+func faultVerdict(t *testing.T, deps Deps, files [2]string, faulty Decision, pathArray, userSQL string) string {
+	t.Helper()
+	engineSQL, ok := engineSQLFor(faulty, pathArray)
+	if !ok {
+		t.Fatalf("engineSQLFor declined: %+v", faulty)
+	}
+	rec, err := arcxengine.Query(engineSQL, faulty.Ctx)
+	if err != nil {
+		t.Fatalf("engine: %v\n%s", err, engineSQL)
+	}
+	defer rec.Release()
+	faulty.memberSQL = memberSQLFor(faulty, enginePlan{sql: engineSQL, pathArray: pathArray})
+	deps.ConvertedSQL = strings.Replace(userSQL, "FROM hits",
+		"FROM read_parquet(['"+files[0]+"', '"+files[1]+"'], union_by_name=true)", 1)
+	diff, err := deps.compareToOracle(context.Background(), faulty, rec)
+	if err != nil {
+		t.Fatalf("oracle: %v", err)
+	}
+	return diff
+}
+
+// Arc deep review H1, kept as a permanent negative test: the membership check must not
+// re-check arcx only against arcx's own (router-built) input. A router that dropped the
+// WHERE builds both the engine SQL and the membership base without it; DuckDB's own
+// answer to the user's query must expose that — in the window case (LIMIT below the group
+// count) and the full-set case (LIMIT above it) alike.
+func TestMembershipCatchesARouterThatDropsTheWhere(t *testing.T) {
+	deps, files := faultFixture(t)
+	for _, limit := range []int{3, 30} {
+		q := fmt.Sprintf("SELECT SearchEngineID, count(*) AS c, sum(v) AS s FROM hits WHERE v > 500 GROUP BY SearchEngineID LIMIT %d", limit)
+		d := Decide(q, "clickbench", deps)
+		if !d.Eligible || !isUnorderedLimit(d) || d.WhereText == "" {
+			t.Fatalf("should route with a WHERE: %s", q)
+		}
+		plan, ok := deps.planEngine(context.Background(), d)
+		if !ok {
+			t.Fatal("planEngine declined")
+		}
+		// Sanity: the correct router verifies.
+		if v := faultVerdict(t, deps, files, d, plan.pathArray, q); v != "" {
+			t.Fatalf("LIMIT %d: the correct router must verify, got %q", limit, v)
+		}
+		faulty := d
+		faulty.WhereText = ""
+		v := faultVerdict(t, deps, files, faulty, plan.pathArray, q)
+		if v == "" || strings.HasPrefix(v, skipPrefix) {
+			t.Fatalf("LIMIT %d: a dropped WHERE must be a mismatch, got %q", limit, v)
+		}
+	}
+}
+
+// The same for a router that reads one file too few: the engine SQL and the membership
+// base both miss it; DuckDB's own answer (over every file) must expose that.
+func TestMembershipCatchesARouterThatDropsAFile(t *testing.T) {
+	deps, files := faultFixture(t)
+	oneFile := "[" + quotePath(files[0]) + "]"
+	for _, limit := range []int{3, 30} {
+		q := fmt.Sprintf("SELECT SearchEngineID, count(*) AS c FROM hits GROUP BY SearchEngineID LIMIT %d", limit)
+		d := Decide(q, "clickbench", deps)
+		if !d.Eligible || !isUnorderedLimit(d) {
+			t.Fatalf("should route: %s", q)
+		}
+		plan, ok := deps.planEngine(context.Background(), d)
+		if !ok || !strings.Contains(plan.pathArray, files[1]) {
+			t.Fatalf("planEngine must list both files: %q", plan.pathArray)
+		}
+		if v := faultVerdict(t, deps, files, d, plan.pathArray, q); v != "" {
+			t.Fatalf("LIMIT %d: the correct router must verify, got %q", limit, v)
+		}
+		v := faultVerdict(t, deps, files, d, oneFile, q)
+		if v == "" || strings.HasPrefix(v, skipPrefix) {
+			t.Fatalf("LIMIT %d: a dropped file must be a mismatch, got %q", limit, v)
+		}
+	}
 }

@@ -285,8 +285,7 @@ func Run(c *fiber.Ctx, d Decision, h Handler, mode Mode, start time.Time) (handl
 
 	switch mode {
 	case ModeShadow:
-		d.memberSQL = memberSQLFor(d, plan)
-		h.runShadowAsync(ctx, d, plan.sql)
+		h.runShadowAsync(ctx, d, plan)
 		return false // DuckDB always serves in shadow
 	case ModeServe:
 		return h.runServe(c, ctx, d, plan, start)
@@ -312,8 +311,7 @@ func RunArrow(ctx context.Context, d Decision, h Handler, mode Mode) (reader arr
 	}
 	switch mode {
 	case ModeShadow:
-		d.memberSQL = memberSQLFor(d, plan)
-		h.runShadowAsync(ctx, d, plan.sql)
+		h.runShadowAsync(ctx, d, plan)
 		return nil, false // DuckDB serves in shadow
 	case ModeServe:
 		r, ok := h.serveQuery(d, plan, "arcx serve (arrow)")
@@ -963,7 +961,7 @@ var shadowSlots = make(chan struct{}, 2)
 // doubling latency and pool pressure on a path that never serves. The context is DETACHED
 // (context.WithoutCancel) because the request's ctx is cancelled the moment the handler
 // returns, which would cancel the oracle query we just launched.
-func (h Deps) runShadowAsync(ctx context.Context, d Decision, engineSQL string) {
+func (h Deps) runShadowAsync(ctx context.Context, d Decision, plan enginePlan) {
 	select {
 	case shadowSlots <- struct{}{}:
 	default:
@@ -981,7 +979,10 @@ func (h Deps) runShadowAsync(ctx context.Context, d Decision, engineSQL string) 
 				h.Metrics.ArcxShadowPanic(d.Shape)
 			}
 		}()
-		h.runShadow(detached, d, engineSQL)
+		// gl-1: the membership base is built here, after the slot is taken, so a shed
+		// sample never pays for a second path-array-sized string on the request path.
+		d.memberSQL = memberSQLFor(d, plan)
+		h.runShadow(detached, d, plan.sql)
 	}()
 }
 
@@ -1214,30 +1215,25 @@ func (h Deps) verifyTopNTieFull(ctx context.Context, d Decision, rec arrow.Recor
 	return classifyVerify(v, tieDiff), nil
 }
 
-// verifyMembership is the gl-1 shadow check (member.go): arcx's row count must equal
-// DuckDB's (rows is the user query's own result, only counted), and re-aggregating just
-// the keys arcx returned must reproduce arcx's rows exactly — so every group is real,
-// its cells are right, and none repeats. DuckDB's choice of rows is never compared: it
-// is arbitrary. Above memberVerifyMaxKeys the check is a skip_cap; a query error or
-// timeout is an oracle error; neither is ever a match.
+// verifyMembership is the gl-1 shadow check (member.go). DuckDB's choice of rows for an
+// unordered LIMIT is arbitrary, so it is never compared directly; what SQL promises is:
+//
+//  1. arcx returns as many groups as DuckDB (rows: the user query's own result, read
+//     one past arcx's count);
+//  2. when DuckDB returned every group (no OFFSET, fewer rows than the LIMIT), arcx
+//     returns exactly those — a strict comparison against the USER's query;
+//  3. otherwise: no group repeats in arcx's answer; re-aggregating arcx's keys through
+//     the router-built base reproduces arcx's rows (an engine fault); and re-aggregating
+//     DuckDB's OWN keys through the same base reproduces DuckDB's rows. The last ties
+//     the router-built query to the user's: a dropped WHERE, a wrong item or a missing
+//     file changes the base's answer for DuckDB's groups (Arc deep review H1 — without
+//     it, arcx was only re-checked against its own input).
+//
+// Each key-targeted query binds at most memberVerifyMaxKeys keys; past that a stride
+// sample is bound and a clean result is a skip_cap, never a match on partial evidence.
+// A query error or timeout is an oracle error.
 func (h Deps) verifyMembership(ctx context.Context, d Decision, rec arrow.Record, rows *sql.Rows) (string, error) {
 	n := int(rec.NumRows())
-	// The count is checked first and in full, at any size. Counting stops one past arcx's
-	// count: the mismatch is then known, and an arcx that returned too few rows must not
-	// make the shadow walk a huge DuckDB result.
-	duck := 0
-	for duck <= n && rows.Next() {
-		duck++
-	}
-	if err := rows.Err(); err != nil {
-		return "", err
-	}
-	if n == 0 || duck != n {
-		return memberDiff(n, duck, ""), nil
-	}
-	if d.memberSQL == "" {
-		return skipPrefix + "could not build the membership base query", nil
-	}
 	var keyCols []int
 	buckets := map[int]bool{}
 	for i, item := range d.AggItems {
@@ -1249,60 +1245,151 @@ func (h Deps) verifyMembership(ctx context.Context, d Decision, rec arrow.Record
 			buckets[i] = true // the one non-tag key item is the time bucket
 		}
 	}
-	// No group may repeat — checked over EVERY row, locally: a repeated key leaves the
-	// count unchanged, and past the cap the targeted query only sees a sample.
-	all, err := groupedFromArcx(rec, keyCols)
+	duck, err := groupedFromRowsN(rows, keyCols, n+1)
 	if err != nil {
+		return "", err
+	}
+	if n == 0 || len(duck) != n {
+		return memberDiff(n, len(duck), ""), nil
+	}
+	if d.Offset == 0 && (!d.HasLimit || n < d.Limit) {
+		// DuckDB returned every group: the answer is fully determined, so compare
+		// strictly against the user's own query.
+		return memberDiff(n, n, compareGrouped(rec, duck, d.AggItems, keyCols, d.HavingUnstable)), nil
+	}
+	if d.memberSQL == "" {
+		return skipPrefix + "could not build the membership base query", nil
+	}
+	// No group may repeat — over EVERY row, locally, keys only: a repeated key leaves
+	// the count unchanged, and past the cap the targeted query only sees a sample.
+	if dup, err := arcxKeysRepeat(rec, keyCols); err != nil {
 		return skipPrefix + "arcx grouped decode error: " + err.Error(), nil
+	} else if dup {
+		return memberDiff(n, n, "a group key repeats in arcx's answer (values withheld)"), nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, fullVerifyTimeout)
+	defer cancel()
+
+	// arcx's rows through the base: an engine fault.
+	aIdx, aSampled := pickRows(n)
+	aKeys, ok := recordKeys(rec, keyCols, buckets, aIdx)
+	if !ok {
+		return skipPrefix + "a key value the membership check cannot bind", nil
+	}
+	sub := rec
+	if aSampled {
+		s, err := takeRows(rec, aIdx)
+		if err != nil {
+			return skipPrefix + "could not sample the arcx result: " + err.Error(), nil
+		}
+		defer s.Release()
+		sub = s
+	}
+	oracleA, err := h.memberOracle(ctx, d, keyCols, buckets, aKeys)
+	if err != nil {
+		return "", err
+	}
+	if v := memberDiff(n, n, compareGrouped(sub, oracleA, d.AggItems, keyCols, d.HavingUnstable)); v != "" {
+		return v, nil
+	}
+
+	// DuckDB's own rows through the same base: a router fault.
+	dIdx, dSampled := pickRows(n)
+	dSub := make([]groupedRow, len(dIdx))
+	for i, r := range dIdx {
+		dSub[i] = duck[r]
+	}
+	oracleD, err := h.memberOracle(ctx, d, keyCols, buckets, groupedRowKeys(dSub))
+	if err != nil {
+		return "", err
+	}
+	switch v := compareGroupedRows(dSub, oracleD, d.AggItems, keyCols, d.HavingUnstable); {
+	case v == "":
+	case strings.HasPrefix(v, skipPrefix), strings.HasPrefix(v, "argdiff:"), strings.HasPrefix(v, "oraclediff:"):
+		return v, nil
+	default:
+		return "unordered LIMIT: the router-built query disagrees with DuckDB's own answer: " + v, nil
+	}
+	if aSampled || dSampled {
+		return skipCapPrefix + fmt.Sprintf("unordered LIMIT: count, unique keys and stride samples of %d of %d groups (arcx's and DuckDB's) verified — not a full membership proof", memberVerifyMaxKeys, n), nil
+	}
+	return "", nil
+}
+
+// memberOracle runs one key-targeted membership query (member.go) and decodes it.
+func (h Deps) memberOracle(ctx context.Context, d Decision, keyCols []int, buckets map[int]bool, keys [][]memberKey) ([]groupedRow, error) {
+	q, args, ok := memberQuery(d.memberSQL, len(d.AggItems), keyCols, buckets, keys)
+	if !ok {
+		return nil, errMembershipQuery
+	}
+	orows, err := h.DB.QueryContext(ctx, q, args...)
+	if err != nil {
+		// Class only in the shadow's diff and log: DuckDB's conversion errors quote
+		// column values and bound parameters.
+		return nil, errMembershipQuery
+	}
+	defer orows.Close()
+	out, err := groupedFromRows(orows, keyCols)
+	if err != nil {
+		return nil, errMembershipQuery
+	}
+	return out, nil
+}
+
+// arcxKeysRepeat reports whether any group key appears twice in rec, decoding the key
+// columns only (no aggregate cells).
+func arcxKeysRepeat(rec arrow.Record, keyCols []int) (bool, error) {
+	cols := make([]arrow.Array, len(keyCols))
+	fields := make([]arrow.Field, len(keyCols))
+	idx := make([]int, len(keyCols))
+	for j, kc := range keyCols {
+		if kc < 0 || kc >= int(rec.NumCols()) {
+			return false, fmt.Errorf("key col %d out of %d", kc, rec.NumCols())
+		}
+		cols[j] = rec.Column(kc)
+		fields[j] = rec.Schema().Field(kc)
+		idx[j] = j
+	}
+	keysOnly := array.NewRecord(arrow.NewSchema(fields, nil), cols, rec.NumRows())
+	defer keysOnly.Release()
+	all, err := groupedFromArcx(keysOnly, idx)
+	if err != nil {
+		return false, err
 	}
 	normalizeNullParts(all)
 	sort.Slice(all, func(i, j int) bool { return groupedLess(&all[i], &all[j]) })
 	for i := 1; i < len(all); i++ {
 		if groupedKeyEq(&all[i-1], &all[i]) {
-			return memberDiff(n, duck, "a group key repeats in arcx's answer (values withheld)"), nil
+			return true, nil
 		}
 	}
-	// The key-targeted query's cost is rows scanned × keys bound (DuckDB pushes the OR
-	// into the scan, not just above the aggregate), so it binds at most
-	// memberVerifyMaxKeys keys — past that, a stride sample across the whole answer
-	// (the first rows would all come from gm-3's pass 0).
-	sub, sampled := rec, false
-	if n > memberVerifyMaxKeys {
-		s, err := takeRows(rec, strideRows(n, memberVerifyMaxKeys))
-		if err != nil {
-			return skipPrefix + "could not sample the arcx result: " + err.Error(), nil
-		}
-		defer s.Release()
-		sub, sampled = s, true
-	}
-	q, args, ok := memberQuery(d.memberSQL, len(d.AggItems), keyCols, buckets, sub)
-	if !ok {
-		return skipPrefix + "a key value the membership check cannot bind", nil
-	}
-	ctx, cancel := context.WithTimeout(ctx, fullVerifyTimeout)
-	defer cancel()
-	orows, err := h.DB.QueryContext(ctx, q, args...)
-	if err != nil {
-		// Class only: DuckDB's conversion errors quote both column values and bound
-		// parameters, and shadow diffs and logs withhold values.
-		return "", errMembershipQuery
-	}
-	defer orows.Close()
-	oracle, err := groupedFromRows(orows, keyCols)
-	if err != nil {
-		return "", errMembershipQuery
-	}
-	v := memberDiff(n, duck, compareGrouped(sub, oracle, d.AggItems, keyCols, d.HavingUnstable))
-	if v == "" && sampled {
-		// The count, every key's uniqueness and the sampled rows hold, but the other
-		// rows were not re-aggregated: a skip for size, never a match on partial evidence.
-		return skipCapPrefix + fmt.Sprintf("unordered LIMIT: count, unique keys and a stride sample of %d of %d groups verified (not a full membership proof)", memberVerifyMaxKeys, n), nil
-	}
-	return v, nil
+	return false, nil
 }
 
-// errMembershipQuery is the gl-1 membership query's failure, by class (see above).
-var errMembershipQuery = errors.New("unordered LIMIT membership query failed (driver message withheld: it can quote key values)")
+// groupedRowKeys turns decoded rows' key parts into bound membership keys: a
+// time-bucket part is already epoch µs (groupedFromRows), which is what the query
+// compares the bucket column with.
+func groupedRowKeys(rows []groupedRow) [][]memberKey {
+	out := make([][]memberKey, len(rows))
+	for i, r := range rows {
+		out[i] = make([]memberKey, len(r.keys))
+		for j, p := range r.keys {
+			switch {
+			case p.isNull:
+				out[i][j] = memberKey{null: true}
+			case p.isI:
+				out[i][j] = memberKey{v: p.i}
+			default:
+				out[i][j] = memberKey{v: p.s}
+			}
+		}
+	}
+	return out
+}
+
+// errMembershipQuery is the gl-1 membership query's failure, by class (see above). Arc's
+// database layer may still log the driver's own message at its query-failure log.
+var errMembershipQuery = errors.New("unordered LIMIT membership query failed (driver message withheld from the shadow diff: it can quote key values)")
 
 // groupedOracle runs one shadow verification query built from the decision. A
 // non-empty skip means the query could not be built (our side, never an alarm).

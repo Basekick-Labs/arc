@@ -20,6 +20,7 @@
     - Accepted risk: an arcx `max` that wrongly returned NaN over NaN-free data would be recorded the same way. The comparator cannot see the statistics; the engine's differential tests guard this case.
   - The same DuckDB shortcut applies when the float `max` sits beside other aggregates (`SELECT max(v), count(*)`). That multi-aggregate comparison still reports it as a mismatch. It is a known false alarm, tracked for a follow-up.
 - **±0 for float min / max:** shadow compares numerically, so -0 equals +0. DuckDB picks the sign of a zero by encounter order, and its two supported versions differ.
+
 ## New: the arcx engine answers grouped queries with LIMIT or OFFSET and no ORDER BY (ClickBench Q18)
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) and run
@@ -46,24 +47,33 @@ SearchPhrase LIMIT 10`. Until now it always ran on DuckDB.
   changed during the query) never runs, so the query answers instead of failing.
 
 **How shadow mode checks it.** Shadow mode cannot compare rows with DuckDB, since its pick is
-arbitrary. Instead it checks what SQL promises:
+arbitrary. Instead it checks what SQL promises, against DuckDB's own run of the user's query:
 - arcx returned the same number of groups as DuckDB;
-- re-aggregating only the groups arcx returned, in DuckDB, gives exactly arcx's rows. So every
-  group exists, its aggregates are right, and none appears twice.
+- when DuckDB returned every group (no `OFFSET`, fewer groups than the `LIMIT`), arcx returned
+  exactly those groups with the same aggregates;
+- otherwise, no group appears twice in arcx's answer. Re-aggregating in DuckDB only the groups arcx
+  returned gives exactly arcx's rows, and doing the same for the groups DuckDB returned gives
+  exactly DuckDB's rows. The second check ties the query Arc builds for arcx (filters, aggregates,
+  the files read) to the user's own query: a wrong filter or a missing file shows up as a mismatch.
 
 How the check works:
-- The returned key values are passed as bound query parameters, never as SQL text, and NULL keys
-  are matched with `IS NULL`.
-- The re-aggregation reads the same files the engine read. The group count comes from DuckDB's own
-  run of the query.
-- With more than 100 returned groups (for example an `OFFSET` with no `LIMIT`), the count is still
-  checked in full, and the first 100 groups are re-aggregated and verified.
+- The key values are passed as bound query parameters, never as SQL text, and NULL keys are matched
+  with `IS NULL`.
+- The re-aggregation reads the files the engine read; the group count and DuckDB's own rows come
+  from DuckDB's run of the user's query.
+- With more than 100 returned groups (for example an `OFFSET` with no `LIMIT`), the count and the
+  no-repeats check still cover every group. 100 groups spread across the answer, from each side, are
+  re-aggregated. The result is counted as a capped skip (`arcx_shadow.skipped_cap`), never as a
+  match, because the other groups were not re-aggregated.
 
 **What to watch:**
 - A failure counts in `arcx_shadow.mismatch` and logs `arcx shadow: MISMATCH` with a diff starting
   `unordered LIMIT`.
-- A failure of the check query itself counts in `arcx_shadow.oracle_error`. Its message is withheld,
-  because DuckDB's errors can quote data values.
+- A large window that passed its sample counts in `arcx_shadow.skipped_cap`. A key whose type the
+  check cannot pass as a parameter counts in `arcx_shadow.skipped_host`.
+- A failure of the check query itself counts in `arcx_shadow.oracle_error`. The shadow's own log
+  line withholds DuckDB's message, because it can quote data values. Arc's database layer may still
+  log the driver's message where it logs failed queries.
 
 ## New: the arcx engine answers grouped queries with `OFFSET`, and shadow mode checks float-ordered top-N ties more strictly ([#2113](https://github.com/Basekick-Labs/arc/pull/2113))
 

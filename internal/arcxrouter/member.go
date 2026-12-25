@@ -75,14 +75,66 @@ func takeRows(rec arrow.Record, rows []int) (arrow.Record, error) {
 	return out, nil
 }
 
+// memberKey is one bound key cell of a membership query: a value, or NULL.
+type memberKey struct {
+	v    any
+	null bool
+}
+
+// pickRows chooses which of n rows a membership query binds: all of them up to
+// memberVerifyMaxKeys, else a stride sample (sampled=true).
+func pickRows(n int) (rows []int, sampled bool) {
+	if n <= memberVerifyMaxKeys {
+		rows = make([]int, n)
+		for i := range rows {
+			rows[i] = i
+		}
+		return rows, false
+	}
+	return strideRows(n, memberVerifyMaxKeys), true
+}
+
+// recordKeys reads the key tuples of the given rows of an arcx record. ok=false when a
+// key value has a type the check cannot bind (the caller skips).
+func recordKeys(rec arrow.Record, keyCols []int, bucketCols map[int]bool, rows []int) ([][]memberKey, bool) {
+	for _, kc := range keyCols {
+		if kc < 0 || kc >= int(rec.NumCols()) {
+			return nil, false
+		}
+	}
+	out := make([][]memberKey, len(rows))
+	for i, r := range rows {
+		if r < 0 || r >= int(rec.NumRows()) {
+			return nil, false
+		}
+		out[i] = make([]memberKey, len(keyCols))
+		for j, kc := range keyCols {
+			v, isNull, ok := keyArg(rec.Column(kc), r, bucketCols[kc])
+			if !ok {
+				return nil, false
+			}
+			out[i][j] = memberKey{v: v, null: isNull}
+		}
+	}
+	return out, true
+}
+
 // memberQuery builds the key-targeted verification query over `base` — the engine SQL
-// with no LIMIT / OFFSET, reading with union_by_name — for the groups in `rec`.
-// keyCols are the key columns' select positions; bucketCols the subset that are a time
-// bucket (compared as epoch µs). ok=false when a key value has a type the check cannot
-// bind (the caller skips).
-func memberQuery(base string, nItems int, keyCols []int, bucketCols map[int]bool, rec arrow.Record) (string, []any, bool) {
-	if nItems < 1 || rec.NumRows() < 1 || len(keyCols) == 0 {
+// with no LIMIT / OFFSET, reading with union_by_name — for the given key tuples (one
+// per row, in keyCols order). keyCols are the key columns' select positions;
+// bucketCols the subset that are a time bucket (compared as epoch µs). The SQL text
+// depends only on the positions and on which keys are NULL: every value is a bound
+// parameter.
+func memberQuery(base string, nItems int, keyCols []int, bucketCols map[int]bool, keys [][]memberKey) (string, []any, bool) {
+	if nItems < 1 || len(keys) == 0 || len(keyCols) == 0 {
 		return "", nil, false
+	}
+	names := make([]string, len(keyCols))
+	for j, kc := range keyCols {
+		if kc < 0 || kc >= nItems {
+			return "", nil, false
+		}
+		names[j] = "c" + strconv.Itoa(kc+1)
 	}
 	var b strings.Builder
 	b.WriteString("SELECT * FROM (")
@@ -96,35 +148,28 @@ func memberQuery(base string, nItems int, keyCols []int, bucketCols map[int]bool
 		b.WriteString(strconv.Itoa(i + 1))
 	}
 	b.WriteString(") WHERE ")
-	for _, kc := range keyCols {
-		if kc < 0 || kc >= int(rec.NumCols()) || kc >= nItems {
+	args := make([]any, 0, len(keys)*len(keyCols))
+	for r, tuple := range keys {
+		if len(tuple) != len(keyCols) {
 			return "", nil, false
 		}
-	}
-	args := make([]any, 0, int(rec.NumRows())*len(keyCols))
-	for r := 0; r < int(rec.NumRows()); r++ {
 		if r > 0 {
 			b.WriteString(" OR ")
 		}
 		b.WriteByte('(')
-		for j, kc := range keyCols {
+		for j, k := range tuple {
 			if j > 0 {
 				b.WriteString(" AND ")
 			}
-			col := "c" + strconv.Itoa(kc+1)
-			v, isNull, ok := keyArg(rec.Column(kc), r, bucketCols[kc])
-			if !ok {
-				return "", nil, false
-			}
 			switch {
-			case isNull:
-				b.WriteString(col + " IS NULL")
-			case bucketCols[kc]:
-				b.WriteString("epoch_us(" + col + ") = ?")
-				args = append(args, v)
+			case k.null:
+				b.WriteString(names[j] + " IS NULL")
+			case bucketCols[keyCols[j]]:
+				b.WriteString("epoch_us(" + names[j] + ") = ?")
+				args = append(args, k.v)
 			default:
-				b.WriteString(col + " = ?")
-				args = append(args, v)
+				b.WriteString(names[j] + " = ?")
+				args = append(args, k.v)
 			}
 		}
 		b.WriteByte(')')
@@ -134,9 +179,10 @@ func memberQuery(base string, nItems int, keyCols []int, bucketCols map[int]bool
 
 // keyArg is the bound value of one key cell: integers as int64 (DuckDB compares a
 // SMALLINT / INTEGER / BIGINT column with an int64 parameter correctly — probed through
-// the duckdb-go driver), strings and Booleans as themselves, a bucket timestamp as its
-// epoch µs. Any other type (a float key — which the engine does not group on) is not
-// bound: ok=false.
+// the duckdb-go driver), strings as themselves, a bucket timestamp as its epoch µs. Any
+// other type (a float key — which the engine does not group on) is not bound: ok=false.
+// The Uint32 and Boolean arms are defensive: the comparator's key decoder rejects those
+// key types first today, so such a run is a host skip before it gets here.
 func keyArg(col arrow.Array, i int, bucket bool) (v any, isNull, ok bool) {
 	if col.IsNull(i) {
 		return nil, true, true

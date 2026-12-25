@@ -50,7 +50,9 @@ import "sync/atomic"
 //
 //	skipped_shed  — no shadow slot (sampling under load). THIS is the one that
 //	                made a deterministic bug look intermittent.
-//	skipped_cap   — result exceeded ShadowMaxRows
+//	skipped_cap   — a size cap: the result exceeded ShadowMaxRows, a verification read
+//	                passed its row cap (go-1), or an unordered LIMIT was verified only
+//	                on a sample (gl-1: count, unique keys, stride samples)
 //	skipped_host  — host-side assembly or render failure (our bug, not arcx's)
 var arcxShadowOutcomes = [...]string{
 	"match",
