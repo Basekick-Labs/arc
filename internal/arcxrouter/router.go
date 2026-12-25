@@ -406,11 +406,29 @@ func (h Deps) planEngine(ctx context.Context, d Decision) (enginePlan, bool) {
 			return enginePlan{}, false
 		}
 	}
-	entries, excluded, err := engineQueryEntries(
-		ctx, local, d.Shape, d.Ctx.Database, d.Ctx.Measurement, d.WhereText, d.Preds, h.Pruner, h.Exclude,
+	// DuckDB's read is the measurement's whole `**` glob (unpruned) when every data
+	// path in it is that glob: the engine's full listing then reads the same tree
+	// (entries-parity).
+	duckUnpruned := true
+	for _, r := range reads {
+		for _, p := range r {
+			if isAnchor != nil && isAnchor(p) {
+				continue
+			}
+			if filepath.ToSlash(p) != hotPrefix+"**/*.parquet" {
+				duckUnpruned = false
+			}
+		}
+	}
+	entries, excluded, refuse, err := engineQueryEntries(
+		ctx, local, d.Shape, d.Ctx.Database, d.Ctx.Measurement, d.WhereText, d.Preds, h.Pruner, h.Exclude, duckUnpruned,
 	)
 	if err != nil {
 		h.Logger.Warn().Err(err).Str("prefix", prefix).Msg("arcx: storage list failed; declining")
+		return enginePlan{}, false
+	}
+	if refuse != "" {
+		h.logPlanDecline(d, refuse)
 		return enginePlan{}, false
 	}
 	if excluded > 0 {

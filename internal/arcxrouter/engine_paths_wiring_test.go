@@ -33,7 +33,7 @@ func TestBuildEngineSQL_UsesTestedFileSelection(t *testing.T) {
 			return true
 		})
 	}
-	if call == nil || len(call.Args) != 9 {
+	if call == nil || len(call.Args) != 10 {
 		t.Fatal("planEngine does not call the tested selector with pruning and exclusions")
 	}
 	for index, name := range map[int]string{7: "Pruner", 8: "Exclude"} {

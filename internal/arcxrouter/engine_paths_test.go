@@ -37,7 +37,7 @@ func TestEngineParquetEntries_PrunesToTimeRange(t *testing.T) {
 	}
 
 	whereText := "time >= '2026-02-03T10:15:00Z' AND time <= '2026-02-03T12:00:00Z'"
-	entries, ok := engineParquetEntries(
+	entries, ok, _ := engineParquetEntries(
 		context.Background(), local, ShapeDateTruncCent, "prod", "cpu", whereText,
 		nil, pruning.NewPartitionPruner(zerolog.Nop()),
 	)
@@ -91,7 +91,7 @@ func TestEngineParquetEntries_DeclinesUnsafeOrUnboundedShapes(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if entries, ok := engineParquetEntries(
+			if entries, ok, _ := engineParquetEntries(
 				context.Background(), local, tt.shape, "prod", "cpu", tt.whereText, tt.preds, pruner,
 			); ok || entries != nil {
 				t.Fatalf("expected no narrowing, got entries %v", entries)
@@ -124,7 +124,7 @@ func TestEngineParquetEntries_UsesFlatScanTimeBounds(t *testing.T) {
 		{col: "time", op: ">=", str: "2026-02-03T10:15:00Z", isStr: true},
 		{col: "time", op: "<", str: "2026-02-03T12:00:00Z", isStr: true},
 	}
-	entries, ok := engineParquetEntries(
+	entries, ok, _ := engineParquetEntries(
 		context.Background(), local, ShapeScan, "prod", "cpu", "", preds,
 		pruning.NewPartitionPruner(zerolog.Nop()),
 	)
@@ -145,7 +145,7 @@ func TestEngineParquetEntries_CancelledContextDeclines(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	whereText := "time >= '2026-02-03T10:00:00Z' AND time < '2026-02-03T12:00:00Z'"
-	if entries, ok := engineParquetEntries(
+	if entries, ok, _ := engineParquetEntries(
 		ctx, local, ShapeDateTruncCent, "prod", "cpu", whereText,
 		nil, pruning.NewPartitionPruner(zerolog.Nop()),
 	); ok || entries != nil {

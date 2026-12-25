@@ -43,6 +43,23 @@ func withLocalRead(t *testing.T, deps Deps, database, measurement string) Deps {
 	return deps
 }
 
+// withPrunedRead is withLocalRead for a rewrite the pruner narrowed: the measurement's
+// listed partition directories (relative to it), each `<dir>/*.parquet`.
+func withPrunedRead(t *testing.T, deps Deps, database, measurement string, dirs ...string) Deps {
+	t.Helper()
+	p, err := storage.GetStoragePath(deps.Storage, database, measurement)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := strings.TrimSuffix(p, "**/*.parquet")
+	var q []string
+	for _, d := range dirs {
+		q = append(q, quotePath(root+d+"/*.parquet"))
+	}
+	deps.ConvertedSQL = "SELECT * FROM read_parquet([" + strings.Join(q, ", ") + "], hive_partitioning=false)"
+	return deps
+}
+
 // touchParquet creates an empty file at base/rel so List finds it.
 func touchParquet(t *testing.T, base, rel string) {
 	t.Helper()
@@ -173,7 +190,7 @@ func TestBuildEngineSQL_Agg_FilteredListsOnlyMatchingPartitions(t *testing.T) {
 	} {
 		touchParquet(t, base, rel)
 	}
-	deps := withLocalRead(t, newLocalDeps(t, base), "prod", "cpu")
+	deps := withPrunedRead(t, newLocalDeps(t, base), "prod", "cpu", "2026/02/03/10", "2026/02/03/11", "2026/02/03")
 	d := Decision{
 		Eligible:  true,
 		Shape:     ShapeDateTruncCent,

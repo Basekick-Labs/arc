@@ -2,6 +2,19 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Fix: arcx is not used when a measurement's files would be read differently by DuckDB ([#2121](https://github.com/Basekick-Labs/arc/pull/2121))
+
+**Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
+
+- **The bug.** The router builds the arcx engine's file list itself, while DuckDB expands its glob patterns. For a few file layouts the two disagree, and in `serve` mode arcx could answer from a different set of files:
+  - a dot-prefixed `.parquet` file;
+  - a file name the storage layer refuses (for example over 250 bytes);
+  - a symlink anywhere under the measurement (DuckDB follows symlinked files, and directories matched by `*`, and silently skips broken ones);
+  - a directory named like a `.parquet` file;
+  - an unreadable partition directory;
+  - a `.parquet` file outside the `{year}/{month}/{day}[/{hour}]` folders, when DuckDB's read is limited to those folders (for example a `10.bak/` copy, which arcx would have counted twice).
+- **The fix.** When the router meets any of these, it does not plan the query; DuckDB answers it, and the reason is logged at debug level (`arcx: not planned`). Arc itself never writes these layouts, so a measurement written only by Arc is unaffected.
+
 ## Fix: arcx is not used for reads that touch the cold tier ([#2120](https://github.com/Basekick-Labs/arc/pull/2120))
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode, and tiering on. Stock builds have no arcx engine and are unchanged.

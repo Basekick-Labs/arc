@@ -14,10 +14,10 @@ import (
 	"github.com/rs/zerolog"
 )
 
-// Listing contract: a range-pruned object list must not promote an
-// ordinary directory to a readable parquet object when LocalBackend.List
-// explicitly excludes directories.
-func TestEngineParquetEntries_PreservesLocalListingDirectoryContract(t *testing.T) {
+// entries-parity: a directory named like a data file is not an object to List, but a
+// glob reader's `*.parquet` matches its name. The pruned path refuses rather than
+// guess which (it used to skip it, as List does).
+func TestEngineParquetEntries_RefusesADirectoryNamedLikeAFile(t *testing.T) {
 	base := t.TempDir()
 	local, err := storage.NewLocalBackend(base, zerolog.Nop())
 	if err != nil {
@@ -37,16 +37,17 @@ func TestEngineParquetEntries_PreservesLocalListingDirectoryContract(t *testing.
 	if !reflect.DeepEqual(expected, []string{"prod/cpu/2026/02/03/10/real.parquet"}) {
 		t.Fatalf("baseline LocalBackend.List = %v", expected)
 	}
-	actual, pruned := engineParquetEntries(context.Background(), local, ShapeDateTruncCent, "prod", "cpu", "time >= '2026-02-03T10:00:00Z' AND time < '2026-02-03T11:00:00Z'", nil, pruning.NewPartitionPruner(zerolog.Nop()))
-	if !pruned {
-		t.Fatal("expected range pruning")
-	}
-	if !reflect.DeepEqual(actual, expected) {
-		t.Fatalf("pruned object list = %v; unpruned LocalBackend.List = %v", actual, expected)
+	actual, pruned, refuse := engineParquetEntries(context.Background(), local, ShapeDateTruncCent, "prod", "cpu", "time >= '2026-02-03T10:00:00Z' AND time < '2026-02-03T11:00:00Z'", nil, pruning.NewPartitionPruner(zerolog.Nop()))
+	if pruned || refuse == "" {
+		t.Fatalf("pruned=%v refuse=%q entries=%v: a directory named like a data file must refuse", pruned, refuse, actual)
 	}
 }
 
-func TestEngineParquetEntries_PreservesLocalListingSymlinkContract(t *testing.T) {
+// entries-parity: DuckDB's partition patterns follow a symlink anywhere on the way
+// (and read a symlinked file, a dangling one silently skipped); the engine's sandbox
+// resolves them elsewhere or fails. Every kind refuses (it used to keep a file symlink
+// and fall back to the full listing on a directory one, which misses it).
+func TestEngineParquetEntries_RefusesSymlinks(t *testing.T) {
 	for _, kind := range []string{"file", "dangling-file", "hour-directory", "day-directory", "measurement-directory"} {
 		t.Run(kind, func(t *testing.T) {
 			base := t.TempDir()
@@ -117,17 +118,9 @@ func TestEngineParquetEntries_PreservesLocalListingSymlinkContract(t *testing.T)
 					expected = append(expected, key)
 				}
 			}
-			actual, pruned := engineParquetEntries(context.Background(), local, ShapeDateTruncCent, "prod", "cpu", "time >= '2026-02-03T10:00:00Z' AND time < '2026-02-03T11:00:00Z'", nil, pruning.NewPartitionPruner(zerolog.Nop()))
-			wantPruned := kind == "file" || kind == "dangling-file"
-			if pruned != wantPruned {
-				t.Fatalf("pruned = %v, want %v for %s", pruned, wantPruned, kind)
-			}
-			// A safe decline preserves the caller's existing full-list behavior.
-			if !pruned {
-				actual = expected
-			}
-			if !reflect.DeepEqual(actual, expected) {
-				t.Fatalf("pruned parquet list = %v; unpruned LocalBackend.List parquet files = %v", actual, expected)
+			actual, pruned, refuse := engineParquetEntries(context.Background(), local, ShapeDateTruncCent, "prod", "cpu", "time >= '2026-02-03T10:00:00Z' AND time < '2026-02-03T11:00:00Z'", nil, pruning.NewPartitionPruner(zerolog.Nop()))
+			if pruned || refuse == "" {
+				t.Fatalf("%s: pruned=%v refuse=%q entries=%v (List: %v): a symlink must refuse", kind, pruned, refuse, actual, expected)
 			}
 		})
 	}
@@ -160,7 +153,7 @@ func TestEngineParquetEntries_NormalizedBasePaths(t *testing.T) {
 			if err := os.WriteFile(full, []byte("local fixture"), 0644); err != nil {
 				t.Fatal(err)
 			}
-			actual, pruned := engineParquetEntries(context.Background(), local, ShapeDateTruncCent, "prod", "cpu", "time >= '2026-02-03T10:00:00Z' AND time < '2026-02-03T11:00:00Z'", nil, pruning.NewPartitionPruner(zerolog.Nop()))
+			actual, pruned, _ := engineParquetEntries(context.Background(), local, ShapeDateTruncCent, "prod", "cpu", "time >= '2026-02-03T10:00:00Z' AND time < '2026-02-03T11:00:00Z'", nil, pruning.NewPartitionPruner(zerolog.Nop()))
 			if !pruned || !reflect.DeepEqual(actual, []string{key}) {
 				t.Fatalf("entries = %v, pruned = %v; want %s", actual, pruned, key)
 			}
@@ -206,10 +199,10 @@ func TestEngineQueryEntries_StartOnlyRangeKeepsFutureStampedPartitions(t *testin
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			pruner := pruning.NewPartitionPruner(zerolog.Nop())
-			if _, pruned := engineParquetEntries(context.Background(), local, tc.shape, "prod", "cpu", tc.where, tc.preds, pruner); pruned {
+			if _, pruned, _ := engineParquetEntries(context.Background(), local, tc.shape, "prod", "cpu", tc.where, tc.preds, pruner); pruned {
 				t.Fatal("a start-only range was pruned to its assumed end")
 			}
-			got, _, err := engineQueryEntries(context.Background(), local, tc.shape, "prod", "cpu", tc.where, tc.preds, pruner, nil)
+			got, _, _, err := engineQueryEntries(context.Background(), local, tc.shape, "prod", "cpu", tc.where, tc.preds, pruner, nil, true)
 			if err != nil {
 				t.Fatal(err)
 			}
