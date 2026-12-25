@@ -105,7 +105,7 @@ func TestMultiTagDeclines(t *testing.T) {
 		"SELECT host, region, count(*) FROM cpu GROUP BY host, region, host",                // duplicate GROUP BY ref
 		"SELECT host, region, count(*) AS region FROM cpu GROUP BY host, region",            // alias = key 2
 		"SELECT host, region, count(*) AS REGION FROM cpu GROUP BY host, region",            // alias = key 2, other case
-		"SELECT host, region, region AS r, count(*) FROM cpu GROUP BY 1, 2",                 // alias on a key
+		"SELECT host, region AS r, count(*) FROM cpu GROUP BY 1, 2",                         // alias on a key
 		"SELECT date_trunc('hour', time), host, region, count(*) FROM cpu GROUP BY 1, 2, 3", // bucket + 2 tags
 		"SELECT host, date_trunc('hour', time), region, count(*) FROM cpu GROUP BY 1, 2, 3", // same, bucket in the middle
 		"SELECT host, region, avg(x) FROM cpu GROUP BY host, region ORDER BY avg(x), host",  // tolerant key not last

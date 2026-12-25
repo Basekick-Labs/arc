@@ -4735,7 +4735,8 @@ second key column to DuckDB. This makes ClickBench Q12, 15, 17, 31, 32 and 33 el
 
 **What routes:**
 - `HAVING` over any of the keys;
-- `ORDER BY` any key or aggregate;
+- `ORDER BY` any key, or an aggregate under the existing top-N rules: a float aggregate (`avg`,
+  `sum`) only as the last key, and the aggregates whose DuckDB value varies between runs never;
 - keys referenced by name or position in `GROUP BY` and `ORDER BY`;
 - `GROUP BY` in a different order from the select list.
 
@@ -4751,16 +4752,26 @@ second key column to DuckDB. This makes ClickBench Q12, 15, 17, 31, 32 and 33 el
 `host, region` groups over 48 M rows) runs 1.5–1.75× DuckDB's time; one key runs 0.43×. Queries
 are routed for correct answers first, and the composite-key path is the next engine work.
 
-**Until a coming engine change, large multi-key results fall back late.** A two-key group over
-many distinct values (ClickBench Q15, Q17, Q31–33 on 100 M rows) passes the engine's group-memory
-limit part-way through the scan. DuckDB then answers, correctly. Under `ARC_ROUTER=serve` that
-costs about 0.3 s of extra time per such query. Shadow mode (the default) runs the engine off the
-response path, so clients see no extra latency there.
+**Until a coming engine change, large multi-key results fall back late.**
+- A two-key group over many distinct values (ClickBench Q15, Q17, Q31–33 on 100 M rows) passes the
+  engine's group-memory limit part-way through the scan. DuckDB then answers, correctly.
+- **Under `ARC_ROUTER=serve`** the engine time already spent is added to the query: about 0.3 s
+  for ClickBench Q15/17/31/33 (measured), and up to a full extra engine scan when the data's group
+  count sits just above the limit, so the limit is reached near the end. The engine run does not
+  observe the query timeout, so DuckDB gets what is left of it.
+- **In shadow mode** (the default) the engine runs off the response path, so clients see no extra
+  latency. Each such query logs `arcx shadow: engine declined an eligible shape` at WARN (with the
+  query redacted) and counts as `declined` in the shadow outcome metric. Before this change those
+  queries were never routed, so the WARN and the count are new and expected, not an alarm.
 
 **Logging:**
 - With `ARC_LOG_LEVEL=debug`, a query the engine declines under `ARC_ROUTER=serve` now logs
-  `arcx serve: engine declined an eligible shape; falling back to DuckDB`.
-- The line carries the shape, the number of key columns and the engine time spent.
+  `arcx serve: engine declined an eligible shape; falling back to DuckDB`, or
+  `arcx serve (arrow): …` on the Arrow IPC endpoint. This applies to every routed shape, not only
+  multi-key ones.
+- The line carries the shape, the number of tag-key columns (`tag_keys`; a time bucket is not
+  counted, and non-grouped shapes log 0) and the engine time spent (`arcx_elapsed`). The engine
+  passes no reason for a decline, so the line cannot say why.
 - Before this change a serve-mode decline left no trace.
 
 ## arcx router: arithmetic and more predicates in `HAVING` route to the engine

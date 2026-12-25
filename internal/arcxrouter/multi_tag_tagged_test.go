@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/basekick-labs/arc/internal/arcxengine"
+	"github.com/rs/zerolog"
 )
 
 func TestClickBenchMultiKeyCensusEligible(t *testing.T) {
@@ -158,5 +159,48 @@ func TestMultiTagEndToEnd(t *testing.T) {
 		if diff != "" && !strings.HasPrefix(diff, "tiediff:") {
 			t.Fatalf("shadow mismatch %q\n user %s\n engine %s", diff, q, esql)
 		}
+	}
+}
+
+// A serve-mode engine decline must leave exactly one debug line naming the shape
+// and the key count, and no error line: the fallback is the router contract
+// (gotcha #4), and before mk-1 a serve decline left no trace at all. A raw
+// timestamp key routes (the router cannot see types) and the engine declines it.
+func TestServeDeclineIsLogged(t *testing.T) {
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	base := t.TempDir()
+	dir := filepath.Join(base, "clickbench", "hits", "2026", "02", "03", "10")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "a.parquet")
+	if _, err := db.Exec(`COPY (SELECT TIMESTAMPTZ '2026-02-03 10:00:00+00' + to_seconds(r) AS time,
+		['a', 'b'][1 + r % 2] AS SearchPhrase FROM range(100) t(r)) TO '` + file + `' (FORMAT parquet)`); err != nil {
+		t.Fatal(err)
+	}
+	var buf strings.Builder
+	deps := newLocalDeps(t, base)
+	deps.DB = db
+	deps.AllowedDirs = []string{base + "/"}
+	deps.Mode = ModeServe
+	deps.Logger = zerolog.New(&buf).Level(zerolog.DebugLevel)
+	d := Decide("SELECT time, SearchPhrase, count(*) FROM hits GROUP BY 1, 2", "clickbench", deps)
+	if !d.Eligible || len(d.TagKeys) != 2 {
+		t.Fatalf("should route with two tag keys: %+v", d)
+	}
+	reader, served := RunArrow(context.Background(), d, deps, ModeServe)
+	if served || reader != nil {
+		t.Fatal("the engine must decline a raw timestamp key")
+	}
+	out := buf.String()
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) != 1 || !strings.Contains(lines[0], `"level":"debug"`) ||
+		!strings.Contains(lines[0], "arcx serve (arrow): engine declined an eligible shape") ||
+		!strings.Contains(lines[0], `"tag_keys":2`) || !strings.Contains(lines[0], `"arcx_elapsed"`) {
+		t.Fatalf("want exactly one debug decline line with tag_keys=2, got:\n%s", out)
 	}
 }

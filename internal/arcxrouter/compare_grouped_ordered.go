@@ -186,9 +186,10 @@ func ordCols(items []string, keyCols []int, keys []OrderKey) ([]ordCol, bool) {
 
 // compareGroupedKeyOrdered: res-3 — a HAVING over an unstable item (oneSided =
 // Decision.HavingUnstable) with an ORDER BY over GROUP KEYS only and no LIMIT (the
-// recognizer refuses anything else). Unique keys leave no tie to reconcile, so the
-// engine's order is checked on its own rows and the row sets are then merged as in
-// the unordered comparison, where a one-sided group is a WARN.
+// recognizer refuses anything else). With no LIMIT the row set does not depend on
+// the order, so the engine's order is checked on its own rows — non-strictly, since
+// ordering by a subset of several keys can tie (mk-1) — and the row sets are then
+// merged as in the unordered comparison, where a one-sided group is a WARN.
 func compareGroupedKeyOrdered(rec arrow.Record, oracle []groupedRow, items []string, keyCols []int,
 	keys []OrderKey, oneSided string) string {
 	got, err := groupedFromArcx(rec, keyCols)

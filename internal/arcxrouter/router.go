@@ -1224,8 +1224,9 @@ func (h Deps) runServe(c *fiber.Ctx, ctx context.Context, d Decision, plan engin
 // decline mid-scan (mk-1: the group ceiling, until gm-3), and serve mode otherwise
 // leaves no trace. arcx_elapsed is the engine work the fallback threw away. The
 // FFI carries no decline reason (by contract), so the line cannot say why; no
-// metric yet — serve outcome counters are a ledgered follow-up. Debug: it fires on
-// every such query, and a disabled zerolog level costs nothing.
+// metric yet — serve outcome counters are a ledgered follow-up. Debug, because it
+// fires on every such query; the message concatenation runs even when debug is
+// off, one small allocation per decline, against an engine run already wasted.
 func (h Deps) logServeDecline(d Decision, elapsed time.Duration, path string) {
 	h.Logger.Debug().Str("shape", d.Shape).Int("tag_keys", len(d.TagKeys)).
 		Dur("arcx_elapsed", elapsed).

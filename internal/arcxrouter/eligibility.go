@@ -36,9 +36,8 @@ const (
 	ShapeScan = "scan"
 	// Phase 3 agg-1 ungrouped aggregation: SELECT <agg list> FROM m [WHERE ...].
 	ShapeScanAgg = "scan_agg"
-	// Phase 3 agg-2b/2c: the grouped class past the perf gate — single key,
-	// agg-1's aggregate set, NO WHERE. WHERE-bearing grouped shapes stay
-	// ineligible (blocked by the broad-predicate bench; they share a shape).
+	// Phase 3 agg-2b onward: the grouped class (see matchGroupedAgg for what it
+	// admits today — up to four tag keys or a bucket, WHERE, HAVING, top-N).
 	ShapeScanAggGrouped = "scan_agg_grouped"
 )
 

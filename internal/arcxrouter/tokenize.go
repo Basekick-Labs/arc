@@ -1092,11 +1092,12 @@ func matchScanAgg(toks []token) (items, aliases []string, whereText string, meas
 	return items, aliases, whereText, meas, true
 }
 
-// matchGroupedAgg matches the grouped class the engine's perf gate has cleared
-// (agg-2c: every no-WHERE single-key grouped bench shape beats DuckDB v1.5.5 on
-// the 1.47B-row corpus; mimalloc slice 2026-08-27: the WHERE-bearing shapes —
-// selective AND broad, incl. the masked dashboard pair — flipped to wins too,
-// so the optional WHERE joined the class):
+// matchGroupedAgg matches the grouped class the engine serves green against
+// DuckDB. It was admitted shape by shape past a perf gate (agg-2c: every no-WHERE
+// single-key grouped bench shape beat DuckDB v1.5.5 on the 1.47B-row corpus;
+// mimalloc slice 2026-08-27: the WHERE-bearing shapes flipped to wins too). Since
+// mk-1 admission is correctness-gated (the 2026-11-12 no-decline rule), and the
+// multi-tag shapes it added are a measured 1.5–1.75× loss, tracked as perf work:
 //
 //	select {<agg>|<key>} [, ...]* from <measurement> [where <tree>] group by {<key> | <pos>}
 //
@@ -1576,8 +1577,9 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 	}
 	// res-3 (review H3/H4): a HAVING over an unstable item can flip a group in or
 	// out of DuckDB's result. The unordered comparator tolerates that (one-sided
-	// groups → WARN), and so does a key-only ORDER BY without LIMIT (the order of
-	// unique keys is not in question); the res-2 ordered comparator and the tie
+	// groups → WARN), and so does a key-only ORDER BY without LIMIT (no cut, so the
+	// row set does not depend on order; ties among a subset of several keys are
+	// allowed by that comparator's non-strict order check); the res-2 ordered comparator and the tie
 	// verification re-run DuckDB strictly, so ordering by an aggregate or cutting
 	// with LIMIT is refused — the same set res-2 refuses as ORDER BY targets.
 	if havingUnstable != "" {

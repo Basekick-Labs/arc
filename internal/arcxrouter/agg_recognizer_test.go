@@ -185,8 +185,7 @@ func TestGroupedAggRecognized(t *testing.T) {
 
 func TestGroupedAggDeclines(t *testing.T) {
 	for _, sql := range []string{
-		// Outside the allow-listed subclass — the engine serves wider grouped
-		// shapes but they have NOT cleared the perf gate.
+		// Outside the routed subclass: forms the router does not admit.
 		"SELECT host, sum(a * b) FROM cpu GROUP BY host",      // expression arg
 		"SELECT host, sum(DISTINCT x) FROM cpu GROUP BY host", // DISTINCT (cd-1 is count only)
 		"SELECT host FROM cpu GROUP BY host",                  // no count
