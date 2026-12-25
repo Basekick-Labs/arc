@@ -406,23 +406,27 @@ func (h Deps) planEngine(ctx context.Context, d Decision) (enginePlan, bool) {
 			return enginePlan{}, false
 		}
 	}
-	// DuckDB's read is the measurement's whole `**` glob (unpruned) when every data
-	// path in it is that glob: the engine's full listing then reads the same tree
-	// (entries-parity).
-	duckUnpruned := true
-	for _, r := range reads {
-		for _, p := range r {
-			if isAnchor != nil && isAnchor(p) {
-				continue
-			}
-			if filepath.ToSlash(p) != hotPrefix+"**/*.parquet" {
-				duckUnpruned = false
-			}
+	// read-expansion (engine_paths.go): the engine reads exactly what DuckDB's read
+	// matches now, or the query is not planned.
+	if len(reads) != 1 {
+		h.logPlanDecline(d, "the rewritten SQL does not hold exactly one read_parquet")
+		return enginePlan{}, false
+	}
+	var dataPaths []string
+	for _, p := range reads[0] {
+		if isAnchor == nil || !isAnchor(p) {
+			dataPaths = append(dataPaths, p)
 		}
 	}
-	entries, excluded, refuse, err := engineQueryEntries(
-		ctx, local, d.Shape, d.Ctx.Database, d.Ctx.Measurement, d.WhereText, d.Preds, h.Pruner, h.Exclude, duckUnpruned,
-	)
+	// Exclusions are snapshotted before the listing: an input is excluded only once
+	// its replacement output is in storage.
+	skip := map[string]bool{}
+	if h.Exclude != nil {
+		for _, key := range h.Exclude(ctx, prefix) {
+			skip[key] = true
+		}
+	}
+	entries, refuse, err := expandRead(ctx, local, prefix, hotPrefix, dataPaths)
 	if err != nil {
 		h.Logger.Warn().Err(err).Str("prefix", prefix).Msg("arcx: storage list failed; declining")
 		return enginePlan{}, false
@@ -431,12 +435,15 @@ func (h Deps) planEngine(ctx context.Context, d Decision) (enginePlan, bool) {
 		h.logPlanDecline(d, refuse)
 		return enginePlan{}, false
 	}
-	if excluded > 0 {
-		// The router's own open-compaction snapshot, taken after the rewrite's: the two
-		// need not agree on which side of a compaction to read (tierGuard refuses the
-		// rewrite's wrapper), and for `*` DuckDB still unions an excluded file's columns.
-		h.logPlanDecline(d, "open-compaction files are excluded from the engine's list")
-		return enginePlan{}, false
+	for _, e := range entries {
+		if skip[e] {
+			// The router's own open-compaction snapshot, taken after the rewrite's: the
+			// two need not agree on which side of a compaction to read (tierGuard refuses
+			// the rewrite's wrapper), and for `*` DuckDB still unions an excluded file's
+			// columns.
+			h.logPlanDecline(d, "open-compaction files are excluded from the engine's list")
+			return enginePlan{}, false
+		}
 	}
 	var arr strings.Builder
 	arr.WriteByte('[')

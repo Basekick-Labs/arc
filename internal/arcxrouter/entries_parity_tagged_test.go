@@ -199,28 +199,6 @@ func TestEntriesParityDuckDBReadsWhatTheListingDrops(t *testing.T) {
 	}
 }
 
-// A data file off Arc's layout: read by both when DuckDB's read is the whole tree, by
-// the engine alone when DuckDB's read is pruned (a start-only range).
-func TestEntriesParityOffLayoutFile(t *testing.T) {
-	p := newParityTree(t)
-	p.parquet(filepath.Join(filepath.Dir(p.hour), "10.bak", "a.parquet"), 10)
-	if !p.plans(unbounded, false) {
-		t.Error("DuckDB unpruned reads the whole tree too: must plan")
-	}
-	if p.plans(startOnly, true) {
-		t.Error("DuckDB pruned skips it while the engine's full listing reads it: must not plan")
-	}
-	if !p.plans(bounded, true) {
-		t.Error("both pruned to the same hours: must plan")
-	}
-	if p.plans(aggBounded, true) {
-		t.Error("an aggregate's full listing against DuckDB's pruned read: must not plan")
-	}
-	if base := p.duckCount(true); base != 15 {
-		t.Fatalf("DuckDB pruned count %d, want 15 (the .bak copy unread)", base)
-	}
-}
-
 // An unreadable partition directory: DuckDB's glob fails on it; the engine's pruned
 // path must not answer as if it were empty.
 func TestEntriesParityUnreadablePartition(t *testing.T) {
@@ -237,45 +215,6 @@ func TestEntriesParityUnreadablePartition(t *testing.T) {
 	}
 }
 
-func TestInPartitionLayout(t *testing.T) {
-	for rel, want := range map[string]bool{
-		"2026/02/03/10/a.parquet":   true,
-		"2026/02/03/a.parquet":      true,
-		"a.parquet":                 false,
-		"2026/02/03/10/x/a.parquet": false,
-		"2026/02/03/1b/a.parquet":   false,
-		"2026/2/03/a.parquet":       false,
-		"2026/02/03/24/a.parquet":   false,
-		"2026/13/03/a.parquet":      false,
-		"2026/02/30/a.parquet":      false,
-		"2024/02/29/23/a.parquet":   true,
-		".hid/02/03/a.parquet":      false,
-	} {
-		if got := inPartitionLayout(rel); got != want {
-			t.Errorf("%q: %v, want %v", rel, got, want)
-		}
-	}
-}
-
-// An impossible date in a layout-shaped path (deep review H1, probed end to end: a copy
-// under `…/24/` doubled a bounded count in serve mode). The pruner never generates it,
-// so DuckDB's pruned read never opens it; the engine's full listing would.
-func TestEntriesParityImpossibleDate(t *testing.T) {
-	for _, rel := range []string{"24/copy.parquet", "../../13/03/copy.parquet"} {
-		p := newParityTree(t)
-		p.parquet(filepath.Join(filepath.Dir(p.hour), rel), 10)
-		if p.plans(aggBounded, true) {
-			t.Errorf("%s: an aggregate's full listing against DuckDB's pruned read must not plan", rel)
-		}
-		if p.plans(startOnly, true) {
-			t.Errorf("%s: a start-only full listing against DuckDB's pruned read must not plan", rel)
-		}
-		if !p.plans(unbounded, false) {
-			t.Errorf("%s: both reading the whole tree: must plan", rel)
-		}
-	}
-}
-
 // DuckDB reading the whole tree while the engine could prune: the engine follows
 // DuckDB's read (deep review L2), so a file outside the pruned partitions is still read.
 func TestEntriesParityFollowsAnUnprunedRead(t *testing.T) {
@@ -287,5 +226,55 @@ func TestEntriesParityFollowsAnUnprunedRead(t *testing.T) {
 	plan, ok := deps.planEngine(context.Background(), d)
 	if !ok || !strings.Contains(plan.sql, "10.bak") {
 		t.Fatalf("planned=%v: the engine must read what DuckDB's whole-tree read does: %s", ok, plan.sql)
+	}
+}
+
+// A data file off Arc's layout, or under an impossible date (`…/24/`): the engine reads
+// exactly DuckDB's read, so a pruned read skips it on both sides and a whole-tree read
+// takes it on both (read-expansion; entries-parity refused these instead).
+func TestReadExpansionOffLayoutFilesFollowDuckDB(t *testing.T) {
+	for _, rel := range []string{"10.bak/a.parquet", "24/copy.parquet", "../../13/03/copy.parquet"} {
+		p := newParityTree(t)
+		p.parquet(filepath.Join(filepath.Dir(p.hour), rel), 10)
+		for _, c := range []struct {
+			q      string
+			pruned bool
+			reads  bool
+		}{{aggBounded, true, false}, {startOnly, true, false}, {bounded, true, false}, {unbounded, false, true}} {
+			d := Decide(c.q, "prod", p.deps)
+			deps := p.deps
+			deps.ConvertedSQL = p.converted(c.pruned)
+			plan, ok := deps.planEngine(context.Background(), d)
+			if !ok {
+				t.Fatalf("%s / %s: must plan", rel, c.q)
+			}
+			base := filepath.Base(rel)
+			if strings.Contains(plan.sql, filepath.Base(filepath.Dir(rel))+"/"+base) != c.reads {
+				t.Errorf("%s / %s (duckdb pruned=%v): engine reads it=%v, want %v (DuckDB does %v)\n%s",
+					rel, c.q, c.pruned, !c.reads, c.reads, c.reads, plan.sql)
+			}
+		}
+	}
+}
+
+// A partition the read names that is gone (a cached transform, then a compaction or a
+// delete): DuckDB fails the whole read ("No files found"), so the engine must not answer
+// from the rest (read-expansion adversarial M1).
+func TestReadExpansionVanishedPartitionRefuses(t *testing.T) {
+	p := newParityTree(t)
+	converted := p.converted(true) // names hour 10 and the day
+	if err := os.RemoveAll(p.hour); err != nil {
+		t.Fatal(err)
+	}
+	d := Decide(bounded, "prod", p.deps)
+	deps := p.deps
+	deps.ConvertedSQL = converted
+	if _, ok := deps.planEngine(context.Background(), d); ok {
+		t.Fatal("a vanished partition must not plan")
+	}
+	var n int64
+	err := p.db.QueryRow(strings.Replace(strings.Replace(converted, quotePath(p.anchor)+", ", "", 1), "count(*)", "count(*)", 1)).Scan(&n)
+	if err == nil || !strings.Contains(err.Error(), "No files found") {
+		t.Fatalf("the oracle: DuckDB must fail the read, got n=%d err=%v", n, err)
 	}
 }
