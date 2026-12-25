@@ -24,6 +24,7 @@ package arcxrouter
 
 import (
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -505,12 +506,21 @@ type matchResult struct {
 	// agg-3b epoch-math bucket: width secs (0 = not this form) + mandatory alias.
 	epochWidthSecs int
 	bucketAlias    string
+	// rt-1a: the literal each now() operand became, in
+	// query order (substituteNow); its length is how many the oracle pins.
+	nowLits []string
 }
 
-// eligibleShape recognizes the arcx shapes on the raw user SQL. ok=false means
+// eligibleShape is eligibleShapeAt with no pinned instant: a now() bound declines.
+func eligibleShape(sql string) (matchResult, bool) {
+	return eligibleShapeAt(sql, time.Time{})
+}
+
+// eligibleShapeAt recognizes the arcx shapes on the raw user SQL, a now() time
+// bound read at now (substituteNow). ok=false means
 // "not one of our shapes" — decline silently, the overwhelmingly common path, so
 // it must be cheap (a token-level session-setting guard, then the shape matchers).
-func eligibleShape(sql string) (matchResult, bool) {
+func eligibleShapeAt(sql string, now time.Time) (matchResult, bool) {
 	// Session-setting guards first (M3 tz, 2b-4 collation, null order): correctness
 	// gates — never let a non-UTC, non-BINARY or reordered-NULLs query reach arcx. A
 	// non-UTC session renders timestamps differently, so the scalar timestamp shapes
@@ -518,17 +528,36 @@ func eligibleShape(sql string) (matchResult, bool) {
 	if sessionSettingGuard(sql) != guardNone {
 		return matchResult{}, false
 	}
-	return matchShape(sql)
+	return matchShapeAt(sql, now)
 }
 
 // matchShape is eligibleShape without the session-setting guards: the shape matchers
 // alone. rt-2's structural test calls it directly, to prove that the tz and collation
 // functions the guards catch are also outside every matcher's allow-list.
 func matchShape(sql string) (matchResult, bool) {
+	return matchShapeAt(sql, time.Time{})
+}
+
+// matchShapeAt is matchShape with a now() time bound read at now (substituteNow).
+func matchShapeAt(sql string, now time.Time) (matchResult, bool) {
 	toks, ok := tokenize(sql)
 	if !ok {
 		return matchResult{}, false
 	}
+	toks, nowLits, ok := substituteNow(toks, now)
+	if !ok {
+		return matchResult{}, false
+	}
+	m, ok := matchTokens(toks)
+	if !ok {
+		return matchResult{}, false
+	}
+	m.nowLits = nowLits
+	return m, true
+}
+
+// matchTokens tries each shape on the lexed query, most specific first.
+func matchTokens(toks []token) (matchResult, bool) {
 	if u, meas, whereText, ok := matchDateTruncCount(toks); ok {
 		return matchResult{shape: ShapeDateTruncCent, unit: u, measurement: meas, whereText: whereText}, true
 	}

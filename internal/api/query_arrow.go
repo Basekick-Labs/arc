@@ -19,6 +19,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/basekick-labs/arc/internal/metrics"
+	"github.com/basekick-labs/arc/internal/pruning"
 	sqlutil "github.com/basekick-labs/arc/internal/sql"
 	"github.com/gofiber/fiber/v2"
 	"github.com/rs/zerolog"
@@ -706,7 +707,11 @@ func (h *QueryHandler) executeQueryArrow(c *fiber.Ctx) error {
 		effectiveTimeout = governanceTimeout
 	}
 	deadline := requestDeadline(effectiveTimeout)
+	// One now() for the request: the file list and the arcx router's time
+	// bounds read the same instant (pruning.WithQueryNow).
+	queryNow := h.requestNow()
 	transformCtx, cancelTransform := transformContext(c.Context(), deadline)
+	transformCtx = pruning.WithQueryNow(transformCtx, queryNow)
 	// A read in flight until its statement is bound (internal/readgate).
 	entered, leave := h.reads.EnterAt()
 	// Held until an arcx-served stream ends, when there is one (#1858).
@@ -772,6 +777,8 @@ func (h *QueryHandler) executeQueryArrow(c *fiber.Ctx) error {
 	if cancel == nil {
 		ctx, cancel = context.WithCancel(ctx)
 	}
+	// The arcx router reads the transform's instant from here.
+	ctx = pruning.WithQueryNow(ctx, queryNow)
 	// Stopped if this node loses its cluster read lease (readgate.Bind).
 	cancel = h.reads.Bind(entered, ctx, cancel)
 	recordDisconnect := h.watchQueryClientDisconnect(ctx, c.Context().Conn(), queryID, cancel, metrics.DisconnectPathArrowIPC)

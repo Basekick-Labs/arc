@@ -40,6 +40,31 @@ A Parquet footer says where each column's bytes are. arcx now checks those claim
 
 **Also fixed:** old parquet-cpp files (before 1.5.0) that record a dictionary page offset of 0 to mean "no dictionary" are now read the way DuckDB reads them. Before, arcx returned an error on some queries over them.
 
+
+## New: the arcx engine answers time bounds relative to `now()` ([#2127](https://github.com/Basekick-Labs/arc/pull/2127))
+
+**Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode, except the fixes below, which apply to every build.
+
+The router now sends a time predicate against `now()` to arcx (arcX rt-1a). Until now such queries always ran on DuckDB. These are the forms arc-mcp, the Python client, arcli and the apex UI send.
+
+- **The form:** `time <op> now()`, where `<op>` is `=`, `<`, `<=`, `>` or `>=`, or `now()` as a bound of `time BETWEEN … AND …`.
+  - The expression may add or subtract **one** interval, quoted (`INTERVAL '30 days'`) or not (`INTERVAL 30 DAY`): one whole number and one unit, second, minute, hour, day, week or month, singular or plural, in any case.
+  - It applies on every path the router already routes with a time predicate: scans, `ORDER BY … LIMIT` scans, grouped and ungrouped aggregates, and the `date_trunc` footer aggregate.
+- **How:** Arc takes one instant per request (UTC, to the microsecond), after any `x-arc-freshness` wait and before the query is rewritten. The partition pruner builds the file list at that instant, and the router evaluates the expression at the same instant and gives arcx the resulting timestamp literal. arcx itself is unchanged. Month arithmetic clamps to the month's last day, as DuckDB's does (March 31 minus 1 month is February 28).
+  - The rewritten-query cache is keyed by the hours the range covers at that instant. A cache hit reuses the file list, never the instant: the request still evaluates `now()` at its own instant.
+  - The Arrow IPC endpoint pins its instant the same way. A caller that pins none (the estimate endpoint, the measurement query endpoint, the Flight SQL schema route, the `x-arc-freshness` dry run) takes one instant for the whole rewrite, so the cache entry it stores is keyed at the instant its file list was built.
+- **Shadow mode** runs DuckDB's comparison query with each `now()` replaced by `TIMESTAMPTZ '<the instant>'`. DuckDB still does the interval arithmetic itself, so every shadow run checks the router's arithmetic against DuckDB's.
+  - If the number of replacements differs from the number of expressions the router evaluated, the run is not compared. It counts in `arcx_shadow.skipped_host` and logs a warning (`arcx shadow: skipped, the oracle's now() could not be pinned to the router's operands`).
+- **Still on DuckDB, by design:**
+  - a compound interval (`INTERVAL '1 day 2 hours'`, or two intervals), a fraction, a negative amount, `'1h'`, `INTERVAL '1' HOUR`, the unit `year`, or an amount over 1,000,000;
+  - a result outside years 0001 to 9999;
+  - `current_timestamp`, bare or with an interval: DuckDB binds a column of that name before the function, so over files that carry a `current_timestamp` column it compares with the column. Use `now()`;
+  - `current_timestamp()` (a DuckDB error), `now()` anywhere but a comparison with the `time` column, `now() > time`, `NOT BETWEEN`, and `!=`.
+
+**Fix (every build): all-caps plural interval units now narrow the files a query reads.** `now() - INTERVAL 30 DAYS`, `'2 HOURS'`, `90 SECONDS` and the other all-caps plurals gave the partition pruner no time range, so DuckDB read every partition of the measurement. They now prune like their lower-case spellings. Unit spellings DuckDB rejects, such as those with the Kelvin sign or the long s that Go's case folding would accept, still give no range.
+
+**Fix (every build): a cached partition list no longer misses the hour an exclusive end reaches.** The partition cache and the rewritten-query cache keyed a relative range by the hour its end falls in. An end exactly on an hour (`time < now() - INTERVAL '1 hour'` evaluated at 11:00:00.000000) lists hours up to 09; an end a microsecond later lists hour 10 too, but both shared a key, so the second query could be answered from the first list without hour 10 for the cache's lifetime. The key is now the last hour the list contains.
+
 ## New: the arcx engine answers computed group keys and computed aggregate arguments (ClickBench Q19, Q28, Q30, Q35, Q36, Q40, Q43) ([#2124](https://github.com/Basekick-Labs/arc/pull/2124))
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.

@@ -18,6 +18,8 @@
 
 package arcxrouter
 
+import "time"
+
 // declineReason indexes declineReasonNames. uint8 by value: measured to add
 // zero allocations to the classify path.
 type declineReason uint8
@@ -106,6 +108,13 @@ var knownFns = map[string]bool{
 // census taken at the arcx hook (which only the non-parallel branch reaches)
 // would systematically under-count the shapes most worth building next.
 func CensusClassify(sql, headerDB string) (string, int) {
+	return CensusClassifyAt(sql, headerDB, time.Time{})
+}
+
+// CensusClassifyAt is CensusClassify with now() bounds read at now, the
+// request's pinned instant, as Decide reads them: a routed now() query counts
+// as eligible.
+func CensusClassifyAt(sql, headerDB string, now time.Time) (string, int) {
 	// Session-setting guards first, mirroring eligibleShape's order — these are
 	// their own buckets because they are correctness gates, not missing features.
 	switch sessionSettingGuard(sql) {
@@ -118,7 +127,7 @@ func CensusClassify(sql, headerDB string) (string, int) {
 	}
 
 	// The guard already ran above: the matchers alone (one guard pass, not two).
-	if m, ok := matchShape(sql); ok {
+	if m, ok := matchShapeAt(sql, now); ok {
 		if _, _, ok := resolveMeasurementToken(m.measurement, headerDB); ok {
 			return reasonEligible.String(), 0
 		}

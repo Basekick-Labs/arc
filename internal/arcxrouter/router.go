@@ -72,6 +72,10 @@ type Deps struct {
 	// mismatch on minute or second buckets over sub-second data was the
 	// oracle's error, not arcx's.
 	ConvertedSQL string
+	// Now is the request's pinned instant (pruning.WithQueryNow), the one the
+	// transform built ConvertedSQL's file list at: a now() time bound is
+	// evaluated here, never at a clock. Zero: such a bound declines.
+	Now time.Time
 	// ServeStream writes an arcx result to the response in the request's wire
 	// format (JSON or msgpack), reusing Arc's existing Arrow→wire streamers. It
 	// lives on the api side because those streamers are package-private there;
@@ -229,6 +233,12 @@ type Decision struct {
 	// select list (hidden items the engine computes and projects away). Non-zero
 	// allows a select list with no aggregate at all.
 	HavingHidden int
+	// rt-1a: the literal each now() time bound became, in
+	// query order, and the instant they were read at (Deps.Now). The engine SQL
+	// carries the literals; the shadow oracle pins its own now() to Now and
+	// compares only when it pinned exactly len(NowLits) of them.
+	NowLits []string
+	Now     time.Time
 }
 
 // Decide is the cheap per-query pre-filter. It never calls the engine; it only
@@ -238,7 +248,7 @@ func Decide(sql, headerDB string, h Handler) Decision {
 	if h.Mode == ModeOff {
 		return Decision{}
 	}
-	m, ok := eligibleShape(sql)
+	m, ok := eligibleShapeAt(sql, h.Now)
 	if !ok {
 		return Decision{}
 	}
@@ -283,6 +293,8 @@ func Decide(sql, headerDB string, h Handler) Decision {
 		Offset:         m.offset,
 		EpochWidthSecs: m.epochWidthSecs,
 		BucketAlias:    m.bucketAlias,
+		NowLits:        m.nowLits,
+		Now:            h.Now,
 	}
 }
 
@@ -549,8 +561,37 @@ func (h Deps) countPlan(d Decision, outcome string) {
 	}
 }
 
-// engineSQLFor builds the arcx SQL for a decision over a quoted path array.
+// engineSQLFor builds the arcx SQL for a decision over a quoted path array, and
+// re-validates the evaluated now() literals it must carry (nowLitsEmitted).
 func engineSQLFor(d Decision, pathArray string) (string, bool) {
+	sql, ok := shapeSQLFor(d, pathArray)
+	if !ok || !nowLitsEmitted(d, sql) {
+		return "", false
+	}
+	return sql, true
+}
+
+// nowLitsEmitted re-validates a decision's evaluated now() literals at the SQL
+// boundary, as the builders re-validate everything else: each is the engine's
+// strict RFC3339-UTC literal for an instant in years 0001-9999 that formats
+// back to itself, and the SQL quotes it. A literal the engine would not read
+// as a timestamp would be compared as a string.
+func nowLitsEmitted(d Decision, sql string) bool {
+	if len(d.NowLits) > 0 && d.Now.IsZero() {
+		return false
+	}
+	for _, lit := range d.NowLits {
+		t, err := time.Parse(nowLitLayout, lit)
+		if err != nil || t.Format(nowLitLayout) != lit || !engineTimestampLit.MatchString(lit) ||
+			t.Year() < 1 || t.Year() > 9999 || !strings.Contains(sql, "'"+lit+"'") {
+			return false
+		}
+	}
+	return true
+}
+
+// shapeSQLFor builds the arcx SQL for each shape.
+func shapeSQLFor(d Decision, pathArray string) (string, bool) {
 	switch d.Shape {
 	case ShapeCountStar:
 		as, ok := aliasSuffix(d.AggAlias)
@@ -1165,6 +1206,14 @@ func (h Deps) runShadowAsync(ctx context.Context, d Decision, plan enginePlan) {
 }
 
 func (h Deps) runShadow(ctx context.Context, d Decision, engineSQL string) {
+	if _, ok := h.oracleSQL(d); !ok {
+		// rt-1a: no oracle reads the router's instant, so nothing would test its
+		// answer. Our limitation, not arcx's: a host-side skip, before the engine runs.
+		h.Logger.Warn().Str("shape", d.Shape).Int("now_operands", len(d.NowLits)).
+			Msg("arcx shadow: skipped, " + nowPinSkip)
+		h.Metrics.ArcxShadowSkipped(d.Shape, metrics.ShadowSkippedHost)
+		return
+	}
 	arcxStart := time.Now()
 	// Drive the STREAMING path in shadow (the default mode) so the FFI-import + reader
 	// machinery is exercised on every shadow query — otherwise the streaming serve path
@@ -1294,10 +1343,11 @@ func (h Deps) runShadow(ctx context.Context, d Decision, engineSQL string) {
 			h.Metrics.ArcxShadowArgDivergence(d.Shape)
 			return
 		}
+		oracleLog, _ := h.oracleSQL(d)
 		h.Logger.Error().
 			Str("shape", d.Shape).
 			Str("engine_sql", sqlutil.ForLog(engineSQL)).
-			Str("oracle_sql", sqlutil.ForLog(h.ConvertedSQL)).
+			Str("oracle_sql", sqlutil.ForLog(oracleLog)).
 			Str("diff", diff).
 			Msg("arcx shadow: MISMATCH vs DuckDB")
 		h.Metrics.ArcxShadowMismatch(d.Shape)
@@ -1329,7 +1379,7 @@ const errorAgreeTimeout = 60 * time.Second
 // shadow mode that query alarms as `error`. A policy question, not an engine fault.
 func (h Deps) shadowEngineError(ctx context.Context, d Decision, engineSQL string, engineErr error, msg string) {
 	if h.DB != nil && h.ConvertedSQL != "" {
-		if duckErr := h.oracleError(ctx); duckErr != nil && sameErrorClass(engineErr, duckErr) {
+		if duckErr := h.oracleError(ctx, d); duckErr != nil && sameErrorClass(engineErr, duckErr) {
 			h.Logger.Info().Err(engineErr).Str("shape", d.Shape).
 				Msg("arcx shadow: arcx and DuckDB raised the same class of error for this query (agreement; DuckDB's message withheld)")
 			h.Metrics.ArcxShadowErrorAgree(d.Shape)
@@ -1344,10 +1394,15 @@ func (h Deps) shadowEngineError(ctx context.Context, d Decision, engineSQL strin
 // DuckDB itself raised, or nil. An error can surface at QueryContext or only while
 // rows stream (an overflow in a later chunk), so the result is drained. A timeout or
 // cancellation is not DuckDB raising: nil, so the arcx error alarms.
-func (h Deps) oracleError(ctx context.Context) error {
+func (h Deps) oracleError(ctx context.Context, d Decision) error {
+	oracleSQL, ok := h.oracleSQL(d)
+	if !ok {
+		// No faithful re-run: never agreement, so the arcx error alarms.
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(ctx, errorAgreeTimeout)
 	defer cancel()
-	rows, err := h.DB.QueryContext(ctx, h.ConvertedSQL)
+	rows, err := h.DB.QueryContext(ctx, oracleSQL)
 	if err == nil {
 		for rows.Next() {
 		}
@@ -1445,7 +1500,11 @@ func (h Deps) verifyScanTie(ctx context.Context, d Decision, rec arrow.Record) (
 	// The result's own width, not len(d.Cols): a `*` (sel-1) is one Cols entry and
 	// every output column, and a tie-break short of the engine's leaves the rest of
 	// the order to DuckDB's whim.
-	sql, ok := withScanTieBreak(h.ConvertedSQL, int(rec.NumCols()))
+	oracleSQL, ok := h.oracleSQL(d)
+	if !ok {
+		return skipPrefix + nowPinSkip, nil
+	}
+	sql, ok := withScanTieBreak(oracleSQL, int(rec.NumCols()))
 	if !ok {
 		return skipPrefix + "could not build the scan tie verification query", nil
 	}
@@ -1746,12 +1805,30 @@ func classifyVerify(v, tieDiff string) string {
 	}
 }
 
+// nowPinSkip is the skip reason when the oracle's now() could not be pinned to
+// exactly the operands the router evaluated (oracleSQL).
+const nowPinSkip = "the oracle's now() could not be pinned to the router's operands"
+
+// oracleSQL is the DuckDB oracle for d: ConvertedSQL, with its now() pinned
+// to d.Now when the router evaluated any
+// (pinOracleNow). ok is false when the pin did not replace exactly the operands
+// the router evaluated: one left unpinned would be read at DuckDB's later
+// instant, one pinned that the router did not read is a query it did not
+// evaluate, and either way the compare would not test the router's answer.
+func (h Deps) oracleSQL(d Decision) (string, bool) {
+	return pinnedOracleSQL(h.ConvertedSQL, d.Now, len(d.NowLits))
+}
+
 // compareToOracle runs the DuckDB oracle for this query and compares its result to
 // arcx's `rec`, returning the diff string ("" == match) or an oracle error. Scalar
 // shapes (min/max/count(col)) use the single-cell comparison; count(*)/agg use the
 // (bucket, count) canonical form.
 func (h Deps) compareToOracle(ctx context.Context, d Decision, rec arrow.Record) (string, error) {
-	rows, err := h.DB.QueryContext(ctx, h.ConvertedSQL)
+	oracleSQL, ok := h.oracleSQL(d)
+	if !ok {
+		return skipPrefix + nowPinSkip, nil
+	}
+	rows, err := h.DB.QueryContext(ctx, oracleSQL)
 	if err != nil {
 		return "", err
 	}

@@ -685,7 +685,7 @@ func TestFreshFlush_EmittedRefsCheckedBeforeTheWait(t *testing.T) {
 	metrics.Init(zerolog.Nop())
 	h := newParityTestHandler()
 	h.rbacManager = &mockRBACChecker{enabled: true, allowedDBs: map[string]bool{"db1": true}}
-	h.queryCache.SetWithMetadata(h.queryTransformCacheKey("SELECT * FROM db1.cpu", ""),
+	h.queryCache.SetWithMetadata(h.queryTransformCacheKey(context.Background(), "SELECT * FROM db1.cpu", ""),
 		"SELECT * FROM read_parquet('./data/db2/secret/**/*.parquet')", []string{"db2\x00secret"})
 	w := &stubWaiter{}
 	h.SetFreshFlush(FreshFlushConfig{Enabled: true, StorageBackend: "local", MinInterval: time.Second, MaxWaiters: 4}, w)

@@ -62,6 +62,12 @@ var (
 	// one plain numeric literal and nothing else (#1491). No groups: the
 	// operand's capture layout is shared with betweenRHS. epochCallParts
 	// reads the call back from the operand's text.
+	//
+	// A bare current_timestamp is read as now() here, but DuckDB binds a
+	// column of that name before the function: a measurement with a
+	// TIMESTAMPTZ column "current_timestamp" is pruned by the wrong instant
+	// (pre-existing, ledgered). The arcx router reads now() only for this
+	// reason (arcxrouter/relative_time.go).
 	epochCall      = `(?:epoch_ms|make_timestamp|to_timestamp)\s*\(\s*-?\d+(?:\.\d+)?\s*\)`
 	epochCallParts = regexp.MustCompile(`(?i)^(epoch_ms|make_timestamp|to_timestamp)\s*\(\s*(-?\d+(?:\.\d+)?)\s*\)$`)
 	timeCol        = `(?:[a-z_][a-z0-9_]*\s*\.\s*)?(?:\(\s*time\s*\)|time)`

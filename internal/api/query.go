@@ -838,11 +838,14 @@ type QueryHandler struct {
 	fresh *freshFlush
 	// warehouse names the Iceberg warehouse's directories in the storage
 	// root, which the listings leave out (#1626); nil with Iceberg off.
-	warehouse   WarehouseDirs
-	db          *database.DuckDB
-	storage     storage.Backend
-	pruner      *pruning.PartitionPruner
-	fieldSchema *fieldschema.Registry // nil or disabled: SQL is built exactly as before #914
+	warehouse WarehouseDirs
+	db        *database.DuckDB
+	storage   storage.Backend
+	pruner    *pruning.PartitionPruner
+	// requestClock is where a request's pinned now() comes from (requestNow);
+	// nil is the wall clock. A test seam.
+	requestClock func() time.Time
+	fieldSchema  *fieldschema.Registry // nil or disabled: SQL is built exactly as before #914
 	// tierView replaces tieringManager's view in buildMultiTierReadParquet
 	// (tests: a tiering.Manager needs a license).
 	tierView         multiTierView
@@ -2794,8 +2797,13 @@ localProcessing:
 	entered, leave := h.reads.EnterAt()
 	// Held until an arcx-served stream ends, when there is one (#1858).
 	defer holdRead(c.Context(), leave)()
+	// One now() for the request, after the fresh wait: the pruner's file
+	// list, the transform cache key and the arcx router's time bounds all
+	// read it (pruning.WithQueryNow).
+	queryNow := h.requestNow()
 	// Convert SQL to storage paths
 	transformCtx, cancelTransform := transformContext(c.Context(), deadline)
+	transformCtx = pruning.WithQueryNow(transformCtx, queryNow)
 	convertedSQL, cached, emittedRefs, err := h.getTransformedSQLForQueryWithRefs(transformCtx, req.SQL, headerDB)
 	cancelTransform()
 	if err != nil {
@@ -2812,7 +2820,7 @@ localProcessing:
 	}
 
 	// arcx decline census (no-op stub in stock builds; no query text is emitted).
-	h.recordArcxShapeCensus(req.SQL, headerDB)
+	h.recordArcxShapeCensus(req.SQL, headerDB, queryNow)
 
 	if h.debugEnabled {
 		h.logger.Debug().
@@ -2862,6 +2870,8 @@ localProcessing:
 	if cancel == nil {
 		ctx, cancel = context.WithCancel(ctx)
 	}
+	// The arcx router reads the transform's instant from here.
+	ctx = pruning.WithQueryNow(ctx, queryNow)
 	// Stopped if this node loses its cluster read lease (readgate.Bind).
 	cancel = h.reads.Bind(entered, ctx, cancel)
 	recordDisconnect := h.watchQueryClientDisconnect(ctx, c.Context().Conn(), queryID, cancel, metrics.DisconnectPathSQLJSON)
@@ -4033,8 +4043,20 @@ func queryTableMacroInTablePosition(normalised string, identNames map[string]str
 	return found
 }
 
-func (h *QueryHandler) queryTransformCacheKey(sql, headerDB string) string {
-	cacheKey := h.pruner.CacheEpoch(sql) + ":" + strconv.FormatUint(h.openCompactionsGeneration(), 10) + ":" + sql
+// requestNow is a request's pinned now() (pruning.PinNow of the clock).
+func (h *QueryHandler) requestNow() time.Time {
+	if h.requestClock != nil {
+		return pruning.PinNow(h.requestClock())
+	}
+	return pruning.PinNow(time.Now())
+}
+
+// queryTransformCacheKey keys a cached transform by the hours its range covers
+// at ctx's pinned instant (pruning.CacheEpochCtx), so a hit is a list built
+// for the same hours. The cache stores SQL only: a hit's request still reads
+// its own pinned instant, never the one the entry was built at.
+func (h *QueryHandler) queryTransformCacheKey(ctx context.Context, sql, headerDB string) string {
+	cacheKey := h.pruner.CacheEpochCtx(ctx, sql) + ":" + strconv.FormatUint(h.openCompactionsGeneration(), 10) + ":" + sql
 	if headerDB != "" {
 		cacheKey = headerDB + ":" + cacheKey
 	}
@@ -4045,6 +4067,13 @@ func (h *QueryHandler) queryTransformCacheKey(sql, headerDB string) string {
 // If headerDB is non-empty, uses the optimized path with that database for all tables.
 // Returns the transformed SQL and whether it was a cache hit.
 func (h *QueryHandler) getTransformedSQLWithRefs(ctx context.Context, sql, headerDB string) (string, bool, []TableReference, error) {
+	// One instant for the cache key and the list, for a caller that pinned
+	// none (estimate, queryMeasurement, the Flight SQL schema route, the
+	// fresh-flush dry run, the bench). Two clock reads could store an entry
+	// keyed to an hour its list starts after, which a pinned request then hits.
+	if _, ok := pruning.QueryNow(ctx); !ok {
+		ctx = pruning.WithQueryNow(ctx, h.requestNow())
+	}
 	// Fast path: queries already using read_parquet don't need transformation
 	sqlLower := strings.ToLower(sql)
 	if strings.Contains(sqlLower, "read_parquet") {
@@ -4066,7 +4095,7 @@ func (h *QueryHandler) getTransformedSQLWithRefs(ctx context.Context, sql, heade
 	// before an hour started is never served after it (the pruner leaves out
 	// hours that have not started and have no files), including an hour a
 	// relative end has just reached (CacheEpoch).
-	cacheKey := h.queryTransformCacheKey(sql, headerDB)
+	cacheKey := h.queryTransformCacheKey(ctx, sql, headerDB)
 
 	// Check cache
 	if transformed, metadata, ok := h.queryCache.GetWithMetadata(cacheKey); ok {
