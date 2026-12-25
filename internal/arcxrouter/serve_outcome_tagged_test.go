@@ -19,15 +19,23 @@ import (
 	"github.com/gofiber/fiber/v2"
 
 	"github.com/basekick-labs/arc/internal/metrics"
+	"github.com/basekick-labs/arc/internal/storage"
 )
 
 type outcomeRecorder struct {
-	Metrics  // nil: any method other than ArcxServeOutcome panics
+	Metrics  // nil: any method other than ArcxServeOutcome / ArcxPlanOutcome panics
 	outcomes []string
+	plans    []string
 }
 
 func (r *outcomeRecorder) ArcxServeOutcome(_, outcome string) {
 	r.outcomes = append(r.outcomes, outcome)
+}
+
+// ArcxPlanOutcome records, so tests can assert the planning cell; any OTHER metric
+// call still panics on the nil embedded Metrics.
+func (r *outcomeRecorder) ArcxPlanOutcome(shape, outcome string) {
+	r.plans = append(r.plans, shape+"/"+outcome)
 }
 
 // serveFixture writes clickbench/hits/.../a.parquet: a good file, or garbage
@@ -185,4 +193,42 @@ func TestServeOutcomeRunServeError(t *testing.T) {
 		t.Fatal("a corrupt file cannot serve")
 	}
 	wantOutcomes(t, rec, metrics.ServeError)
+}
+
+// arcx_plan: each request's planning outcome lands in exactly its cell, once.
+func TestPlanOutcomeCountedPerRequest(t *testing.T) {
+	deps, rec, file := serveFixture(t, false)
+	glob, err := storage.GetStoragePath(deps.Storage, "clickbench", "hits")
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := "SELECT * FROM read_parquet(" + quotePath(glob) + ", hive_partitioning=false)"
+	for _, c := range []struct {
+		name, converted string
+		exclude         bool
+		want            string
+	}{
+		{"planned", local, false, "scan_agg_grouped/planned"},
+		{"cold tier", "SELECT * FROM read_parquet([" + quotePath(glob) + ", 's3://cold/clickbench/hits/**/*.parquet'])", false, "scan_agg_grouped/outside_local"},
+		{"unparsed", "", false, "scan_agg_grouped/read_unparsed"},
+		{"exclusion wrapper", "SELECT * FROM (SELECT * EXCLUDE (__arc_file) FROM read_parquet(" + quotePath(glob) + ", filename='__arc_file') WHERE __arc_file NOT IN ('x'))", false, "scan_agg_grouped/open_compaction_sql"},
+		{"exclusion snapshot", local, true, "scan_agg_grouped/open_compaction_snapshot"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rec.plans, rec.outcomes = nil, nil
+			d := deps
+			d.ConvertedSQL = c.converted
+			if c.exclude {
+				rel, _ := filepath.Rel(d.Storage.(*storage.LocalBackend).GetBasePath(), file)
+				d.Exclude = func(context.Context, string) []string { return []string{filepath.ToSlash(rel)} }
+			}
+			r, _ := RunArrow(context.Background(), decide(t, d, servedQuery), d, ModeServe)
+			if r != nil {
+				r.Release()
+			}
+			if len(rec.plans) != 1 || rec.plans[0] != c.want {
+				t.Fatalf("plan outcomes %v, want [%s]", rec.plans, c.want)
+			}
+		})
+	}
 }

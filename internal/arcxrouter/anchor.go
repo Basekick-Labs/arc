@@ -8,17 +8,17 @@ import "strings"
 // (sel-1), or why there is none to use. reads are ConvertedSQL's, already through
 // tierGuard: exactly one read_parquet whose first path is this measurement's anchor (the
 // rewriter lists it first, readParquetExpr).
-func starAnchor(reads [][]string, isAnchor func(string) bool) (anchor, reason string) {
+func starAnchor(reads [][]string, isAnchor func(string) bool) (anchor string, why refusal) {
 	if isAnchor == nil {
-		return "", "no schema anchor registry"
+		return "", refuse(planStarNoAnchor, "no schema anchor registry")
 	}
 	if len(reads) != 1 {
-		return "", "the rewritten SQL does not hold exactly one read_parquet"
+		return "", refuse(planNotOneRead, "the rewritten SQL does not hold exactly one read_parquet")
 	}
 	if !isAnchor(reads[0][0]) {
-		return "", "the read lists no schema anchor first"
+		return "", refuse(planStarNoAnchor, "the read lists no schema anchor first")
 	}
-	return reads[0][0], ""
+	return reads[0][0], refusal{}
 }
 
 // leadingStringLiteral decodes the single-quoted SQL literal s starts with (a doubled

@@ -112,15 +112,15 @@ func isIdentByte(b byte) bool {
 // for them, or why not. hotPrefix is the measurement's local directory in slash form
 // with its trailing slash; isAnchor recognises this measurement's schema anchor (nil:
 // none is).
-func tierGuard(sql, hotPrefix string, isAnchor func(string) bool) (reads [][]string, reason string) {
+func tierGuard(sql, hotPrefix string, isAnchor func(string) bool) (reads [][]string, why refusal) {
 	reads, ok := convertedReads(sql)
 	if !ok || len(reads) == 0 {
-		return nil, "the rewritten read does not parse"
+		return nil, refuse(planReadUnparsed, "the rewritten read does not parse")
 	}
 	// sqlutil.ExcludeFiles with api.openCompactionFileColumn: the wrapper's file-name
 	// option.
 	if strings.Contains(sql, "filename='__arc_file'") {
-		return nil, "the read excludes open-compaction files"
+		return nil, refuse(planOpenCompactionSQL, "the read excludes open-compaction files")
 	}
 	local := 0
 	for _, r := range reads {
@@ -132,39 +132,40 @@ func tierGuard(sql, hotPrefix string, isAnchor func(string) bool) (reads [][]str
 			// `..` could climb out of the prefix after the string test, and a brace set
 			// could name another directory: the rewriter emits neither.
 			if strings.Contains(sp, "/../") || strings.HasSuffix(sp, "/..") || strings.ContainsAny(sp, "{}") {
-				return nil, "the read names a path that is not canonical"
+				return nil, refuse(planNotCanonical, "the read names a path that is not canonical")
 			}
 			if !strings.HasPrefix(sp, hotPrefix) {
-				return nil, "the read covers files outside the measurement's local directory (cold tier or remote)"
+				return nil, refuse(planOutsideLocal, "the read covers files outside the measurement's local directory (cold tier or remote)")
 			}
 			local++
 		}
 	}
 	if local == 0 {
-		return nil, "the read lists no local data file (cold-only, or a proven-empty range)"
+		return nil, refuse(planNoLocalData, "the read lists no local data file (cold-only, or a proven-empty range)")
 	}
-	return reads, ""
+	return reads, refusal{}
 }
 
 // TierGuardReason is tierGuard's verdict on ConvertedSQL ("" = the engine's local list
 // answers for the read), for the api package's tests, which drive Arc's real rewriter.
 func TierGuardReason(convertedSQL, hotPrefix string, isAnchor func(string) bool) string {
-	_, reason := tierGuard(convertedSQL, hotPrefix, isAnchor)
-	return reason
+	_, why := tierGuard(convertedSQL, hotPrefix, isAnchor)
+	return why.detail
 }
 
 // EngineFiles is the engine's file list for a ConvertedSQL (tierGuard, then
 // expandRead over its one read's data paths), or why the router would not plan, for
 // the api package's tests that drive Arc's real rewriter.
 func EngineFiles(ctx context.Context, local *storage.LocalBackend, database, measurement, convertedSQL string, isAnchor func(string) bool) (keys []string, reason string, err error) {
+	var why refusal
 	storagePath, err := storage.GetStoragePath(local, database, measurement)
 	if err != nil {
 		return nil, "", err
 	}
 	hotPrefix := filepath.ToSlash(strings.TrimSuffix(storagePath, "**/*.parquet"))
-	reads, reason := tierGuard(convertedSQL, hotPrefix, isAnchor)
-	if reason != "" {
-		return nil, reason, nil
+	reads, why := tierGuard(convertedSQL, hotPrefix, isAnchor)
+	if why.refused() {
+		return nil, why.detail, nil
 	}
 	if len(reads) != 1 {
 		return nil, "the rewritten SQL does not hold exactly one read_parquet", nil
@@ -175,5 +176,6 @@ func EngineFiles(ctx context.Context, local *storage.LocalBackend, database, mea
 			data = append(data, p)
 		}
 	}
-	return expandRead(ctx, local, database+"/"+measurement+"/", hotPrefix, data)
+	keys, why, err = expandRead(ctx, local, database+"/"+measurement+"/", hotPrefix, data)
+	return keys, why.detail, err
 }

@@ -44,16 +44,16 @@ func (r *rxTree) file(rel string) {
 	}
 }
 
-func (r *rxTree) expand(paths ...string) ([]string, string) {
+func (r *rxTree) expand(paths ...string) ([]string, refusal) {
 	r.t.Helper()
 	for i, p := range paths {
 		paths[i] = r.hot + p
 	}
-	keys, reason, err := expandRead(context.Background(), r.local, "db/m/", r.hot, paths)
+	keys, why, err := expandRead(context.Background(), r.local, "db/m/", r.hot, paths)
 	if err != nil {
 		r.t.Fatal(err)
 	}
-	return keys, reason
+	return keys, why
 }
 
 func TestExpandReadShapes(t *testing.T) {
@@ -70,54 +70,55 @@ func TestExpandReadShapes(t *testing.T) {
 	keys, why := r.expand("**/*.parquet")
 	want := []string{"db/m/2026/02/03/10/a.parquet", "db/m/2026/02/03/10/b.parquet", "db/m/2026/02/03/10/sub/deep.parquet",
 		"db/m/2026/02/03/11/c.parquet", "db/m/2026/02/03/day.parquet", "db/m/root.parquet"}
-	if why != "" || !reflect.DeepEqual(keys, want) {
+	if why.refused() || !reflect.DeepEqual(keys, want) {
 		t.Fatalf("** : %v %q\nwant %v", keys, why, want)
 	}
 	// Day pattern listed before the hour (as the rewriter's map order may): sorted out.
 	keys, why = r.expand("2026/02/03/*.parquet", "2026/02/03/10/*.parquet")
 	want = []string{"db/m/2026/02/03/10/a.parquet", "db/m/2026/02/03/10/b.parquet", "db/m/2026/02/03/day.parquet"}
-	if why != "" || !reflect.DeepEqual(keys, want) {
+	if why.refused() || !reflect.DeepEqual(keys, want) {
 		t.Fatalf("dirs: %v %q", keys, why)
 	}
 	keys, why = r.expand("2026/02/03/11/c.parquet")
-	if why != "" || !reflect.DeepEqual(keys, []string{"db/m/2026/02/03/11/c.parquet"}) {
+	if why.refused() || !reflect.DeepEqual(keys, []string{"db/m/2026/02/03/11/c.parquet"}) {
 		t.Fatalf("literal: %v %q", keys, why)
 	}
 }
 
 func TestExpandReadRefuses(t *testing.T) {
 	for _, c := range []struct {
-		name  string
-		setup func(r *rxTree)
-		paths []string
-		why   string
+		name   string
+		setup  func(r *rxTree)
+		paths  []string
+		why    string
+		reason string
 	}{
-		{"missing partition", nil, []string{"2026/02/03/12/*.parquet"}, "no longer exists"},
-		{"empty partition", func(r *rxTree) { _ = os.MkdirAll(filepath.Join(r.base, "db/m/2026/02/03/13"), 0o755) }, []string{"2026/02/03/13/*.parquet"}, "holds no data file"},
-		{"missing literal", nil, []string{"2026/02/03/10/gone.parquet"}, "no longer exists"},
-		{"empty measurement", func(r *rxTree) { _ = os.RemoveAll(filepath.Join(r.base, "db")) }, []string{"**/*.parquet"}, "matches no file"},
-		{"dot-file", func(r *rxTree) { r.file("2026/02/03/10/.d.parquet") }, []string{"2026/02/03/10/*.parquet"}, "would drop"},
-		{"backslash name (the pins disagree)", func(r *rxTree) { r.file("2026/02/03/10/b\\\\s.parquet") }, []string{"2026/02/03/10/*.parquet"}, "would drop"},
-		{"long name", func(r *rxTree) { r.file("2026/02/03/10/" + strings.Repeat("n", 246) + ".parquet") }, []string{"2026/02/03/10/*.parquet"}, "would drop"},
-		{"directory named like a file", func(r *rxTree) { _ = os.MkdirAll(filepath.Join(r.base, "db/m/2026/02/03/10/x.parquet"), 0o755) }, []string{"2026/02/03/10/*.parquet"}, "non-regular"},
+		{"missing partition", nil, []string{"2026/02/03/12/*.parquet"}, "no longer exists", planVanished},
+		{"empty partition", func(r *rxTree) { _ = os.MkdirAll(filepath.Join(r.base, "db/m/2026/02/03/13"), 0o755) }, []string{"2026/02/03/13/*.parquet"}, "holds no data file", planVanished},
+		{"missing literal", nil, []string{"2026/02/03/10/gone.parquet"}, "no longer exists", planVanished},
+		{"empty measurement", func(r *rxTree) { _ = os.RemoveAll(filepath.Join(r.base, "db")) }, []string{"**/*.parquet"}, "matches no file", planEmptyMeasurement},
+		{"dot-file", func(r *rxTree) { r.file("2026/02/03/10/.d.parquet") }, []string{"2026/02/03/10/*.parquet"}, "would drop", planDroppedName},
+		{"backslash name (the pins disagree)", func(r *rxTree) { r.file("2026/02/03/10/b\\\\s.parquet") }, []string{"2026/02/03/10/*.parquet"}, "would drop", planDroppedName},
+		{"long name", func(r *rxTree) { r.file("2026/02/03/10/" + strings.Repeat("n", 246) + ".parquet") }, []string{"2026/02/03/10/*.parquet"}, "would drop", planDroppedName},
+		{"directory named like a file", func(r *rxTree) { _ = os.MkdirAll(filepath.Join(r.base, "db/m/2026/02/03/10/x.parquet"), 0o755) }, []string{"2026/02/03/10/*.parquet"}, "non-regular", planNonRegular},
 		{"symlinked file", func(r *rxTree) {
 			_ = os.Symlink(filepath.Join(r.base, "db/m/2026/02/03/10/a.parquet"), filepath.Join(r.base, "db/m/2026/02/03/10/l.parquet"))
-		}, []string{"2026/02/03/10/*.parquet"}, "symlink"},
+		}, []string{"2026/02/03/10/*.parquet"}, "symlink", planSymlink},
 		{"symlinked partition", func(r *rxTree) {
 			o := filepath.Join(r.base, "other")
 			_ = os.MkdirAll(o, 0o755)
 			_ = os.WriteFile(filepath.Join(o, "z.parquet"), []byte("x"), 0o644)
 			_ = os.Symlink(o, filepath.Join(r.base, "db/m/2026/02/03/14"))
-		}, []string{"2026/02/03/14/*.parquet"}, "symlink"},
+		}, []string{"2026/02/03/14/*.parquet"}, "symlink", planSymlink},
 		{"symlink under the whole glob", func(r *rxTree) {
 			_ = os.Symlink(filepath.Join(r.base, "db/m/2026/02/03/10/a.parquet"), filepath.Join(r.base, "db/m/2026/02/03/10/l.parquet"))
-		}, []string{"**/*.parquet"}, "reads differently"},
-		{"duplicate", nil, []string{"2026/02/03/10/*.parquet", "2026/02/03/10/a.parquet"}, "twice"},
-		{"overlapping whole glob", nil, []string{"**/*.parquet", "2026/02/03/10/*.parquet"}, "twice"},
-		{"unknown shape: brace", nil, []string{"2026/02/03/{10,11}/*.parquet"}, "does not expand"},
-		{"unknown shape: star dir", nil, []string{"2026/02/03/*/*.parquet"}, "does not expand"},
-		{"unknown shape: inner globstar", nil, []string{"2026/**/*.parquet"}, "does not expand"},
-		{"unknown shape: backslash", nil, []string{"2026/02/03/1\\\\0/*.parquet"}, "does not expand"},
+		}, []string{"**/*.parquet"}, "reads differently", planOddity},
+		{"duplicate", nil, []string{"2026/02/03/10/*.parquet", "2026/02/03/10/a.parquet"}, "twice", planDuplicate},
+		{"overlapping whole glob", nil, []string{"**/*.parquet", "2026/02/03/10/*.parquet"}, "twice", planDuplicate},
+		{"unknown shape: brace", nil, []string{"2026/02/03/{10,11}/*.parquet"}, "does not expand", planUnknownPattern},
+		{"unknown shape: star dir", nil, []string{"2026/02/03/*/*.parquet"}, "does not expand", planUnknownPattern},
+		{"unknown shape: inner globstar", nil, []string{"2026/**/*.parquet"}, "does not expand", planUnknownPattern},
+		{"unknown shape: backslash", nil, []string{"2026/02/03/1\\\\0/*.parquet"}, "does not expand", planUnknownPattern},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			r := newRxTree(t)
@@ -126,8 +127,8 @@ func TestExpandReadRefuses(t *testing.T) {
 				c.setup(r)
 			}
 			keys, why := r.expand(c.paths...)
-			if !strings.Contains(why, c.why) {
-				t.Fatalf("got %v %q, want a refusal containing %q", keys, why, c.why)
+			if !strings.Contains(why.detail, c.why) || why.reason != c.reason {
+				t.Fatalf("got %v %+v, want a %s refusal containing %q", keys, why, c.reason, c.why)
 			}
 		})
 	}
@@ -144,8 +145,8 @@ func TestExpandReadUnreadablePartition(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(d, 0o755) })
-	if _, why := r.expand("2026/02/03/10/*.parquet"); !strings.Contains(why, "cannot be read") {
-		t.Fatalf("got %q", why)
+	if _, why := r.expand("2026/02/03/10/*.parquet"); !strings.Contains(why.detail, "cannot be read") || why.reason != planUnreadable {
+		t.Fatalf("got %+v", why)
 	}
 }
 
@@ -165,7 +166,7 @@ func TestExpandReadRefusesGlobCharactersInTheRoot(t *testing.T) {
 	}
 	hot := filepath.ToSlash(filepath.Join(base, "db", "m")) + "/"
 	keys, why, err := expandRead(context.Background(), local, "db/m/", hot, []string{hot + "**/*.parquet"})
-	if err != nil || !strings.Contains(why, "glob character") {
-		t.Fatalf("got %v %q %v", keys, why, err)
+	if err != nil || !strings.Contains(why.detail, "glob character") || why.reason != planGlobInRoot {
+		t.Fatalf("got %v %+v %v", keys, why, err)
 	}
 }
