@@ -72,7 +72,7 @@ func decisionFor(t *testing.T, sql string) Decision {
 	return Decision{
 		Shape: m.shape, WhereText: m.whereText, HavingText: m.havingText,
 		HavingUnstable: m.havingUnstable, HavingHidden: m.havingHidden,
-		AggItems: m.aggItems, AggAliases: m.aggAliases, GroupKey: m.groupKey,
+		AggItems: m.aggItems, AggAliases: m.aggAliases, TagKeys: m.tagKeys,
 		BucketUnit: m.bucketUnit, BucketCol: m.bucketCol, OrderKeys: m.orderKeys,
 		Limit: m.limit, HasLimit: m.hasLimit, BucketAlias: m.bucketAlias,
 		EpochWidthSecs: m.epochWidthSecs,

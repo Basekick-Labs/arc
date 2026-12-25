@@ -83,14 +83,14 @@ func TestCompareGroupedKeyOrderedUnstableHaving(t *testing.T) {
 // one (a hidden item) — never a bare DISTINCT, even from a hand-made Decision.
 func TestBuildGroupedSQLHiddenOnly(t *testing.T) {
 	paths := "['/p.parquet']"
-	if got, ok := buildGroupedSQL(Decision{AggItems: []string{"host"}, GroupKey: "host"}, paths); ok {
+	if got, ok := buildGroupedSQL(Decision{AggItems: []string{"host"}, TagKeys: []string{"host"}}, paths); ok {
 		t.Fatalf("bare DISTINCT must not build: %q", got)
 	}
-	if got, ok := buildGroupedSQL(Decision{AggItems: []string{"host"}, GroupKey: "host", HavingHidden: 1}, paths); ok {
+	if got, ok := buildGroupedSQL(Decision{AggItems: []string{"host"}, TagKeys: []string{"host"}, HavingHidden: 1}, paths); ok {
 		t.Fatalf("a hidden count without HAVING text must not build: %q", got)
 	}
 	got, ok := buildGroupedSQL(Decision{
-		AggItems: []string{"host"}, GroupKey: "host", HavingHidden: 1, HavingText: "count(*) > 100",
+		AggItems: []string{"host"}, TagKeys: []string{"host"}, HavingHidden: 1, HavingText: "count(*) > 100",
 	}, paths)
 	want := "SELECT host FROM read_parquet(['/p.parquet']) GROUP BY 1 HAVING count(*) > 100"
 	if !ok || got != want {

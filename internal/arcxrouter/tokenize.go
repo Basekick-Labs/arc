@@ -14,6 +14,7 @@ package arcxrouter
 
 import (
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -459,7 +460,11 @@ type OrderKey struct {
 }
 
 const (
-	maxOrderKeys = 4             // the engine's MAX_ORDER_KEYS (duplicates count)
+	maxOrderKeys = 4 // the engine's MAX_ORDER_KEYS (duplicates count)
+	// maxTagKeys: bare tag keys per grouped query (mk-1). Not the engine's parse
+	// cap (MAX_GROUP_KEYS = 8): the count arcX tests/multikey_topn_differential.rs
+	// proves against DuckDB. Raise it only with that harness extended.
+	maxTagKeys   = 4
 	maxTopNLimit = (1 << 31) - 1 // the engine's MAX_TOPN_LIMIT
 )
 
@@ -1087,23 +1092,25 @@ func matchScanAgg(toks []token) (items, aliases []string, whereText string, meas
 	return items, aliases, whereText, meas, true
 }
 
-// matchGroupedAgg matches the grouped class the engine's perf gate has cleared
-// (agg-2c: every no-WHERE single-key grouped bench shape beats DuckDB v1.5.5 on
-// the 1.47B-row corpus; mimalloc slice 2026-08-27: the WHERE-bearing shapes —
-// selective AND broad, incl. the masked dashboard pair — flipped to wins too,
-// so the optional WHERE joined the class):
+// matchGroupedAgg matches the grouped class the engine serves green against
+// DuckDB. It was admitted shape by shape past a perf gate (agg-2c: every no-WHERE
+// single-key grouped bench shape beat DuckDB v1.5.5 on the 1.47B-row corpus;
+// mimalloc slice 2026-08-27: the WHERE-bearing shapes flipped to wins too). Since
+// mk-1 admission is correctness-gated (the 2026-11-12 no-decline rule), and the
+// multi-tag shapes it added are a measured 1.5–1.75× loss, tracked as perf work:
 //
 //	select {<agg>|<key>} [, ...]* from <measurement> [where <tree>] group by {<key> | <pos>}
 //
-// EXACTLY one bare key column, ≥1 aggregate from agg-1's set (`count(*)` or
-// `count|sum|min|max|avg(<bare col>)`), any item order, an optional WHERE
+// Up to maxTagKeys bare key columns (mk-1; one until then), ≥1 aggregate from
+// agg-1's set (`count(*)` or `count|sum|min|max|avg(<bare col>)`) and its later
+// widenings, any item order, an optional WHERE
 // through the same `reserializeWhere` boolean-tree surface the scan/agg shapes
 // use (injection-proof: emitted text is rebuilt from validated tokens, never
 // sliced from the source). Items are re-serialized from validated tokens (fn
-// lowercased, ARG spelling preserved — derived-name parity); the key's spelling
+// lowercased, ARG spelling preserved — derived-name parity); each key's spelling
 // is preserved.
 //
-// agg-3 widened the key: EITHER a bare tag column OR one time-bucket item
+// agg-3 widened the key set with one time-bucket item
 // `date_trunc('<unit>', <bare col>)` with unit in the engine's fixed-width set
 // (second/minute/hour/day — bucketUnit/bucketCol return the validated parts and
 // the builder re-emits them, never the source text). An optional trailing
@@ -1118,13 +1125,16 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 	}
 	fail := func() (groupedMatch, bool) { return groupedMatch{}, false }
 	var items []string
-	var bucketText, tagKey, whereText, meas string
+	var bucketText, whereText, meas string
+	// mk-1: the bare TAG keys, in select order, and their select-list indices.
+	var tagKeys []string
+	var tagItems []int
+	isTag := func(i int) bool { return slices.Contains(tagItems, i) }
 	// tagGated: an item named in tagGatedFns (or a hidden HAVING one) refuses a tag
 	// key. The table is empty since C2 — kept as the per-name lever (see its doc).
 	tagGated := false
 
 	bucketItem := -1
-	tagItem := -1
 	nAggs := 0
 	for {
 		t, tok := c.next()
@@ -1313,20 +1323,34 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 			}
 			nAggs++
 		} else {
-			// A bare column — the TAG key. agg-3c allows at most ONE tag key
-			// (alongside an optional bucket): a second tag would ride the
-			// generic engine path that measured 1.4-2.4x BEHIND at corpus
-			// scale — allow-listing it routes a known loss (gotcha #5).
-			if tagItem >= 0 || duckdbNonColumnKeywords[t.lower] {
+			// A bare column — a TAG key. mk-1 (arcX
+			// docs/2026-12-24-multikey-topn-router.md): up to maxTagKeys of them,
+			// the count arcX tests/multikey_topn_differential.rs proves against
+			// DuckDB, ordered and unordered. agg-3c's one-tag cap was a perf gate
+			// (a bucket×tag generic-path loss); the 2026-11-12 no-decline rule
+			// makes speed a follow-up, not an admission gate. A repeated key
+			// (any case) declines, as the engine does (`SELECT host, host` is
+			// undecided by its item-to-slot mapping).
+			if len(tagKeys) >= maxTagKeys || duckdbNonColumnKeywords[t.lower] {
 				return fail()
 			}
-			tagItem = len(items)
-			tagKey = t.orig
+			for _, k := range tagKeys {
+				if strings.EqualFold(k, t.orig) {
+					return fail()
+				}
+			}
+			if tagKeys == nil {
+				// One allocation each for up to maxTagKeys keys: this matcher runs
+				// on every query.
+				tagKeys, tagItems = make([]string, 0, maxTagKeys), make([]int, 0, maxTagKeys)
+			}
+			tagItems = append(tagItems, len(items))
+			tagKeys = append(tagKeys, t.orig)
 			items = append(items, t.orig)
 		}
 		// res-1: optional `AS <alias>` after an AGGREGATE item (keys carry their
 		// own alias forms in their arms; an alias on a tag key declines).
-		if last := len(items) - 1; last >= 0 && last != bucketItem && last != tagItem {
+		if last := len(items) - 1; last >= 0 && last != bucketItem && !isTag(last) {
 			alias, aok := readAggAlias(c)
 			if !aok {
 				return fail()
@@ -1345,7 +1369,12 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 	// At least one key of either kind; at least one aggregate is checked after the
 	// HAVING (res-3b: `SELECT host … GROUP BY host HAVING count(*) > 100` carries
 	// its only aggregate there).
-	if bucketItem < 0 && tagItem < 0 {
+	if bucketItem < 0 && len(tagItems) == 0 {
+		return fail()
+	}
+	// A bucket composes with ONE tag only (agg-3c's composite path). Bucket + 2+
+	// tags is out of mk-1's evidence; it is the named next slice.
+	if bucketItem >= 0 && len(tagItems) > 1 {
 		return fail()
 	}
 	if !c.ident("from") {
@@ -1356,6 +1385,14 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 		return fail()
 	}
 	meas = mt.orig
+	// A select list of bare columns is also a plain scan's, and matchScan
+	// re-serializes the same WHERE after this matcher fails. With no GROUP BY ahead
+	// this matcher cannot succeed, so fail before paying for the WHERE twice — the
+	// common declining path (mk-1 lens 4: the one-tag cap used to stop 2–4 column
+	// scans at their second column, before the WHERE).
+	if !hasGroupBy(c.toks[c.i:]) {
+		return fail()
+	}
 
 	// Optional WHERE — the same boolean-tree re-serialization the scan and
 	// ungrouped-agg shapes route through (one shared surface, one shared review).
@@ -1383,15 +1420,19 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 	groupRef := func(kt token) int {
 		switch kt.kind {
 		case tokIdent:
-			if tagItem >= 0 && strings.EqualFold(kt.orig, tagKey) {
-				return tagItem
+			for j, k := range tagKeys {
+				if strings.EqualFold(kt.orig, k) {
+					return tagItems[j]
+				}
 			}
 		case tokNum:
 			if bucketItem >= 0 && kt.orig == strconv.Itoa(bucketItem+1) {
 				return bucketItem
 			}
-			if tagItem >= 0 && kt.orig == strconv.Itoa(tagItem+1) {
-				return tagItem
+			for _, ti := range tagItems {
+				if kt.orig == strconv.Itoa(ti+1) {
+					return ti
+				}
 			}
 		}
 		return -1
@@ -1421,11 +1462,8 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 		}
 		break
 	}
-	nKeys := 0
+	nKeys := len(tagItems)
 	if bucketItem >= 0 {
-		nKeys++
-	}
-	if tagItem >= 0 {
 		nKeys++
 	}
 	if len(seen) != nKeys {
@@ -1445,7 +1483,7 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 		}
 		ht, hst, hok := reserializeHaving(c, havingCtx{
 			items:       items,
-			tagKey:      tagKey,
+			tagKeys:     tagKeys,
 			bucketAlias: m.bucketAlias,
 			aliases:     aliases,
 			bucketCol:   m.bucketCol,
@@ -1458,7 +1496,7 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 		tagGated = tagGated || hst.hiddenTagGated
 	}
 	// res-3b: after the HAVING so a hidden aggregate is gated like a selected one.
-	if tagGated && tagKey != "" {
+	if tagGated && len(tagKeys) > 0 {
 		return fail()
 	}
 	if nAggs == 0 && m.havingHidden == 0 {
@@ -1467,7 +1505,7 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 
 	// Optional `ORDER BY <ref> [ASC|DESC] [NULLS FIRST|LAST] (, <ref>){0,3}
 	// [LIMIT n]` (agg-3 single ascending key; res-2 top-N, arcX
-	// feat/res-2-topn). Mirrors the engine: a ref is a 1-based position, the tag
+	// feat/res-2-topn). Mirrors the engine: a ref is a 1-based position, a tag
 	// key, the bucket alias, an aggregate alias, or an aggregate expression equal
 	// to a select item; an arg/shape/oracle-unstable aggregate is refused as a
 	// target (its shadow policy tolerates differences that would reorder rows);
@@ -1514,7 +1552,7 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 		}
 		// A tolerant (float) aggregate only as the last key (arcX res-2 M2).
 		for _, k := range m.orderKeys[:len(m.orderKeys)-1] {
-			if p := k.Pos - 1; p != bucketItem && p != tagItem && aggItemTolerant(items[p]) {
+			if p := k.Pos - 1; p != bucketItem && !isTag(p) && aggItemTolerant(items[p]) {
 				return fail()
 			}
 		}
@@ -1539,8 +1577,9 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 	}
 	// res-3 (review H3/H4): a HAVING over an unstable item can flip a group in or
 	// out of DuckDB's result. The unordered comparator tolerates that (one-sided
-	// groups → WARN), and so does a key-only ORDER BY without LIMIT (the order of
-	// unique keys is not in question); the res-2 ordered comparator and the tie
+	// groups → WARN), and so does a key-only ORDER BY without LIMIT (no cut, so the
+	// row set does not depend on order; ties among a subset of several keys are
+	// allowed by that comparator's non-strict order check); the res-2 ordered comparator and the tie
 	// verification re-run DuckDB strictly, so ordering by an aggregate or cutting
 	// with LIMIT is refused — the same set res-2 refuses as ORDER BY targets.
 	if havingUnstable != "" {
@@ -1548,7 +1587,7 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 			return fail()
 		}
 		for _, k := range m.orderKeys {
-			if p := k.Pos - 1; p != bucketItem && p != tagItem {
+			if p := k.Pos - 1; p != bucketItem && !isTag(p) {
 				return fail()
 			}
 		}
@@ -1557,11 +1596,17 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 		aggAliases = append(aggAliases, "")
 	}
 	// res-1: mirror the engine's collision decline — an aggregate alias equal
-	// (case-insensitively) to the tag key, the bucket alias or another alias.
+	// (case-insensitively) to a tag key, the bucket alias or another alias.
 	{
 		seen := map[string]bool{}
-		if tagKey != "" {
-			seen[strings.ToLower(tagKey)] = true
+		for _, k := range tagKeys {
+			seen[strings.ToLower(k)] = true
+		}
+		// A bucket alias spelled like a tag key: the engine declines it ("bucket
+		// alias collides with a projected key" — DuckDB's ORDER BY would bind the
+		// first output column), so routing it only buys a wasted engine run.
+		if m.bucketAlias != "" && seen[strings.ToLower(m.bucketAlias)] {
+			return fail()
 		}
 		if m.bucketAlias != "" {
 			seen[strings.ToLower(m.bucketAlias)] = true
@@ -1580,8 +1625,7 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 	m.items = items
 	m.bucketText = bucketText
 	m.bucketItem = bucketItem
-	m.tagKey = tagKey
-	m.tagItem = tagItem
+	m.tagKeys = tagKeys
 	m.whereText = whereText
 	m.havingText = havingText
 	m.havingUnstable = havingUnstable
@@ -1590,8 +1634,9 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 }
 
 // groupedMatch is matchGroupedAgg's result: the re-serialized select items, the
-// key set (agg-3c: at most one BUCKET — date_trunc or epoch-math — and at most
-// one bare TAG key, at least one of either), their select-list indices, and the
+// key set (at most one BUCKET — date_trunc or epoch-math — and up to maxTagKeys
+// bare TAG keys, or one bucket with at most one tag; at least one key), their
+// select-list indices, and the
 // validated bucket parts the SQL builder re-emits (never source text).
 type groupedMatch struct {
 	// res-2: ORDER BY keys (1-based positions) and an explicit LIMIT (hasLimit
@@ -1602,10 +1647,9 @@ type groupedMatch struct {
 	items     []string
 	// res-1: per-item `AS` alias of an aggregate item ("" = none / a key item).
 	aggAliases []string
-	bucketText string // rebuilt bucket item text ("" = no bucket key)
-	bucketItem int    // select-list index of the bucket (-1 = none)
-	tagKey     string // the bare tag key's spelling ("" = no tag key)
-	tagItem    int    // select-list index of the tag key (-1 = none)
+	bucketText string   // rebuilt bucket item text ("" = no bucket key)
+	bucketItem int      // select-list index of the bucket (-1 = none)
+	tagKeys    []string // the bare tag keys' spellings, select order (nil = none)
 	whereText  string
 	// agg-5a: re-serialized HAVING over the select items ("" = none).
 	havingText string
@@ -1621,6 +1665,18 @@ type groupedMatch struct {
 	// the MANDATORY alias — validated parts the builder re-emits.
 	epochWidthSecs int
 	bucketAlias    string
+}
+
+// hasGroupBy reports whether `group by` appears in toks. A string literal lexes
+// as tokStr, never as an identifier, so `'group by'` in a WHERE cannot match.
+func hasGroupBy(toks []token) bool {
+	for i := 0; i+1 < len(toks); i++ {
+		if toks[i].kind == tokIdent && toks[i].lower == "group" &&
+			toks[i+1].kind == tokIdent && toks[i+1].lower == "by" {
+			return true
+		}
+	}
+	return false
 }
 
 // parseTwoArgAggItem consumes `( <bare ident> , <bare ident> )` after an agg-4

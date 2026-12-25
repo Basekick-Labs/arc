@@ -149,9 +149,11 @@ type Decision struct {
 	AggAliases []string
 	// res-1: alias of the single aggregate of a footer shape (count(*), min/max/count).
 	AggAlias string
-	GroupKey string // scan_agg_grouped only: the single group-key column (or the rebuilt bucket text)
-	// agg-3 bucket key parts (empty = bare tag key) — the builder re-emits from
-	// these validated parts, never from GroupKey's text.
+	// scan_agg_grouped only: the bare tag keys, select order (mk-1: up to
+	// maxTagKeys; with a bucket, at most one). The builder re-validates each.
+	TagKeys []string
+	// agg-3 bucket key parts (empty = no bucket) — the builder re-emits from
+	// these validated parts, never from an item's text.
 	BucketUnit string
 	BucketCol  string
 	// res-2 (was agg-3c's single ascending OrderByItem): grouped ORDER BY keys
@@ -166,8 +168,7 @@ type Decision struct {
 	// order, ASC NULLS LAST) appended, so DuckDB's answer is deterministic.
 	tieBreakOracle bool
 	// agg-3c: the rebuilt bucket item text is NOT carried — the builder
-	// rebuilds it from the validated parts below; GroupKey holds the TAG key
-	// ("" = no tag key).
+	// rebuilds it from the validated parts below; TagKeys holds the TAG keys.
 	// agg-3b epoch-math bucket: width in whole seconds (0 = not this form) and
 	// the mandatory alias — the builder re-emits from these validated parts.
 	EpochWidthSecs int
@@ -233,7 +234,7 @@ func Decide(sql, headerDB string, h Handler) Decision {
 		AggItems:       m.aggItems,
 		AggAliases:     m.aggAliases,
 		AggAlias:       m.aggAlias,
-		GroupKey:       m.groupKey,
+		TagKeys:        m.tagKeys,
 		BucketUnit:     m.bucketUnit,
 		BucketCol:      m.bucketCol,
 		OrderKeys:      m.orderKeys,
@@ -288,9 +289,12 @@ func RunArrow(ctx context.Context, d Decision, h Handler, mode Mode) (reader arr
 		h.runShadowAsync(ctx, d, plan.sql)
 		return nil, false // DuckDB serves in shadow
 	case ModeServe:
+		t0 := time.Now()
 		r, err := arcxengine.QueryStream(plan.sql, d.Ctx)
 		if err != nil {
-			if _, unsupported := err.(arcxengine.ErrUnsupported); !unsupported && !h.logRemovedBeforeRead(d, plan, err) {
+			if _, unsupported := err.(arcxengine.ErrUnsupported); unsupported {
+				h.logServeDecline(d, time.Since(t0), "arcx serve (arrow)")
+			} else if !h.logRemovedBeforeRead(d, plan, err) {
 				h.Logger.Error().Err(err).Str("shape", d.Shape).Str("sql", sqlutil.ForLog(plan.sql)).
 					Msg("arcx serve (arrow): engine ERROR; falling back to DuckDB")
 				h.Metrics.ArcxServeError(d.Shape)
@@ -482,16 +486,18 @@ func buildScanAggSQL(d Decision, pathArray string) (string, bool) {
 }
 
 // buildGroupedSQL constructs the engine SQL for the allow-listed grouped class:
-// `SELECT <items> FROM read_parquet([...]) [WHERE <tree>] GROUP BY <key>`. Items
-// re-validate as agg-1 aggregate items (`isAggItem`) or exactly the bare key;
+// `SELECT <items> FROM read_parquet([...]) [WHERE <tree>] GROUP BY <keys>`. Items
+// re-validate as agg-1 aggregate items (`isAggItem`), the rebuilt bucket, or
+// exactly one of the bare tag keys;
 // decline rather than emit unsafe SQL — same defense-in-depth as the other
 // builders. WhereText is reserializeWhere's rebuilt-from-validated-tokens text,
 // the same already-reviewed injection surface the scan/agg builders emit.
 func buildGroupedSQL(d Decision, pathArray string) (string, bool) {
-	// agg-3c key set: at most one BUCKET (rebuilt here from validated parts —
+	// Key set: at most one BUCKET (rebuilt here from validated parts —
 	// unit/width allow-set, bare-ident col/alias — never from source text) and
-	// at most one bare TAG key; at least one of either. Per-key matched flags
-	// (the single-flag logic breaks at two keys — adversarial #7).
+	// up to maxTagKeys bare TAG keys (mk-1), one at most beside a bucket; at
+	// least one key. Per-key matched flags (a single flag breaks at two keys —
+	// agg-3c adversarial #7).
 	var bucketText string
 	switch {
 	case d.EpochWidthSecs != 0:
@@ -516,25 +522,36 @@ func buildGroupedSQL(d Decision, pathArray string) (string, bool) {
 			bucketText += " AS " + d.BucketAlias
 		}
 	}
-	tagText := ""
-	if d.GroupKey != "" {
-		if !isBareIdent(d.GroupKey) {
+	if len(d.TagKeys) > maxTagKeys || (bucketText != "" && len(d.TagKeys) > 1) {
+		return "", false
+	}
+	for i, k := range d.TagKeys {
+		if !isBareIdent(k) {
 			return "", false
 		}
-		tagText = d.GroupKey
+		for _, prev := range d.TagKeys[:i] {
+			if strings.EqualFold(prev, k) {
+				return "", false // a repeated key: the engine declines it too
+			}
+		}
 	}
-	if bucketText == "" && tagText == "" {
+	if bucketText == "" && len(d.TagKeys) == 0 {
 		return "", false
 	}
 	if len(d.AggItems) < 2 && d.HavingHidden == 0 {
 		return "", false
 	}
-	sawBucket, sawTag, sawAgg := false, false, false
+	sawBucket, sawAgg := false, false
+	sawTag := make([]bool, len(d.TagKeys))
+	// keyPositions, in select order, drives BOTH the engine's GROUP BY and the
+	// tie-oracle suffix below: the engine tie-breaks in its GROUP BY order, so the
+	// two must come from one list (mk-1 adversarial b).
 	keyPositions := []int{}
 	var b strings.Builder
 	b.WriteString("SELECT ")
 	for i, item := range d.AggItems {
 		alias := itemAlias(d.AggAliases, i)
+		tag := tagIndex(d.TagKeys, item, sawTag)
 		switch {
 		case isAggItem(item):
 			sawAgg = true
@@ -543,8 +560,8 @@ func buildGroupedSQL(d Decision, pathArray string) (string, bool) {
 		case bucketText != "" && item == bucketText && !sawBucket:
 			sawBucket = true
 			keyPositions = append(keyPositions, i+1)
-		case tagText != "" && item == tagText && !sawTag:
-			sawTag = true
+		case tag >= 0:
+			sawTag[tag] = true
 			keyPositions = append(keyPositions, i+1)
 		default:
 			return "", false
@@ -561,8 +578,13 @@ func buildGroupedSQL(d Decision, pathArray string) (string, bool) {
 	}
 	// res-3b: a select list without an aggregate is valid only when the HAVING
 	// carries one (a hidden item) — never a bare DISTINCT.
-	if (!sawAgg && (d.HavingHidden == 0 || d.HavingText == "")) || (bucketText != "" && !sawBucket) || (tagText != "" && !sawTag) {
+	if (!sawAgg && (d.HavingHidden == 0 || d.HavingText == "")) || (bucketText != "" && !sawBucket) {
 		return "", false
+	}
+	for _, seen := range sawTag {
+		if !seen {
+			return "", false // every tag key must be projected exactly once
+		}
 	}
 	b.WriteString(" FROM read_parquet(")
 	b.WriteString(pathArray)
@@ -635,6 +657,18 @@ func buildGroupedSQL(d Decision, pathArray string) (string, bool) {
 		b.WriteString(strconv.Itoa(d.Limit))
 	}
 	return b.String(), true
+}
+
+// tagIndex returns the index in keys of the not-yet-seen tag key whose spelling
+// equals item exactly, or -1. Exact, not case-folded: the recognizer carries each
+// key with its select-list spelling.
+func tagIndex(keys []string, item string, seen []bool) int {
+	for j, k := range keys {
+		if !seen[j] && item == k {
+			return j
+		}
+	}
+	return -1
 }
 
 // isAggItem re-validates one re-serialized aggregate item: `count(*)`,
@@ -1108,7 +1142,7 @@ func (h Deps) compareToOracle(ctx context.Context, d Decision, rec arrow.Record)
 		return compareAgg(rec, oracle, d.AggItems), nil
 	}
 	if d.Shape == ShapeScanAggGrouped {
-		// agg-3c: keys are every NON-aggregate item (a bare tag and/or a bucket
+		// keys are every NON-aggregate item (bare tags and/or a bucket
 		// — the item texts were re-serialized by the recognizer, so isAggItem
 		// is the robust discriminator; no bucket-text reconstruction needed).
 		var keyCols []int
@@ -1153,10 +1187,12 @@ func (h Deps) compareToOracle(ctx context.Context, d Decision, rec arrow.Record)
 // decline; on a real error it alarms and falls back too (Phase 1 keeps DuckDB the
 // safety net rather than surfacing arcx errors to users).
 func (h Deps) runServe(c *fiber.Ctx, ctx context.Context, d Decision, plan enginePlan, start time.Time) bool {
+	t0 := time.Now()
 	reader, err := arcxengine.QueryStream(plan.sql, d.Ctx)
 	if err != nil {
 		if _, unsupported := err.(arcxengine.ErrUnsupported); unsupported {
-			return false // silent fallback — normal router contract
+			h.logServeDecline(d, time.Since(t0), "arcx serve")
+			return false
 		}
 		if h.logRemovedBeforeRead(d, plan, err) {
 			return false
@@ -1181,6 +1217,20 @@ func (h Deps) runServe(c *fiber.Ctx, ctx context.Context, d Decision, plan engin
 	// A file removed while the stream runs surfaces from Err as a
 	// *FileVanishedError (#1357).
 	return h.ServeStream(c, h.vanishChecked(reader, d, plan), start)
+}
+
+// logServeDecline records an engine decline on a serve path. Falling back is the
+// router contract (gotcha #4); the line exists because a shape can route and still
+// decline mid-scan (mk-1: the group ceiling, until gm-3), and serve mode otherwise
+// leaves no trace. arcx_elapsed is the engine work the fallback threw away. The
+// FFI carries no decline reason (by contract), so the line cannot say why; no
+// metric yet — serve outcome counters are a ledgered follow-up. Debug, because it
+// fires on every such query; the message concatenation runs even when debug is
+// off, one small allocation per decline, against an engine run already wasted.
+func (h Deps) logServeDecline(d Decision, elapsed time.Duration, path string) {
+	h.Logger.Debug().Str("shape", d.Shape).Int("tag_keys", len(d.TagKeys)).
+		Dur("arcx_elapsed", elapsed).
+		Msg(path + ": engine declined an eligible shape; falling back to DuckDB")
 }
 
 // vanishChecked wraps a serve-mode engine reader so a mid-stream failure

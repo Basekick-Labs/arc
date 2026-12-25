@@ -19,7 +19,7 @@ func TestBuildersEmitAliases(t *testing.T) {
 	if !ok || !strings.HasPrefix(sql, "SELECT avg(v) AS value, count(*) FROM") {
 		t.Fatalf("ungrouped: %q %v", sql, ok)
 	}
-	g := Decision{Shape: ShapeScanAggGrouped, GroupKey: "host", AggItems: []string{"host", "avg(v)"}, AggAliases: []string{"", "a"}}
+	g := Decision{Shape: ShapeScanAggGrouped, TagKeys: []string{"host"}, AggItems: []string{"host", "avg(v)"}, AggAliases: []string{"", "a"}}
 	sql, ok = buildGroupedSQL(g, "['/p.parquet']")
 	if !ok || !strings.HasPrefix(sql, "SELECT host, avg(v) AS a FROM") {
 		t.Fatalf("grouped: %q %v", sql, ok)
@@ -28,7 +28,7 @@ func TestBuildersEmitAliases(t *testing.T) {
 	for _, bad := range []Decision{
 		{Shape: ShapeScanAgg, AggItems: []string{"avg(v)"}, AggAliases: []string{"a; DROP"}},
 		{Shape: ShapeScanAgg, AggItems: []string{"avg(v)"}, AggAliases: []string{"from"}},
-		{Shape: ShapeScanAggGrouped, GroupKey: "host", AggItems: []string{"host", "avg(v)"}, AggAliases: []string{"h", ""}},
+		{Shape: ShapeScanAggGrouped, TagKeys: []string{"host"}, AggItems: []string{"host", "avg(v)"}, AggAliases: []string{"h", ""}},
 	} {
 		var ok bool
 		if bad.Shape == ShapeScanAgg {

@@ -57,7 +57,7 @@ func TestBuildGroupedSQL(t *testing.T) {
 	paths := "['/p.parquet']"
 	got, ok := buildGroupedSQL(Decision{
 		AggItems: []string{"count(*)", "host"},
-		GroupKey: "host",
+		TagKeys:  []string{"host"},
 	}, paths)
 	// agg-3: GROUP BY (and ORDER BY) emit by POSITION — valid for bare keys and
 	// bucket keys alike, and no identifier text reaches the emitted clause.
@@ -69,7 +69,7 @@ func TestBuildGroupedSQL(t *testing.T) {
 	// path array and GROUP BY, mirroring buildScanAggSQL.
 	got, ok = buildGroupedSQL(Decision{
 		AggItems:  []string{"host", "count(*)", "avg(cpu_user)"},
-		GroupKey:  "host",
+		TagKeys:   []string{"host"},
 		WhereText: "cpu_user > 90",
 	}, paths)
 	want = "SELECT host, count(*), avg(cpu_user) FROM read_parquet(['/p.parquet']) WHERE cpu_user > 90 GROUP BY 1"
@@ -77,7 +77,7 @@ func TestBuildGroupedSQL(t *testing.T) {
 		t.Fatalf("got (%q, %t), want %q", got, ok, want)
 	}
 	// agg-3 bucket key + ORDER BY: the bucket text is REBUILT from the validated
-	// parts (BucketUnit/BucketCol), never taken from GroupKey.
+	// parts (BucketUnit/BucketCol), never taken from an item's text.
 	got, ok = buildGroupedSQL(Decision{
 		AggItems:   []string{"date_trunc('minute', time)", "count(*)", "avg(cpu_user)"},
 		BucketUnit: "minute",
@@ -118,10 +118,10 @@ func TestBuildGroupedSQL(t *testing.T) {
 			AggItems:   []string{"date_trunc('minute', x)", "count(*)"},
 			BucketUnit: "minute", BucketCol: "x; DROP",
 		},
-		{AggItems: []string{"count(*)"}, GroupKey: "host"},                         // no key item
-		{AggItems: []string{"host", "count(*)"}, GroupKey: "h; DROP"},              // unsafe key
-		{AggItems: []string{"host", "approx_count_distinct(x)"}, GroupKey: "host"}, // unknown fn item
-		{AggItems: []string{"host", "host", "count(*)"}, GroupKey: "host"},         // repeated key
+		{AggItems: []string{"count(*)"}, TagKeys: []string{"host"}},                         // no key item
+		{AggItems: []string{"host", "count(*)"}, TagKeys: []string{"h; DROP"}},              // unsafe key
+		{AggItems: []string{"host", "approx_count_distinct(x)"}, TagKeys: []string{"host"}}, // unknown fn item
+		{AggItems: []string{"host", "host", "count(*)"}, TagKeys: []string{"host"}},         // repeated key
 	} {
 		if got, ok := buildGroupedSQL(d, paths); ok {
 			t.Fatalf("must decline unsafe decision %v, got %q", d, got)
@@ -137,7 +137,7 @@ func TestBuildGroupedSQLComposite(t *testing.T) {
 			"to_timestamp((epoch_ns(time) // 1000000000 // 300) * 300) AS time",
 			"host", "avg(cpu_user)",
 		},
-		GroupKey:       "host",
+		TagKeys:        []string{"host"},
 		EpochWidthSecs: 300,
 		BucketCol:      "time",
 		BucketAlias:    "time",
@@ -151,7 +151,7 @@ func TestBuildGroupedSQLComposite(t *testing.T) {
 	// an explicit LIMIT (LIMIT 0 included — adversarial B2).
 	got, ok = buildGroupedSQL(Decision{
 		AggItems:   []string{"date_trunc('hour', time)", "host", "count(*)"},
-		GroupKey:   "host",
+		TagKeys:    []string{"host"},
 		BucketUnit: "hour",
 		BucketCol:  "time",
 		OrderKeys:  []OrderKey{{Pos: 3, Desc: true}, {Pos: 2, NullsFirst: true}},
@@ -167,7 +167,7 @@ func TestBuildGroupedSQLComposite(t *testing.T) {
 	// LIMIT and reads with union_by_name like Arc's own queries.
 	got, ok = buildGroupedSQL(Decision{
 		AggItems:       []string{"date_trunc('hour', time)", "host", "count(*)"},
-		GroupKey:       "host",
+		TagKeys:        []string{"host"},
 		BucketUnit:     "hour",
 		BucketCol:      "time",
 		OrderKeys:      []OrderKey{{Pos: 3, Desc: true}},
@@ -180,7 +180,7 @@ func TestBuildGroupedSQLComposite(t *testing.T) {
 		t.Fatalf("got (%q, %t), want %q", got, ok, want)
 	}
 	base := func() Decision {
-		return Decision{AggItems: []string{"host", "count(*)", "arg_max(v, time)"}, GroupKey: "host"}
+		return Decision{AggItems: []string{"host", "count(*)", "arg_max(v, time)"}, TagKeys: []string{"host"}}
 	}
 	for name, mut := range map[string]func(*Decision){
 		"refused target":  func(d *Decision) { d.OrderKeys = []OrderKey{{Pos: 3}} },

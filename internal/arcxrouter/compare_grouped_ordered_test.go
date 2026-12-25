@@ -253,7 +253,7 @@ func TestVerifyTopNTie(t *testing.T) {
 		Shape:     ShapeScanAggGrouped,
 		Ctx:       arcxengine.Context{Database: "prod", Measurement: "cpu", TimeColumn: "time"},
 		AggItems:  []string{"host", "count(*)"},
-		GroupKey:  "host",
+		TagKeys:   []string{"host"},
 		OrderKeys: []OrderKey{{Pos: 2, Desc: true}},
 		HasLimit:  true,
 		Limit:     2,

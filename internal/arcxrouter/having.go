@@ -61,10 +61,21 @@ import (
 // select items plus the names of the possible key items and the aggregate aliases.
 type havingCtx struct {
 	items       []string // re-serialized select items, in select order
-	tagKey      string   // "" when the shape has no bare tag key
+	tagKeys     []string // the bare tag keys (mk-1: up to maxTagKeys; nil = none)
 	bucketAlias string   // "" when the bucket is unaliased or absent
 	aliases     []string // res-3: per-item aggregate alias ("" = none), len == len(items)
 	bucketCol   string   // res-3b: the bucket's source column ("" = no bucket)
+}
+
+// isTagKey reports whether a resolved reference text is one of the tag keys. A
+// key resolves to its select-list spelling (havingRef), so the match is exact.
+func (hc havingCtx) isTagKey(text string) bool {
+	for _, k := range hc.tagKeys {
+		if text == k {
+			return true
+		}
+	}
+	return false
 }
 
 // refCmpClass: what a reference may be compared WITH in a res-3b reference-vs-
@@ -277,7 +288,7 @@ type hNode struct {
 	l, r *hNode // hBin children; l is the operand of hNeg / hParen
 	text string // the emitted text of the whole node
 	info havingRefInfo
-	tag  bool  // hRef: the bare tag key
+	tag  bool  // hRef: one of the bare tag keys
 	tok  token // hLit
 }
 
@@ -463,7 +474,7 @@ func havingPrimary(c *cursor, hc havingCtx, st *havingState, cx *operandCx) (*hN
 	if !ok {
 		return nil, false
 	}
-	return &hNode{kind: hRef, text: text, info: info, tag: hc.tagKey != "" && text == hc.tagKey}, true
+	return &hNode{kind: hRef, text: text, info: info, tag: hc.isTagKey(text)}, true
 }
 
 // arithLiteralOK: may this literal leaf sit in a derived comparison? Integers in
@@ -501,8 +512,8 @@ func isZeroSci(n *hNode) bool {
 
 // arithNodeOK checks every node of a derived-comparison operand: references the
 // engine can type in arithmetic (an aggregate item other than bool_*, regr_count
-// and the time-typed min/max; never the tag key — Arc tags are VARCHAR — nor the
-// bucket alias), servable literals, no constant-only binary node (DuckDB folds it
+// and the time-typed min/max; never a tag key — its type is invisible here, and
+// ClickBench keys are integers — nor the bucket alias), servable literals, no constant-only binary node (DuckDB folds it
 // in INTEGER/DECIMAL), no negative-zero DOUBLE.
 func arithNodeOK(n *hNode) bool {
 	switch n.kind {
@@ -1019,8 +1030,10 @@ func havingRef(c *cursor, hc havingCtx, st *havingState) (string, havingRefInfo,
 		return "", havingRefInfo{}, false
 	}
 	// A bare identifier: KEY first, then the bucket alias, then an aggregate alias.
-	if hc.tagKey != "" && strings.EqualFold(t.orig, hc.tagKey) {
-		return hc.tagKey, havingRefInfo{kind: refAny, cmp: cmpNone}, true
+	for _, k := range hc.tagKeys {
+		if strings.EqualFold(t.orig, k) {
+			return k, havingRefInfo{kind: refAny, cmp: cmpNone}, true
+		}
 	}
 	if hc.bucketAlias != "" && strings.EqualFold(t.orig, hc.bucketAlias) {
 		return hc.bucketAlias, havingRefInfo{kind: refTime, cmp: cmpTime}, true
