@@ -2,6 +2,20 @@
 
 > **Status:** Planned — January 2027 release.
 
+## New: the arcx engine answers grouped queries with `OFFSET`, and shadow mode checks float-ordered top-N ties more strictly ([#2113](https://github.com/Basekick-Labs/arc/pull/2113))
+
+**Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
+
+- **OFFSET routes to arcx.** A grouped query of the form `GROUP BY … ORDER BY … [LIMIT n] OFFSET m [ROW|ROWS]` is now eligible. LIMIT and OFFSET may come in either order. The offset must be a plain integer from 0 to 9223372036854775807, and the query must have an ORDER BY.
+  - Other spellings, such as `OFFSET +1`, `OFFSET NULL` or a decimal, keep going to DuckDB as before. So does a grouped query with OFFSET and no ORDER BY.
+  - Among the ClickBench queries this makes Q39 eligible. Q41 and Q42 also need multi-key routing.
+- **Shadow comparison at the OFFSET cut.** When rows tie on the ORDER BY value at the start of the window, DuckDB and arcx may return different members of the tie. Shadow mode treats that like the existing tie at the LIMIT cut. It logs `arcx shadow: top-N tie at the LIMIT/OFFSET cut` and counts it in the tie-divergence metric, but only after re-running the query in DuckDB with arcx's tie order and getting the same rows.
+- **Stricter check when the last ORDER BY column is a float.** This applies to LIMIT-only queries too, not just OFFSET ones.
+  - Before, a tie at the cut on a float column such as `avg(x)` was accepted without checking the rows only arcx returned.
+  - Now shadow mode re-reads DuckDB's full ordered result for that query. It requires every arcx row to exist there, with matching values, at a tied position.
+  - This extra read runs only on that path and is capped at 1,000,001 rows. A larger result is a shadow skip. It times out after 60 s, and a timeout or query error counts as an oracle error, never as a match.
+  - The DuckDB latency recorded for shadow comparisons includes these verification queries. That was already the case for the existing tie check.
+
 ## Fix: many clients sharing one token no longer stall for seconds after a start, or each time the token's cache entry expires ([#2104](https://github.com/Basekick-Labs/arc/issues/2104))
 
 **Who is affected:** deployments with authentication on (the default) where many concurrent connections present the same token. Examples are a pool of writers, Telegraf with many outputs, and an application's connection pool. The effect is largest on small nodes.
