@@ -76,6 +76,9 @@ func QueryFactsComputed(ctx context.Context) int {
 // p.enabled: the cold-tier guard and the tier split read the range whether
 // or not partition pruning is on.
 //
+// The range is read at ctx's pinned instant (WithQueryNow) when it has one,
+// so it is the instant the arcx router evaluates the same bounds at.
+//
 // The memo compares the SQL with ==. The rewriter passes the same string to
 // every call, and on amd64 and arm64 (the platforms Arc ships; its DuckDB
 // bindings exist for no others) runtime.memequal returns at once for two
@@ -84,13 +87,13 @@ func QueryFactsComputed(ctx context.Context) int {
 func (p *PartitionPruner) facts(ctx context.Context, sql string) (tr *TimeRange, relative bool, hash [sha256.Size]byte) {
 	qf, ok := ctx.Value(queryFactsCtxKey{}).(*queryFacts)
 	if !ok {
-		return p.ExtractTimeRange(sql), relativeTimeWord.MatchString(sql), sha256.Sum256([]byte(sql))
+		return ExtractTimeRangeAt(sql, nowFor(ctx)), relativeTimeWord.MatchString(sql), sha256.Sum256([]byte(sql))
 	}
 	qf.mu.Lock()
 	defer qf.mu.Unlock()
 	if !qf.have || qf.sql != sql {
 		qf.sql = sql
-		qf.timeRange = p.ExtractTimeRange(sql)
+		qf.timeRange = ExtractTimeRangeAt(sql, nowFor(ctx))
 		qf.relative = relativeTimeWord.MatchString(sql)
 		qf.sqlHash = sha256.Sum256([]byte(sql))
 		qf.have = true

@@ -1,6 +1,7 @@
 package pruning
 
 import (
+	"context"
 	"regexp"
 	"strconv"
 	"time"
@@ -66,10 +67,17 @@ func (p *PartitionPruner) LiveEpoch() int64 { return p.liveEpoch() }
 // one, and an entry cached just before it did would leave that hour out for
 // the rest of its TTL. A range of literals cannot move, so it costs no scan.
 func (p *PartitionPruner) CacheEpoch(sql string) string {
+	return p.CacheEpochCtx(context.Background(), sql)
+}
+
+// CacheEpochCtx is CacheEpoch with the range read at ctx's pinned instant
+// (WithQueryNow): the key names the hours this request's range covers, so a
+// cached list is reused only by a request whose range covers the same hours.
+func (p *PartitionPruner) CacheEpochCtx(ctx context.Context, sql string) string {
 	if !relativeTimeWord.MatchString(sql) {
 		return strconv.FormatInt(p.liveEpoch(), 10)
 	}
-	return p.epochFor(p.ExtractTimeRange(sql))
+	return p.epochFor(ExtractTimeRangeAt(sql, nowFor(ctx)))
 }
 
 // epochFor is CacheEpoch for an already extracted range.
