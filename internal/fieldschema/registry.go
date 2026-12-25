@@ -689,14 +689,21 @@ func (r *Registry) FreshFields(ctx context.Context, database, measurement string
 	if err := r.loadStored(ctx, e); err != nil {
 		return nil, false, err
 	}
-	if e.schema == nil {
+	schema := e.schema
+	if e.pending != nil {
+		// Columns of files written here whose publish failed: in storage
+		// already, not in the stored anchor yet, which therefore is not
+		// complete whatever its flag says.
+		schema, _, _ = Merge(schema, e.pending)
+	}
+	if schema == nil {
 		return nil, false, nil
 	}
-	fields = make([]Field, 0, e.schema.NumFields())
-	for _, f := range e.schema.Fields() {
+	fields = make([]Field, 0, schema.NumFields())
+	for _, f := range schema.Fields() {
 		fields = append(fields, Field{Name: f.Name, Type: DuckDBTypeName(f.Type)})
 	}
-	return fields, e.complete && !e.absent, nil
+	return fields, e.complete && !e.absent && e.pending == nil, nil
 }
 
 // KnownColumnFolds is the measurement's registered field names keyed by their
