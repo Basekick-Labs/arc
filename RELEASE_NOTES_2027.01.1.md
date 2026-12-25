@@ -2,7 +2,7 @@
 
 > **Status:** Planned — January 2027 release.
 
-## Fix: arcx is not used when a measurement's files would be read differently by DuckDB ([#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR))
+## Fix: arcx is not used when a measurement's files would be read differently by DuckDB ([#2121](https://github.com/Basekick-Labs/arc/pull/2121))
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
 
