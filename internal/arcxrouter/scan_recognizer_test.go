@@ -405,7 +405,10 @@ func TestMatchScan_Declines(t *testing.T) {
 	// Each must NOT be recognized as a scan (either declines entirely or matches a
 	// different, more-specific shape). The engine's 2a scan doesn't answer these.
 	decline := []string{
-		"SELECT * FROM cpu",                             // star not routed (drift-unprovable)
+		"SELECT host, * FROM cpu",                       // star mixed (sel-1 routes a bare star only)
+		"SELECT cpu.* FROM cpu",                         // qualified star
+		"SELECT * EXCLUDE (host) FROM cpu",              // star modifiers
+		"SELECT * , FROM cpu",                           // trailing comma
 		"SELECT *, host FROM cpu",                       // star mixed
 		"SELECT host FROM cpu WHERE a LIKE 'x\\%'",      // LIKE backslash pattern (2d decline)
 		"SELECT host FROM cpu WHERE NOT a = 1",          // NOT (2b-2b)

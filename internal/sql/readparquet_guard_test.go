@@ -39,6 +39,11 @@ var readParquetAllowedFiles = map[string]string{
 	// See TestArcxGeneratedSQLCarriesNoReadParquetOptions in internal/arcxrouter.
 	"internal/arcxrouter/router.go": "arcx rejects option arguments and does no Hive inference — must NOT be patched",
 
+	// Reads the schema anchor out of the rewriter's finished DuckDB SQL, so a
+	// `SELECT *` sent to arcx lists the same first file DuckDB reads (sel-1). It
+	// never builds or runs a read.
+	"internal/arcxrouter/anchor.go": "parses the rewritten read_parquet for its schema anchor; never builds a read",
+
 	// Recognises Arc's own read_parquet calls inside DuckDB error TEXT, to
 	// redact the storage paths they carry before the text reaches a client.
 	// It never builds or runs a read.

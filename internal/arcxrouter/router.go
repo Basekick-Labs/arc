@@ -58,6 +58,11 @@ type Deps struct {
 	Logger  zerolog.Logger
 	Metrics Metrics
 	Mode    Mode
+	// IsAnchorFor reports whether a path is exactly the schema anchor this process
+	// materializes for database/measurement (fieldschema.Registry.IsLocalAnchorFor,
+	// nil-safe; a disabled registry puts no anchor in the SQL to find). nil: `SELECT *`
+	// is not served.
+	IsAnchorFor func(path, database, measurement string) bool
 	// ConvertedSQL is the rewrite the caller already computed for this query
 	// (the oracle SQL for shadow compare). time_bucket and date_trunc arrive in
 	// it as epoch arithmetic, not as the functions; before #1352 that
@@ -369,16 +374,47 @@ func (h Deps) planEngine(ctx context.Context, d Decision) (enginePlan, bool) {
 	basePath := local.GetBasePath()
 
 	prefix := d.Ctx.Database + "/" + d.Ctx.Measurement + "/"
-	entries, err := engineQueryEntries(
+	// `*`'s column order is the read's FIRST file followed by the columns only the
+	// data files carry (union_by_name is first-seen). DuckDB's read lists the
+	// measurement's schema anchor first; the engine must list the SAME one, taken from
+	// the SQL DuckDB runs rather than a second registry lookup, which a TTL refresh, a
+	// concurrent ingest or the transform cache can make disagree. With no anchor there
+	// the first file is whichever data file each side lists first, which need not
+	// agree: `*` is not served. Checked before the listing, which it makes moot.
+	star := d.Shape == ShapeScan && isStarProjection(d.Cols)
+	var anchor string
+	if star {
+		var reason string
+		var isAnchor func(string) bool
+		if h.IsAnchorFor != nil {
+			isAnchor = func(p string) bool { return h.IsAnchorFor(p, d.Ctx.Database, d.Ctx.Measurement) }
+		}
+		if anchor, reason = starAnchor(h.ConvertedSQL, isAnchor); reason != "" {
+			h.logStarDecline(d, reason)
+			return enginePlan{}, false
+		}
+	}
+	entries, excluded, err := engineQueryEntries(
 		ctx, local, d.Shape, d.Ctx.Database, d.Ctx.Measurement, d.WhereText, d.Preds, h.Pruner, h.Exclude,
 	)
 	if err != nil {
 		h.Logger.Warn().Err(err).Str("prefix", prefix).Msg("arcx: storage list failed; declining")
 		return enginePlan{}, false
 	}
+	if star && excluded > 0 {
+		// The engine's list dropped open-compaction files DuckDB's read may still
+		// union the columns of (starAnchor refuses the wrapper when the rewrite saw
+		// it; this is the router's own, later snapshot).
+		h.logStarDecline(d, "open-compaction files are excluded from the engine's list")
+		return enginePlan{}, false
+	}
 	var arr strings.Builder
 	arr.WriteByte('[')
 	n := 0
+	if star {
+		arr.WriteString(quotePath(anchor))
+		arr.WriteString(", ")
+	}
 	for _, e := range entries {
 		if n > 0 {
 			arr.WriteString(", ")
@@ -422,6 +458,13 @@ func memberSQLFor(d Decision, plan enginePlan) string {
 // rows skipped are still its choice, so the shadow still checks membership.
 func isUnorderedLimit(d Decision) bool {
 	return d.Shape == ShapeScanAggGrouped && len(d.OrderKeys) == 0 && (d.HasLimit || d.Offset > 0)
+}
+
+// logStarDecline records why a `SELECT *` was not planned: the query goes to DuckDB.
+func (h Deps) logStarDecline(d Decision, reason string) {
+	h.Logger.Debug().Str("shape", d.Shape).Str("database", d.Ctx.Database).
+		Str("measurement", d.Ctx.Measurement).Str("reason", reason).
+		Msg("arcx: SELECT * not planned; declining")
 }
 
 // engineSQLFor builds the arcx SQL for a decision over a quoted path array.
@@ -852,18 +895,22 @@ func buildScanSQL(d Decision, pathArray string) (string, bool) {
 	}
 	var b strings.Builder
 	b.WriteString("SELECT ")
-	for i, col := range d.Cols {
-		// A projection item is either a bare column or a recognized computed function
-		// re-serialized by matchProjFunc (`length(col)`, 2f-0). Re-validate both here
-		// (defense in depth vs a hand-built Decision) — a bare ident, or a proj-func
-		// item whose form re-parses cleanly.
-		if !isColumnRef(col) && !isProjFuncItem(col) {
-			return "", false
+	if isStarProjection(d.Cols) {
+		b.WriteString(starProjection)
+	} else {
+		for i, col := range d.Cols {
+			// A projection item is either a bare column or a recognized computed function
+			// re-serialized by matchProjFunc (`length(col)`, 2f-0). Re-validate both here
+			// (defense in depth vs a hand-built Decision) — a bare ident, or a proj-func
+			// item whose form re-parses cleanly.
+			if !isColumnRef(col) && !isProjFuncItem(col) {
+				return "", false
+			}
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			b.WriteString(col)
 		}
-		if i > 0 {
-			b.WriteString(", ")
-		}
-		b.WriteString(col)
 	}
 	b.WriteString(" FROM read_parquet(")
 	b.WriteString(pathArray)
@@ -1009,7 +1056,7 @@ func (h Deps) runShadow(ctx context.Context, d Decision, engineSQL string) {
 		h.Metrics.ArcxShadowError(d.Shape)
 		return
 	}
-	rec, err := drainReaderToRecord(reader, ShadowMaxRows)
+	rec, err := drainReaderToRecord(reader, shadowRowCap(len(reader.Schema().Fields())))
 	// KeepAlive: the reader (holding FFI-backed arcx buffers) must stay reachable until
 	// AFTER the drain reads the last batch, so an early collection is a use-after-free.
 	// Release afterwards: a drain stopped at ShadowMaxRows has not reached EOF, and the
@@ -1190,7 +1237,10 @@ func withScanTieBreak(userSQL string, ncols int) (string, bool) {
 // under the total order duplicates are identical adjacent rows. A failed re-run is the
 // oracle-error path, as for the grouped verifier.
 func (h Deps) verifyScanTie(ctx context.Context, d Decision, rec arrow.Record) (string, error) {
-	sql, ok := withScanTieBreak(h.ConvertedSQL, len(d.Cols))
+	// The result's own width, not len(d.Cols): a `*` (sel-1) is one Cols entry and
+	// every output column, and a tie-break short of the engine's leaves the rest of
+	// the order to DuckDB's whim.
+	sql, ok := withScanTieBreak(h.ConvertedSQL, int(rec.NumCols()))
 	if !ok {
 		return skipPrefix + "could not build the scan tie verification query", nil
 	}
@@ -1201,9 +1251,12 @@ func (h Deps) verifyScanTie(ctx context.Context, d Decision, rec arrow.Record) (
 		return "", err
 	}
 	defer rows.Close()
-	oracle, err := scanRowsFromRows(rows)
+	oracle, err := scanRowsFromRows(rows, int(rec.NumRows())+1)
 	if err != nil {
 		return "", err
+	}
+	if n := int(rec.NumRows()); len(oracle) > n {
+		return fmt.Sprintf("scan tie verification: row count: arcx=%d duckdb>%d", n, n), nil
 	}
 	switch v := compareScanOrdered(rec, oracle); {
 	case v == "":
@@ -1505,9 +1558,18 @@ func (h Deps) compareToOracle(ctx context.Context, d Decision, rec arrow.Record)
 	}
 
 	if d.Shape == ShapeScan {
-		oracle, err := scanRowsFromRows(rows)
+		// A `*` (sel-1) can differ in WIDTH, which columnNameDiff leaves to the cell
+		// comparators; they don't see it on a zero-row result, and the tie re-run would
+		// fail on an out-of-range ORDER term. Width first.
+		if cols, err := rows.Columns(); err == nil && len(cols) != int(rec.NumCols()) {
+			return fmt.Sprintf("column count: arcx=%d duckdb=%d", rec.NumCols(), len(cols)), nil
+		}
+		oracle, err := scanRowsFromRows(rows, int(rec.NumRows())+1)
 		if err != nil {
 			return "", err
+		}
+		if n := int(rec.NumRows()); len(oracle) > n {
+			return fmt.Sprintf("row count: arcx=%d duckdb>%d", n, n), nil
 		}
 		if len(d.OrderBy) > 0 && d.Limit > 0 {
 			// arcX st-1: with a LIMIT the window is part of the answer — compare in order.

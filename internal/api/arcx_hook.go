@@ -75,6 +75,7 @@ func (h *QueryHandler) tryArcxRouter(
 		Metrics:      arcxMetrics{logger: h.logger},
 		Mode:         mode,
 		ConvertedSQL: convertedSQL,
+		IsAnchorFor:  h.fieldSchema.IsLocalAnchorFor,
 		// Capture the per-request governance cap, timeout ctx/cancel, and registry
 		// callbacks in the streamer closure so the arcx serve path enforces the SAME
 		// cap/timeout and records the SAME metrics as the DuckDB path (a hardcoded 0
@@ -135,6 +136,7 @@ func (h *QueryHandler) tryArcxRouterArrow(
 		Metrics:      arcxMetrics{logger: h.logger},
 		Mode:         mode,
 		ConvertedSQL: convertedSQL,
+		IsAnchorFor:  h.fieldSchema.IsLocalAnchorFor,
 		AllowedDirs:  h.db.AllowedDirectories(),
 	}
 	d := arcxrouter.Decide(rawSQL, headerDB, deps)

@@ -143,7 +143,7 @@ func TestNarrowIntScanCellsMatchDuckDB(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	duck, err := scanRowsFromRows(rows)
+	duck, err := scanRowsFromRows(rows, 0)
 	rows.Close()
 	if err != nil {
 		t.Fatal(err)

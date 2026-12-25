@@ -209,7 +209,7 @@ func TestEngineQueryEntries_StartOnlyRangeKeepsFutureStampedPartitions(t *testin
 			if _, pruned := engineParquetEntries(context.Background(), local, tc.shape, "prod", "cpu", tc.where, tc.preds, pruner); pruned {
 				t.Fatal("a start-only range was pruned to its assumed end")
 			}
-			got, err := engineQueryEntries(context.Background(), local, tc.shape, "prod", "cpu", tc.where, tc.preds, pruner, nil)
+			got, _, err := engineQueryEntries(context.Background(), local, tc.shape, "prod", "cpu", tc.where, tc.preds, pruner, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
