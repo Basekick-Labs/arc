@@ -253,7 +253,8 @@ func TestEx1NearMissesDecline(t *testing.T) {
 // arcX agg-stream lifted the engine's 8-distinct-materialized-expression cap, so the
 // router no longer counts them: what used to decline at 9 routes now, grouped and
 // ungrouped, with or without a HAVING beside a constant key. The remaining bounds
-// still hold — maxGroupKeys (8 keys of any kind) and the item caps.
+// still hold — maxGroupKeys (8 keys of any kind), the item caps, and ex-1c (no
+// count(DISTINCT) beside an expression item), grouped and now ungrouped too.
 func TestEx1ManyMaterializedExprsRoute(t *testing.T) {
 	keys := func(n int) string {
 		var parts []string
@@ -288,6 +289,7 @@ func TestEx1ManyMaterializedExprsRoute(t *testing.T) {
 		// Past the old cap of 8: keys plus computed arguments.
 		{"SELECT " + keys(7) + ", sum(x - 1), sum(strlen(u)) FROM m GROUP BY " + positions(7), true},
 		{"SELECT " + keys(7) + ", " + subs(20) + " FROM m GROUP BY " + positions(7), true},
+		{"SELECT 1, " + keys(7) + ", sum(strlen(u)) FROM m GROUP BY " + positions(8), true},
 		{"SELECT 1, " + keys(7) + ", sum(strlen(u)) FROM m GROUP BY " + positions(8) + " HAVING count(*) > 1", true},
 		// Ungrouped: 9, 20 and 40 materialized arguments.
 		{"SELECT " + subs(9) + " FROM m", true},
@@ -296,8 +298,14 @@ func TestEx1ManyMaterializedExprsRoute(t *testing.T) {
 		{q30SQL(), true},
 		// Still bounded: nine keys exceed maxGroupKeys.
 		{"SELECT " + keys(9) + ", count(*) FROM m GROUP BY " + positions(9), false},
-		// Still ex-1c: count(DISTINCT) beside an expression item declines.
+		// Still ex-1c: count(DISTINCT) beside an expression item declines — grouped, and
+		// ungrouped (the engine declines that too; the router used to over-claim it).
 		{"SELECT x + 1, count(DISTINCT y) FROM m GROUP BY 1", false},
+		{"SELECT sum(x - 1), count(DISTINCT y) FROM m", false},
+		{"SELECT sum(x + 1), count(DISTINCT y) FROM m", false}, // the rewritten form too (probed)
+		{"SELECT sum(strlen(u)), count(DISTINCT y) FROM m", false},
+		// count(DISTINCT) alone, or beside plain aggregates, still routes.
+		{"SELECT sum(x), count(DISTINCT y) FROM m", true},
 	} {
 		if got := route(c.sql); got != c.want {
 			t.Fatalf("routes=%t, want %t: %s", got, c.want, c.sql)
@@ -321,7 +329,7 @@ func TestEx1ItemCaps(t *testing.T) {
 	if _, ok := eligibleShape("SELECT " + list(maxScanAggItems+1) + " FROM m"); ok {
 		t.Fatal("129 ungrouped items must decline")
 	}
-	// Grouped computed sums are materialized: bare columns here keep the count exact.
+	// Bare-column sums here: the grouped item cap alone decides.
 	cols := func(n int) string {
 		var parts []string
 		for i := 0; i < n; i++ {

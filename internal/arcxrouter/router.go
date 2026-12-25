@@ -632,10 +632,15 @@ func buildScanAggSQL(d Decision, pathArray string) (string, bool) {
 	}
 	var b strings.Builder
 	b.WriteString("SELECT ")
+	hasExpr, hasCountDistinct := false, false
 	for i, item := range d.AggItems {
 		if !isAggItem(item) {
 			return "", false
 		}
+		if _, ok := aggExprItem(item); ok {
+			hasExpr = true
+		}
+		hasCountDistinct = hasCountDistinct || strings.HasPrefix(item, "count(DISTINCT ")
 		if i > 0 {
 			b.WriteString(", ")
 		}
@@ -645,6 +650,9 @@ func buildScanAggSQL(d Decision, pathArray string) (string, bool) {
 			return "", false
 		}
 		b.WriteString(as)
+	}
+	if hasExpr && !exprsBesideCountDistinctOK(hasCountDistinct) {
+		return "", false
 	}
 	b.WriteString(" FROM read_parquet(")
 	b.WriteString(pathArray)
@@ -787,7 +795,7 @@ func buildGroupedSQL(d Decision, pathArray string) (string, bool) {
 	if len(exprKeys) > 0 || len(exprAggArgs) > 0 {
 		if bucketText != "" || len(keyPositions) > maxGroupKeys ||
 			len(d.TagKeys)+countColKeys(exprKeys) > maxTagKeys ||
-			!groupedExprsOK(exprKeys, exprAggArgs, countDistinct || havingCountDistinct(d.HavingText)) {
+			!exprsBesideCountDistinctOK(countDistinct || havingCountDistinct(d.HavingText)) {
 			return "", false
 		}
 	}

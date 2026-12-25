@@ -21,14 +21,16 @@ The router now sends these forms to arcx (arcX ex-1). Until now they always ran 
 **Still on DuckDB, by design:**
 - more than one operator (`x + 1 + 2`), `*` or `/` on a column, or arithmetic inside any aggregate other than `sum`;
 - a `CASE` without an alias, or with arithmetic in a branch;
-- `count(DISTINCT …)` in a query with a computed key or argument;
+- `count(DISTINCT …)` in a query with a computed key or argument, grouped or not;
 - `FILTER` or `sum(DISTINCT …)` on a computed argument;
 - `HAVING` on a computed key;
 - a computed key next to a `date_trunc` bucket.
 
 **Limits:**
-- The router sends a query only within the engine's limits: at most 8 group keys of any kind (4 of them plain columns, aliased or not).
-- **No limit on distinct computed expressions** (arcX agg-stream). The engine used to cap a query at 8, as a memory stopgap. It now aggregates each decoded batch as it is read instead of holding a whole row group, so the cap is gone. The router no longer counts computed expressions: queries with 9, 20 or 40 of them reach arcx and match DuckDB. Past 64 distinct aggregate states the engine still declines, and the query runs on DuckDB.
+- At most 8 group keys of any kind (4 of them plain columns, aliased or not).
+- **No separate limit on distinct computed expressions** (arcX agg-stream; this release lifts the earlier cap of 8). The engine used the cap as a memory stopgap. It now aggregates each decoded batch as it is read, instead of holding a whole row group, so the cap is gone. Queries with 9, 20 or 40 computed expressions reach arcx and match DuckDB.
+- One engine limit is not checked by the router: 64 distinct aggregate states. An ungrouped list may have up to 128 items, and only the engine de-duplicates them. A list past 64 distinct states reaches arcx, which declines it, and the query runs on DuckDB. In shadow mode this is a counted decline with a warning log, and the census labels it `eligible`. A grouped list cannot get that far, because its 64-item limit applies first.
+- `count(DISTINCT …)` beside a computed argument now stays on DuckDB without a GROUP BY too. The engine already declined it, and the router now matches.
 - An ungrouped select list takes up to 128 items, the engine's new limit (Q30 has 91). A grouped one still takes up to 64.
 
 **Shadow mode:**

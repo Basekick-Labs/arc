@@ -118,6 +118,10 @@ func TestEx1BuildRejects(t *testing.T) {
 	if _, ok := engineSQLFor(Decision{Shape: ShapeScanAgg, AggItems: nineSubs}, paths); !ok {
 		t.Error("nine computed arguments must build")
 	}
+	// ex-1c, ungrouped: a hand-built count(DISTINCT) beside a computed argument is refused.
+	if got, ok := engineSQLFor(Decision{Shape: ShapeScanAgg, AggItems: []string{"sum(x - 1)", "count(DISTINCT y)"}}, paths); ok {
+		t.Errorf("must reject an ungrouped count(DISTINCT) beside an expression, built %q", got)
+	}
 }
 
 // ex1Fixture writes clickbench/hits/.../a.parquet sized so that every ClickBench

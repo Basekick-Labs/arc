@@ -455,8 +455,9 @@ const (
 // a row group, and the engine dropped ex-1's MAX_MATERIALIZED_EXPRS = 8 stopgap behind
 // differentials of 9, 20 and 40 expressions on both DuckDB pins. What still bounds the
 // list is mirrored elsewhere: maxGroupKeys, maxTagKeys, maxScanAggItems and the grouped
-// maxGroupedItems. The engine's 64 distinct-state cap is invisible to the router; past
-// it the engine declines (a counted decline).
+// maxGroupedItems. The engine's 64 distinct-aggregate-state cap is not mirrored for an
+// ungrouped list (up to 128 items, de-duplicated only in the engine): past it the
+// engine declines, a counted decline. A grouped list cannot reach it (maxGroupedItems).
 
 // countColKeys counts the aliased bare keys among parsed expression keys: bare
 // column keys, which share the tag keys' cap.
@@ -476,9 +477,10 @@ func havingCountDistinct(having string) bool {
 	return strings.Contains(having, "count(DISTINCT ")
 }
 
-// groupedExprsOK applies the engine's bind-time ex-1 rule that the router can
-// decide on text alone for a grouped select list: no count(DISTINCT) beside any
-// expression item (ex-1c: a cd-1 re-scan plans only keys and DISTINCT arguments).
-func groupedExprsOK(keys []scalarExpr, aggArgs []scalarExpr, hasCountDistinct bool) bool {
-	return !hasCountDistinct || len(keys)+len(aggArgs) == 0
+// exprsBesideCountDistinctOK is the engine's bind-time ex-1c rule, decided on text:
+// a select list with any computed key or argument may not also hold count(DISTINCT)
+// (a cd-1 re-scan plans only keys and DISTINCT arguments). Callers invoke it only
+// when the list has an expression item, grouped or ungrouped.
+func exprsBesideCountDistinctOK(hasCountDistinct bool) bool {
+	return !hasCountDistinct
 }
