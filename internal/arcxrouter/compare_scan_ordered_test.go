@@ -5,6 +5,7 @@ package arcxrouter
 import (
 	"context"
 	"database/sql"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -61,14 +62,25 @@ func TestCompareScanOrdered(t *testing.T) {
 			t.Errorf("%s: the diff must withhold values, got %q", c.name, diff)
 		}
 	}
-	// ±0 compare equal (DuckDB ties them; the sign is not part of the answer).
-	fb := array.NewFloat64Builder(memory.DefaultAllocator)
-	fb.Append(0)
-	neg := array.NewRecord(arrow.NewSchema([]arrow.Field{{Name: "x", Type: arrow.PrimitiveTypes.Float64}}, nil),
-		[]arrow.Array{fb.NewArray()}, 1)
-	defer neg.Release()
-	if d := compareScanOrdered(neg, []scanRow{{"x=-0"}}); d != "" {
-		t.Errorf("-0 vs 0 must match, got %q", d)
+	// ±0 compare equal on a FLOAT column, in both directions (DuckDB ties them).
+	for _, c := range []struct {
+		arcx float64
+		duck string
+	}{{0, "x=-0"}, {math.Copysign(0, -1), "x=0"}} {
+		fb := array.NewFloat64Builder(memory.DefaultAllocator)
+		fb.Append(c.arcx)
+		rec := array.NewRecord(arrow.NewSchema([]arrow.Field{{Name: "x", Type: arrow.PrimitiveTypes.Float64}}, nil),
+			[]arrow.Array{fb.NewArray()}, 1)
+		if d := compareScanOrdered(rec, []scanRow{{c.duck}}); d != "" {
+			t.Errorf("float %v vs %s must match, got %q", c.arcx, c.duck, d)
+		}
+		rec.Release()
+	}
+	// …but a TEXT "-0" is a different value from "0" (review: signlessZero is float-only).
+	txt := pRec([]string{"-0"})
+	defer txt.Release()
+	if d := compareScanOrdered(txt, pRows([]string{"0"})); d == "" {
+		t.Error(`text "-0" vs "0" must alarm`)
 	}
 }
 
@@ -91,6 +103,9 @@ func TestBuildScanSQLTieBreakOracle(t *testing.T) {
 	}
 	if m, ok := eligibleShape("SELECT p FROM cpu WHERE k > 0 ORDER BY k LIMIT 2147483648"); ok && m.shape == ShapeScan {
 		t.Fatal("a scan LIMIT above the cap must not be eligible")
+	}
+	if m, ok := eligibleShape("SELECT p FROM cpu WHERE k > 0 ORDER BY k LIMIT 2147483647"); !ok || m.shape != ShapeScan {
+		t.Fatal("a scan LIMIT at the cap must stay eligible")
 	}
 }
 
@@ -140,7 +155,7 @@ func TestVerifyScanTie(t *testing.T) {
 		{"tied rows out of tie-break order", []string{"a", "b", "d", "c"}, false},
 	} {
 		rec := pRec(c.rows)
-		got, err := deps.verifyScanTie(ctx, d, rec)
+		got, err := deps.verifyScanTie(ctx, d, rec, "observed")
 		rec.Release()
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
@@ -148,7 +163,7 @@ func TestVerifyScanTie(t *testing.T) {
 		if c.verified && !strings.HasPrefix(got, "tiediff:") {
 			t.Errorf("%s: want a verified tiediff, got %q", c.name, got)
 		}
-		if !c.verified && (got == "" || strings.Contains(got, "diff:") || strings.HasPrefix(got, skipPrefix)) {
+		if !c.verified && !strings.HasPrefix(got, "scan tie verification: ") {
 			t.Errorf("%s: want the mismatch alarm, got %q", c.name, got)
 		}
 	}
@@ -176,14 +191,22 @@ func TestVerifyScanTie(t *testing.T) {
 			t.Errorf("%v: want the alarm, got %q", c.rows, got)
 		}
 	}
-	// A failing re-run is the oracle-error path, never a match or a tie.
+	// A failing re-run reports the observed difference as a mismatch — never a skip, a
+	// match or a tie (review M3b).
 	dead, _ := sql.Open("duckdb", "")
 	dead.Close()
 	broken := deps
 	broken.DB = dead
 	rec := pRec([]string{"a", "b", "c", "d"})
 	defer rec.Release()
-	if got, err := broken.verifyScanTie(ctx, d, rec); err == nil {
-		t.Fatalf("a failed tie re-run must be an error, got %q", got)
+	got, err := broken.verifyScanTie(ctx, d, rec, "row 2 of 4 differs")
+	if err != nil || !strings.HasPrefix(got, "scan rows differ and the tie verification could not run") {
+		t.Fatalf("a failed tie re-run must be the mismatch alarm, got (%q, %v)", got, err)
+	}
+	// A row-count difference never reaches the tie re-run (review M3a).
+	short := pRec([]string{"a", "b", "c"})
+	defer short.Release()
+	if got, err := deps.compareToOracle(ctx, d, short); err != nil || !strings.HasPrefix(got, "row count:") {
+		t.Fatalf("a row-count difference must alarm directly, got (%q, %v)", got, err)
 	}
 }

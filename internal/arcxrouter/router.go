@@ -1130,8 +1130,8 @@ const scanTieVerifyTimeout = 60 * time.Second
 // even one tied with the boundary — is the mismatch alarm. The ORDER keys need not be
 // selected (Q25 orders by an unprojected EventTime): nothing here reads them. Under that
 // total order duplicates are identical adjacent rows, so no multiset logic is needed.
-// A query error or timeout returns as an error (the oracle-error path), never a match.
-func (h Deps) verifyScanTie(ctx context.Context, d Decision, rec arrow.Record) (string, error) {
+// A failed re-run reports the already-observed difference as a mismatch, never a skip.
+func (h Deps) verifyScanTie(ctx context.Context, d Decision, rec arrow.Record, observed string) (string, error) {
 	vd := d
 	vd.tieBreakOracle = true
 	ctx, cancel := context.WithTimeout(ctx, scanTieVerifyTimeout)
@@ -1142,12 +1142,14 @@ func (h Deps) verifyScanTie(ctx context.Context, d Decision, rec arrow.Record) (
 	}
 	rows, err := h.DB.QueryContext(ctx, sql)
 	if err != nil {
-		return "", err
+		// A difference was already observed; an unverifiable one is the alarm, never a
+		// skip (review M3b).
+		return "scan rows differ and the tie verification could not run: " + observed, nil
 	}
 	defer rows.Close()
 	oracle, err := scanRowsFromRows(rows)
 	if err != nil {
-		return "", err
+		return "scan rows differ and the tie verification could not run: " + observed, nil
 	}
 	switch v := compareScanOrdered(rec, oracle); {
 	case v == "":
@@ -1277,13 +1279,19 @@ func (h Deps) compareToOracle(ctx context.Context, d Decision, rec arrow.Record)
 		if err != nil {
 			return "", err
 		}
-		if len(d.OrderBy) > 0 {
-			// arcX st-1: the ORDER is part of the answer — compare in order.
+		if len(d.OrderBy) > 0 && d.Limit > 0 {
+			// arcX st-1: with a LIMIT the window is part of the answer — compare in order.
+			// Without one there is no cut: every tied row is present, so the multiset
+			// compare below stays the check (the engine does not tie-break there).
 			diff := compareScanOrdered(rec, oracle)
 			if diff == "" || strings.HasPrefix(diff, skipPrefix) {
 				return diff, nil
 			}
-			return h.verifyScanTie(ctx, d, rec)
+			// A different row COUNT can never be a tie choice (review M3): alarm on it.
+			if strings.HasPrefix(diff, "row count:") {
+				return diff, nil
+			}
+			return h.verifyScanTie(ctx, d, rec, diff)
 		}
 		return compareScan(rec, oracle), nil
 	}
