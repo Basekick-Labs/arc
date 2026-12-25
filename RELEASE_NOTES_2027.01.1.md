@@ -21,7 +21,7 @@
   - The same DuckDB shortcut applies when the float `max` sits beside other aggregates (`SELECT max(v), count(*)`). That multi-aggregate comparison still reports it as a mismatch. It is a known false alarm, tracked for a follow-up.
 - **±0 for float min / max:** shadow compares numerically, so -0 equals +0. DuckDB picks the sign of a zero by encounter order, and its two supported versions differ.
 
-## New: the arcx engine answers grouped queries with LIMIT or OFFSET and no ORDER BY (ClickBench Q18)
+## New: the arcx engine answers grouped queries with LIMIT or OFFSET and no ORDER BY (ClickBench Q18) ([#2118](https://github.com/Basekick-Labs/arc/pull/2118))
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) and run
 with `ARC_ROUTER=shadow` (the default for that build) or `serve`. Stock builds are unchanged.
