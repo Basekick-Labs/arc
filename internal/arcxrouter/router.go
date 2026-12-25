@@ -55,6 +55,10 @@ type Deps struct {
 	Logger  zerolog.Logger
 	Metrics Metrics
 	Mode    Mode
+	// IsAnchorPath reports whether a path is one of this process's materialized
+	// schema anchors (fieldschema.Registry.IsLocalAnchorPath). nil: `SELECT *` is
+	// not served.
+	IsAnchorPath func(string) bool
 	// ConvertedSQL is the rewrite the caller already computed for this query
 	// (the oracle SQL for shadow compare). time_bucket and date_trunc arrive in
 	// it as epoch arithmetic, not as the functions; before #1352 that
@@ -363,6 +367,22 @@ func (h Deps) planEngine(ctx context.Context, d Decision) (enginePlan, bool) {
 	var arr strings.Builder
 	arr.WriteByte('[')
 	n := 0
+	if d.Shape == ShapeScan && isStarProjection(d.Cols) {
+		// `*`'s column order is the read's FIRST file followed by the columns only the
+		// data files carry (union_by_name is first-seen). DuckDB's read lists the
+		// measurement's schema anchor first; the engine must list the SAME one, taken
+		// from the SQL DuckDB runs rather than a second registry lookup, which a TTL
+		// refresh, a concurrent ingest or the transform cache can make disagree. With
+		// no anchor there the first file is whichever data file each side lists
+		// first, which need not agree: `*` is not served.
+		anchor, ok := anchorFromConvertedSQL(h.ConvertedSQL, h.IsAnchorPath)
+		if !ok {
+			h.Logger.Debug().Msg("arcx: SELECT * without a schema anchor in the rewritten read; declining")
+			return enginePlan{}, false
+		}
+		arr.WriteString(quotePath(anchor))
+		arr.WriteString(", ")
+	}
 	for _, e := range entries {
 		if n > 0 {
 			arr.WriteString(", ")
@@ -805,18 +825,22 @@ func buildScanSQL(d Decision, pathArray string) (string, bool) {
 	}
 	var b strings.Builder
 	b.WriteString("SELECT ")
-	for i, col := range d.Cols {
-		// A projection item is either a bare column or a recognized computed function
-		// re-serialized by matchProjFunc (`length(col)`, 2f-0). Re-validate both here
-		// (defense in depth vs a hand-built Decision) — a bare ident, or a proj-func
-		// item whose form re-parses cleanly.
-		if !isColumnRef(col) && !isProjFuncItem(col) {
-			return "", false
+	if isStarProjection(d.Cols) {
+		b.WriteString(starProjection)
+	} else {
+		for i, col := range d.Cols {
+			// A projection item is either a bare column or a recognized computed function
+			// re-serialized by matchProjFunc (`length(col)`, 2f-0). Re-validate both here
+			// (defense in depth vs a hand-built Decision) — a bare ident, or a proj-func
+			// item whose form re-parses cleanly.
+			if !isColumnRef(col) && !isProjFuncItem(col) {
+				return "", false
+			}
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			b.WriteString(col)
 		}
-		if i > 0 {
-			b.WriteString(", ")
-		}
-		b.WriteString(col)
 	}
 	b.WriteString(" FROM read_parquet(")
 	b.WriteString(pathArray)

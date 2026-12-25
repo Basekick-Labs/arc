@@ -125,7 +125,9 @@ func TestEligibleShape_Declines(t *testing.T) {
 		{"count two tables", "SELECT count(*) FROM cpu, mem"},
 		// NOTE: `sum(x)` is now ELIGIBLE (ShapeScanAgg, agg-1) — no longer a
 		// decline. Its acceptance is covered by TestScanAggRecognized.
-		{"select star", "SELECT * FROM cpu"},
+		// NOTE: `SELECT *` is now ELIGIBLE (ShapeScan, sel-1); planEngine serves it
+		// only behind the schema anchor DuckDB's read lists first.
+		{"select star mixed", "SELECT *, host FROM cpu"},
 
 		// --- agg declines ---
 		// "agg wrong column" (ts instead of time): since agg-3 this routes via the

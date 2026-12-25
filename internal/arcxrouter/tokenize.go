@@ -1833,6 +1833,14 @@ var fixedWidthUnits = map[string]bool{
 	"day":    true,
 }
 
+// starProjection is a scan's `SELECT *` projection, the single entry of its Cols.
+const starProjection = "*"
+
+// isStarProjection reports a `SELECT *` scan projection.
+func isStarProjection(cols []string) bool {
+	return len(cols) == 1 && cols[0] == starProjection
+}
+
 func matchScan(toks []token) (cols []string, preds []scanPred, whereText string, orderBy []scanOrderKey, limit int, meas string, ok bool) {
 	c := &cursor{toks: toks}
 	if !c.ident("select") {
@@ -1842,9 +1850,14 @@ func matchScan(toks []token) (cols []string, preds []scanPred, whereText string,
 		return nil, nil, "", nil, 0, "", false
 	}
 
-	// Projection: one or more bare columns, comma-separated. A `*`, a function
-	// call, or an alias all fall outside — EXCEPT a recognized computed-projection
+	// Projection: a bare `*` (sel-1), or one or more bare columns, comma-separated. A
+	// function call or an alias falls outside — EXCEPT a recognized computed-projection
 	// function `length(<col>)` (2f-0), which is re-serialized as an item string.
+	if c.i < len(c.toks) && c.toks[c.i].kind == tokPunct && c.toks[c.i].punct == '*' {
+		c.i++
+		cols = []string{starProjection}
+		goto projected
+	}
 	for {
 		t, ok := c.next()
 		if !ok || t.kind != tokIdent || isScanKeyword(t.lower) {
@@ -1874,6 +1887,7 @@ func matchScan(toks []token) (cols []string, preds []scanPred, whereText string,
 		}
 		break
 	}
+projected:
 	if !c.ident("from") {
 		return fail()
 	}
