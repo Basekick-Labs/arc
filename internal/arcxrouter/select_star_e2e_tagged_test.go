@@ -171,6 +171,7 @@ func TestSelectStarWithoutAnchorNotPlanned(t *testing.T) {
 		t.Fatal("no registry predicate: SELECT * must not plan")
 	}
 	// A column list is unaffected and lists no anchor.
+	deps.IsAnchorFor = f.deps.IsAnchorFor
 	d = Decide("SELECT host FROM cpu", "prod", deps)
 	plan, ok := deps.planEngine(context.Background(), d)
 	if !ok || strings.Contains(plan.sql, f.anchor) {
@@ -224,8 +225,8 @@ func TestSelectStarTieAtTheCut(t *testing.T) {
 }
 
 // An open compaction excludes files from the engine's list that DuckDB's read still
-// opens (its exclusion filters rows; their columns join the union). `*` is not planned
-// in that window; a column list is.
+// opens (its exclusion filters rows; their columns join the union). Since tier-guard no
+// shape is planned in that window: the two sides snapshot it separately.
 func TestSelectStarNotPlannedDuringOpenCompaction(t *testing.T) {
 	f := newStarFixture(t, arrow.PrimitiveTypes.Float64)
 	deps := f.deps
@@ -239,8 +240,8 @@ func TestSelectStarNotPlannedDuringOpenCompaction(t *testing.T) {
 	if _, ok := deps.planEngine(context.Background(), Decide("SELECT * FROM cpu", "prod", deps)); ok {
 		t.Fatal("SELECT * must not plan while files are excluded")
 	}
-	if _, ok := deps.planEngine(context.Background(), Decide("SELECT host FROM cpu", "prod", deps)); !ok {
-		t.Fatal("a column list is unaffected")
+	if _, ok := deps.planEngine(context.Background(), Decide("SELECT host FROM cpu", "prod", deps)); ok {
+		t.Fatal("a column list is not planned during an open compaction either")
 	}
 }
 

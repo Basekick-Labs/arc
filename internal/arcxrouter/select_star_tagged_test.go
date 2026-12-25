@@ -27,30 +27,50 @@ func TestBuildScanSQLStar(t *testing.T) {
 	}
 }
 
-func TestStarAnchor(t *testing.T) {
-	isAnchor := func(p string) bool { return strings.HasPrefix(p, "/up/schema/") }
+// tier-guard plus sel-1's anchor: what ConvertedSQL must look like for the engine's
+// local list to answer, and for `*` to have its anchor.
+func TestTierGuardAndStarAnchor(t *testing.T) {
+	const hot = "/data/db/m/"
+	isAnchor := func(p string) bool { return p == "/up/schema/abc.parquet" || p == "/up/schema/o'k.parquet" }
 	for _, c := range []struct {
-		name, sql, want, reason string
+		name, sql, anchor, reason string
 	}{
-		{"listed first", "SELECT * FROM read_parquet(['/up/schema/abc.parquet', '/data/db/m/2026/01/01/00/a.parquet'], hive_partitioning=false, union_by_name=true) WHERE x = 1", "/up/schema/abc.parquet", ""},
-		{"alone (#928 empty range)", "SELECT * FROM read_parquet('/up/schema/abc.parquet', hive_partitioning=false, union_by_name=true)", "/up/schema/abc.parquet", ""},
-		{"quote in the path", "SELECT * FROM read_parquet(['/up/schema/o''k.parquet', '/d/a''b.parquet'], hive_partitioning=false)", "/up/schema/o'k.parquet", ""},
-		{"open-compaction exclusion", "SELECT * FROM (SELECT * EXCLUDE (__arc_file) FROM read_parquet(['/up/schema/abc.parquet', '/d/a.parquet'], filename='__arc_file') WHERE __arc_file NOT IN ('/d/b.parquet'))", "", "open-compaction"},
-		{"cold tier", "SELECT * FROM read_parquet(['/up/schema/abc.parquet', '/d/a.parquet', 's3://cold/db/m/2025/01/01/x.parquet'], hive_partitioning=false)", "", "remote"},
-		{"no anchor", "SELECT * FROM read_parquet(['/data/db/m/a.parquet', '/data/db/m/b.parquet'], hive_partitioning=false)", "", "no schema anchor first"},
-		{"bare data path", "SELECT * FROM read_parquet('/data/db/m/**/*.parquet', hive_partitioning=false)", "", "no schema anchor first"},
-		{"anchor not first", "SELECT * FROM read_parquet(['/data/a.parquet', '/up/schema/abc.parquet'])", "", "no schema anchor first"},
-		{"two reads", "SELECT * FROM read_parquet(['/up/schema/abc.parquet']) UNION ALL SELECT * FROM read_parquet(['/up/schema/abc.parquet'])", "", "exactly one"},
+		{"anchor first, hot partitions", "SELECT * FROM read_parquet(['/up/schema/abc.parquet', '/data/db/m/2026/01/01/00/*.parquet'], hive_partitioning=false, union_by_name=true) WHERE x = 1", "/up/schema/abc.parquet", ""},
+		{"bare hot glob, no anchor", "SELECT count(*) FROM read_parquet('/data/db/m/**/*.parquet', hive_partitioning=false)", "", "no schema anchor first"},
+		{"quote in a path", "SELECT * FROM read_parquet(['/up/schema/o''k.parquet', '/data/db/m/a''b.parquet'], hive_partitioning=false)", "/up/schema/o'k.parquet", ""},
+		{"literal mentioning read_parquet is not a call", "SELECT * FROM read_parquet(['/up/schema/abc.parquet', '/data/db/m/a.parquet']) WHERE msg = 'read_parquet(''/etc/x'')'", "/up/schema/abc.parquet", ""},
+		{"case variant is a call", "SELECT * FROM READ_PARQUET(['/up/schema/abc.parquet', '/data/db/m/a.parquet'])", "/up/schema/abc.parquet", ""},
+		{"anchor alone (#928, or cold-only noTierRead)", "SELECT * FROM read_parquet('/up/schema/abc.parquet', hive_partitioning=false, union_by_name=true)", "", "no local data file"},
+		{"anchor alone in a list", "SELECT * FROM read_parquet(['/up/schema/abc.parquet'], hive_partitioning=false)", "", "no local data file"},
+		{"open-compaction exclusion", "SELECT * FROM (SELECT * EXCLUDE (__arc_file) FROM read_parquet(['/up/schema/abc.parquet', '/data/db/m/a.parquet'], filename='__arc_file') WHERE __arc_file NOT IN ('/data/db/m/b.parquet'))", "", "open-compaction"},
+		{"cold tier", "SELECT * FROM read_parquet(['/up/schema/abc.parquet', '/data/db/m/a.parquet', 's3://cold/db/m/2025/01/01/x.parquet'], hive_partitioning=false)", "", "outside"},
+		{"cold only", "SELECT * FROM read_parquet(['/up/schema/abc.parquet', 'azure://c/db/m/**/*.parquet'])", "", "outside"},
+		{"local cold directory", "SELECT * FROM read_parquet(['/up/schema/abc.parquet', '/data/coldstore/db/m/x.parquet'])", "", "outside"},
+		{"sibling measurement prefix", "SELECT * FROM read_parquet(['/up/schema/abc.parquet', '/data/db/m2/a.parquet'])", "", "outside"},
+		{"another measurement's anchor", "SELECT * FROM read_parquet(['/up/schema/zzz.parquet', '/data/db/m/a.parquet'])", "", "outside"},
+		{"anchor not first", "SELECT * FROM read_parquet(['/data/db/m/a.parquet', '/up/schema/abc.parquet'])", "", "no schema anchor first"},
+		{"two reads", "SELECT * FROM read_parquet(['/up/schema/abc.parquet', '/data/db/m/a.parquet']) UNION ALL SELECT * FROM read_parquet(['/data/db/m/b.parquet'])", "", "exactly one"},
 		{"unterminated", "SELECT * FROM read_parquet(['/up/schema/abc.parquet", "", "does not parse"},
-		{"unclosed list", "SELECT * FROM read_parquet(['/up/schema/abc.parquet' '/d/a.parquet'])", "", "does not parse"},
-		{"empty", "", "", "exactly one"},
+		{"unclosed list", "SELECT * FROM read_parquet(['/up/schema/abc.parquet' '/data/db/m/a.parquet'])", "", "does not parse"},
+		{"no read", "SELECT 1", "", "does not parse"},
+		{"path expression", "SELECT * FROM read_parquet('/data/db/m/' || 'a.parquet')", "", "does not parse"},
+		{"quoted call", "SELECT * FROM \"read_parquet\"(['/up/schema/abc.parquet', '/data/db/m/a.parquet'])", "", "does not parse"},
+		{"parquet_scan", "SELECT * FROM read_parquet(['/up/schema/abc.parquet', '/data/db/m/a.parquet']) UNION ALL SELECT * FROM parquet_scan('/x.parquet')", "", "does not parse"},
+		{"dot-dot", "SELECT * FROM read_parquet(['/up/schema/abc.parquet', '/data/db/m/../other/a.parquet'])", "", "not canonical"},
+		{"brace set", "SELECT * FROM read_parquet(['/up/schema/abc.parquet', '/data/db/m/{a,b}/x.parquet'])", "", "not canonical"},
+		{"column named like the wrapper's", "SELECT * FROM read_parquet(['/up/schema/abc.parquet', '/data/db/m/a.parquet']) WHERE host = '__arc_file'", "/up/schema/abc.parquet", ""},
+		{"empty", "", "", "does not parse"},
 	} {
-		got, reason := starAnchor(c.sql, isAnchor)
-		if got != c.want || (c.reason == "") != (reason == "") || !strings.Contains(reason, c.reason) {
-			t.Errorf("%s: got %q reason %q, want %q reason ~%q", c.name, got, reason, c.want, c.reason)
+		reads, reason := tierGuard(c.sql, hot, isAnchor)
+		anchor := ""
+		if reason == "" {
+			anchor, reason = starAnchor(reads, isAnchor)
+		}
+		if anchor != c.anchor || (c.reason == "") != (reason == "") || !strings.Contains(reason, c.reason) {
+			t.Errorf("%s: got %q reason %q, want %q reason ~%q", c.name, anchor, reason, c.anchor, c.reason)
 		}
 	}
-	if _, reason := starAnchor("SELECT * FROM read_parquet(['/up/schema/abc.parquet'])", nil); reason == "" {
+	if _, reason := starAnchor([][]string{{"/up/schema/abc.parquet", "/data/db/m/a.parquet"}}, nil); reason == "" {
 		t.Error("no registry predicate: no anchor")
 	}
 }

@@ -124,7 +124,7 @@ func TestVerifyScanTie(t *testing.T) {
 		TO '` + filepath.Join(dir, "a.parquet") + `' (FORMAT parquet)`); err != nil {
 		t.Fatal(err)
 	}
-	deps := newLocalDeps(t, base)
+	deps := withLocalRead(t, newLocalDeps(t, base), "prod", "cpu")
 	deps.DB = db
 	d := Decision{
 		Eligible: true,

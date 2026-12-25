@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	sqlutil "github.com/basekick-labs/arc/internal/sql"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
@@ -381,16 +382,27 @@ func (h Deps) planEngine(ctx context.Context, d Decision) (enginePlan, bool) {
 	// concurrent ingest or the transform cache can make disagree. With no anchor there
 	// the first file is whichever data file each side lists first, which need not
 	// agree: `*` is not served. Checked before the listing, which it makes moot.
+	var isAnchor func(string) bool
+	if h.IsAnchorFor != nil {
+		isAnchor = func(p string) bool { return h.IsAnchorFor(p, d.Ctx.Database, d.Ctx.Measurement) }
+	}
+	// tier-guard (reads.go): both engines must read the same files.
+	storagePath, err := storage.GetStoragePath(local, d.Ctx.Database, d.Ctx.Measurement)
+	if err != nil {
+		h.logPlanDecline(d, "no local storage path for the measurement")
+		return enginePlan{}, false
+	}
+	hotPrefix := filepath.ToSlash(strings.TrimSuffix(storagePath, "**/*.parquet"))
+	reads, reason := tierGuard(h.ConvertedSQL, hotPrefix, isAnchor)
+	if reason != "" {
+		h.logPlanDecline(d, reason)
+		return enginePlan{}, false
+	}
 	star := d.Shape == ShapeScan && isStarProjection(d.Cols)
 	var anchor string
 	if star {
-		var reason string
-		var isAnchor func(string) bool
-		if h.IsAnchorFor != nil {
-			isAnchor = func(p string) bool { return h.IsAnchorFor(p, d.Ctx.Database, d.Ctx.Measurement) }
-		}
-		if anchor, reason = starAnchor(h.ConvertedSQL, isAnchor); reason != "" {
-			h.logStarDecline(d, reason)
+		if anchor, reason = starAnchor(reads, isAnchor); reason != "" {
+			h.logPlanDecline(d, reason)
 			return enginePlan{}, false
 		}
 	}
@@ -401,11 +413,11 @@ func (h Deps) planEngine(ctx context.Context, d Decision) (enginePlan, bool) {
 		h.Logger.Warn().Err(err).Str("prefix", prefix).Msg("arcx: storage list failed; declining")
 		return enginePlan{}, false
 	}
-	if star && excluded > 0 {
-		// The engine's list dropped open-compaction files DuckDB's read may still
-		// union the columns of (starAnchor refuses the wrapper when the rewrite saw
-		// it; this is the router's own, later snapshot).
-		h.logStarDecline(d, "open-compaction files are excluded from the engine's list")
+	if excluded > 0 {
+		// The router's own open-compaction snapshot, taken after the rewrite's: the two
+		// need not agree on which side of a compaction to read (tierGuard refuses the
+		// rewrite's wrapper), and for `*` DuckDB still unions an excluded file's columns.
+		h.logPlanDecline(d, "open-compaction files are excluded from the engine's list")
 		return enginePlan{}, false
 	}
 	var arr strings.Builder
@@ -460,11 +472,11 @@ func isUnorderedLimit(d Decision) bool {
 	return d.Shape == ShapeScanAggGrouped && len(d.OrderKeys) == 0 && (d.HasLimit || d.Offset > 0)
 }
 
-// logStarDecline records why a `SELECT *` was not planned: the query goes to DuckDB.
-func (h Deps) logStarDecline(d Decision, reason string) {
+// logPlanDecline records why a query was not planned: it goes to DuckDB.
+func (h Deps) logPlanDecline(d Decision, reason string) {
 	h.Logger.Debug().Str("shape", d.Shape).Str("database", d.Ctx.Database).
 		Str("measurement", d.Ctx.Measurement).Str("reason", reason).
-		Msg("arcx: SELECT * not planned; declining")
+		Msg("arcx: not planned; declining")
 }
 
 // engineSQLFor builds the arcx SQL for a decision over a quoted path array.

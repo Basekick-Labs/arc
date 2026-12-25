@@ -48,7 +48,7 @@ func memberFixture(t *testing.T) memberEnv {
 		FROM range(30000) t(r)) TO '` + file + `' (FORMAT parquet, ROW_GROUP_SIZE 4096)`); err != nil {
 		t.Fatal(err)
 	}
-	deps := newLocalDeps(t, base)
+	deps := withLocalRead(t, newLocalDeps(t, base), "clickbench", "hits")
 	deps.DB = db
 	deps.AllowedDirs = []string{base + "/"}
 	return memberEnv{deps: deps, file: file}
@@ -259,7 +259,7 @@ func faultFixture(t *testing.T) (Deps, [2]string) {
 			t.Fatal(err)
 		}
 	}
-	deps := newLocalDeps(t, base)
+	deps := withLocalRead(t, newLocalDeps(t, base), "clickbench", "hits")
 	deps.DB = db
 	deps.AllowedDirs = []string{base + "/"}
 	return deps, files

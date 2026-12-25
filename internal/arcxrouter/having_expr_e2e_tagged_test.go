@@ -42,7 +42,7 @@ func TestHavingExprEndToEnd(t *testing.T) {
 		) TO '` + file + `' (FORMAT parquet)`); err != nil {
 		t.Fatal(err)
 	}
-	deps := newLocalDeps(t, base)
+	deps := withLocalRead(t, newLocalDeps(t, base), "prod", "cpu")
 	deps.DB = db
 	deps.AllowedDirs = []string{base + "/"}
 	ctx := context.Background()

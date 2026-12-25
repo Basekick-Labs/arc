@@ -30,6 +30,19 @@ func newLocalDeps(t *testing.T, base string) Deps {
 	return Deps{Storage: be, Pruner: pruning.NewPartitionPruner(zerolog.Nop()), Logger: zerolog.Nop(), Mode: ModeShadow}
 }
 
+// withLocalRead sets ConvertedSQL to the read the rewriter emits for an untiered
+// measurement without a schema anchor, its local glob: tier-guard plans only when the
+// SQL DuckDB runs reads files the engine's local list can answer for.
+func withLocalRead(t *testing.T, deps Deps, database, measurement string) Deps {
+	t.Helper()
+	p, err := storage.GetStoragePath(deps.Storage, database, measurement)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deps.ConvertedSQL = "SELECT * FROM read_parquet(" + quotePath(p) + ", hive_partitioning=false)"
+	return deps
+}
+
 // touchParquet creates an empty file at base/rel so List finds it.
 func touchParquet(t *testing.T, base, rel string) {
 	t.Helper()
@@ -50,7 +63,7 @@ func TestBuildEngineSQL_CountStar_AbsolutePaths(t *testing.T) {
 	// A non-parquet file that must be filtered out.
 	touchParquet(t, base, "prod/cpu/2026/02/03/11/ignore.txt")
 
-	deps := newLocalDeps(t, base)
+	deps := withLocalRead(t, newLocalDeps(t, base), "prod", "cpu")
 	d := Decision{
 		Eligible: true,
 		Shape:    ShapeCountStar,
@@ -89,7 +102,7 @@ func TestBuildEngineSQL_CountStar_AbsolutePaths(t *testing.T) {
 func TestBuildEngineSQL_Agg_Shape(t *testing.T) {
 	base := t.TempDir()
 	touchParquet(t, base, "prod/cpu/2026/02/03/a.parquet") // daily-compacted
-	deps := newLocalDeps(t, base)
+	deps := withLocalRead(t, newLocalDeps(t, base), "prod", "cpu")
 	d := Decision{
 		Eligible: true,
 		Shape:    ShapeDateTruncCent,
@@ -110,7 +123,7 @@ func TestBuildEngineSQL_Agg_Shape(t *testing.T) {
 
 func TestBuildEngineSQL_EmptyMeasurementDeclines(t *testing.T) {
 	base := t.TempDir() // no files for the measurement
-	deps := newLocalDeps(t, base)
+	deps := withLocalRead(t, newLocalDeps(t, base), "prod", "cpu")
 	d := Decision{
 		Eligible: true,
 		Shape:    ShapeCountStar,
@@ -126,7 +139,7 @@ func TestBuildEngineSQL_EmptyMeasurementDeclines(t *testing.T) {
 func TestBuildEngineSQL_Agg_Filtered(t *testing.T) {
 	base := t.TempDir()
 	touchParquet(t, base, "prod/cpu/2026/02/03/04/a.parquet") // hourly
-	deps := newLocalDeps(t, base)
+	deps := withLocalRead(t, newLocalDeps(t, base), "prod", "cpu")
 	where := "time >= '2026-02-03T00:00:00Z' AND time < '2026-02-04T00:00:00Z'"
 	d := Decision{
 		Eligible:  true,
@@ -160,7 +173,7 @@ func TestBuildEngineSQL_Agg_FilteredListsOnlyMatchingPartitions(t *testing.T) {
 	} {
 		touchParquet(t, base, rel)
 	}
-	deps := newLocalDeps(t, base)
+	deps := withLocalRead(t, newLocalDeps(t, base), "prod", "cpu")
 	d := Decision{
 		Eligible:  true,
 		Shape:     ShapeDateTruncCent,

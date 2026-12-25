@@ -107,7 +107,7 @@ func TestMultiTagEndToEnd(t *testing.T) {
 		) TO '` + file + `' (FORMAT parquet, ROW_GROUP_SIZE 700)`); err != nil {
 		t.Fatal(err)
 	}
-	deps := newLocalDeps(t, base)
+	deps := withLocalRead(t, newLocalDeps(t, base), "clickbench", "hits")
 	deps.DB = db
 	deps.AllowedDirs = []string{base + "/"}
 	ctx := context.Background()
@@ -183,7 +183,7 @@ func TestServeDeclineIsLogged(t *testing.T) {
 		t.Fatal(err)
 	}
 	var buf strings.Builder
-	deps := newLocalDeps(t, base)
+	deps := withLocalRead(t, newLocalDeps(t, base), "clickbench", "hits")
 	deps.DB = db
 	deps.AllowedDirs = []string{base + "/"}
 	deps.Mode = ModeServe

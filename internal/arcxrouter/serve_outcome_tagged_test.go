@@ -54,7 +54,7 @@ func serveFixture(t *testing.T, corrupt bool) (Deps, *outcomeRecorder, string) {
 		t.Fatal(err)
 	}
 	rec := &outcomeRecorder{}
-	deps := newLocalDeps(t, base)
+	deps := withLocalRead(t, newLocalDeps(t, base), "clickbench", "hits")
 	deps.DB = db
 	deps.AllowedDirs = []string{base + "/"}
 	deps.Mode = ModeServe
