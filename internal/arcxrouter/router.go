@@ -819,6 +819,9 @@ func buildScanSQL(d Decision, pathArray string) (string, bool) {
 	}
 	b.WriteString(" FROM read_parquet(")
 	b.WriteString(pathArray)
+	if d.tieBreakOracle {
+		b.WriteString(", union_by_name=true") // what Arc's own reads use
+	}
 	b.WriteByte(')')
 
 	// A boolean-tree WHERE (2b-2) is emitted from its pre-validated, re-serialized text
@@ -889,11 +892,25 @@ func buildScanSQL(d Decision, pathArray string) (string, bool) {
 				b.WriteString(" ASC")
 			}
 		}
+		// arcX st-1: the scan tie-break verification query — the engine's deterministic
+		// tie-break appended: every OUTPUT position (so a computed `length(x)` breaks
+		// ties on its value, as the engine does), ascending, NULLS LAST.
+		if d.tieBreakOracle {
+			for i := range d.Cols {
+				b.WriteString(", ")
+				b.WriteString(strconv.Itoa(i + 1))
+				b.WriteString(" ASC NULLS LAST")
+			}
+		}
 	}
 
 	if d.Limit > 0 {
 		b.WriteString(" LIMIT ")
 		b.WriteString(strconv.Itoa(d.Limit))
+	} else if d.tieBreakOracle {
+		// An ordered scan without LIMIT: never stream more than the shadow drain kept.
+		b.WriteString(" LIMIT ")
+		b.WriteString(strconv.Itoa(ShadowMaxRows + 1))
 	}
 
 	return b.String(), true
@@ -1102,6 +1119,46 @@ func columnNameDiff(oracleCols []string, rec arrow.Record) string {
 	return ""
 }
 
+// scanTieVerifyTimeout bounds the st-1 tie re-run (the shadow context has no deadline).
+const scanTieVerifyTimeout = 60 * time.Second
+
+// verifyScanTie: arcX st-1. An ordered scan whose rows differ from the user's query: rows
+// tied on the ORDER keys come back in an arbitrary order (and, at a LIMIT cut, an
+// arbitrary subset) from DuckDB, while arcx breaks ties on every output column. Re-ask
+// DuckDB with exactly that tie-break and require an EXACT in-order match: then the
+// difference was the legitimate tie choice (`tiediff`); anything else — a wrong row,
+// even one tied with the boundary — is the mismatch alarm. The ORDER keys need not be
+// selected (Q25 orders by an unprojected EventTime): nothing here reads them. Under that
+// total order duplicates are identical adjacent rows, so no multiset logic is needed.
+// A query error or timeout returns as an error (the oracle-error path), never a match.
+func (h Deps) verifyScanTie(ctx context.Context, d Decision, rec arrow.Record) (string, error) {
+	vd := d
+	vd.tieBreakOracle = true
+	ctx, cancel := context.WithTimeout(ctx, scanTieVerifyTimeout)
+	defer cancel()
+	sql, ok := h.buildEngineSQL(ctx, vd)
+	if !ok {
+		return skipPrefix + "could not build the scan tie verification query", nil
+	}
+	rows, err := h.DB.QueryContext(ctx, sql)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	oracle, err := scanRowsFromRows(rows)
+	if err != nil {
+		return "", err
+	}
+	switch v := compareScanOrdered(rec, oracle); {
+	case v == "":
+		return "tiediff:scan rows tied on the ORDER BY keys came back in a different order or subset (verified against the tie-break; values withheld)", nil
+	case strings.HasPrefix(v, skipPrefix):
+		return v, nil
+	default:
+		return "scan tie verification: " + v, nil
+	}
+}
+
 // verifyTopNTie: the user's query (DuckDB's answer) kept a different member of
 // the tie class at the LIMIT cut. Rows only arcx returned were never checked
 // against anything (review H1: a top-N heap that keeps the evicted value puts
@@ -1219,6 +1276,14 @@ func (h Deps) compareToOracle(ctx context.Context, d Decision, rec arrow.Record)
 		oracle, err := scanRowsFromRows(rows)
 		if err != nil {
 			return "", err
+		}
+		if len(d.OrderBy) > 0 {
+			// arcX st-1: the ORDER is part of the answer — compare in order.
+			diff := compareScanOrdered(rec, oracle)
+			if diff == "" || strings.HasPrefix(diff, skipPrefix) {
+				return diff, nil
+			}
+			return h.verifyScanTie(ctx, d, rec)
 		}
 		return compareScan(rec, oracle), nil
 	}

@@ -2042,7 +2042,8 @@ afterWhere:
 			return fail()
 		}
 		n, err := strconv.Atoi(nt.orig)
-		if err != nil || n < 0 {
+		// arcX st-1: the engine's scan LIMIT cap (MAX_TOPN_LIMIT), as for grouped top-N.
+		if err != nil || n < 0 || n > maxTopNLimit {
 			return fail()
 		}
 		limit = n

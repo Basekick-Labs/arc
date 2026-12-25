@@ -68,6 +68,46 @@ func compareScan(rec arrow.Record, oracle []scanRow) string {
 	return ""
 }
 
+// compareScanOrdered: arcX st-1 — an ordered scan, compared IN ORDER, cell by cell
+// (values withheld). A float cell's sign of zero and NaN payload are not part of the
+// answer (DuckDB ties ±0 and every NaN), so "-0" and "0" compare equal; Go already prints
+// every NaN as "NaN".
+func compareScanOrdered(rec arrow.Record, oracle []scanRow) string {
+	arcx, err := scanRowsFromArcx(rec)
+	if err != nil {
+		return skipPrefix + "arcx decode error: " + err.Error()
+	}
+	if len(arcx) != len(oracle) {
+		return fmt.Sprintf("row count: arcx=%d duckdb=%d", len(arcx), len(oracle))
+	}
+	cols := make([]string, rec.Schema().NumFields())
+	for i, f := range rec.Schema().Fields() {
+		cols[i] = f.Name
+	}
+	for i := range arcx {
+		a, o := arcx[i], oracle[i]
+		if len(a) != len(o) {
+			return fmt.Sprintf("row %d of %d differs (column count; values withheld)", i, len(arcx))
+		}
+		for c := range a {
+			if a[c] != o[c] && signlessZero(a[c]) != signlessZero(o[c]) {
+				return fmt.Sprintf("row %d of %d differs in order (first differing column: %s; values withheld)",
+					i, len(arcx), firstDiffColumn(a, o, cols))
+			}
+		}
+	}
+	return ""
+}
+
+// signlessZero maps a rendered "name=-0" cell to "name=0": the float renderers print a
+// negative zero as "-0", and DuckDB's choice between tied ±0 rows is arbitrary.
+func signlessZero(cell string) string {
+	if strings.HasSuffix(cell, "=-0") {
+		return cell[:len(cell)-2] + "0"
+	}
+	return cell
+}
+
 // firstDiffColumn names the first column whose cell differs, or "(row length)"
 // when the rows differ only in length. Returns a NAME, never a value.
 //

@@ -1,0 +1,189 @@
+//go:build cgo && arcx_engine
+
+package arcxrouter
+
+import (
+	"context"
+	"database/sql"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/memory"
+	_ "github.com/duckdb/duckdb-go/v2"
+
+	"github.com/basekick-labs/arc/internal/arcxengine"
+)
+
+// arcX st-1: an ordered scan is compared IN ORDER; a difference is re-checked against
+// DuckDB with the engine's tie-break appended and must then match exactly (tiediff),
+// else it alarms.
+
+func pRec(ps []string) arrow.Record {
+	b := array.NewStringBuilder(memory.DefaultAllocator)
+	for _, p := range ps {
+		b.Append(p)
+	}
+	schema := arrow.NewSchema([]arrow.Field{{Name: "p", Type: arrow.BinaryTypes.String}}, nil)
+	return array.NewRecord(schema, []arrow.Array{b.NewArray()}, int64(len(ps)))
+}
+
+func pRows(ps []string) []scanRow {
+	out := make([]scanRow, len(ps))
+	for i, p := range ps {
+		out[i] = scanRow{"p=" + p}
+	}
+	return out
+}
+
+func TestCompareScanOrdered(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		arcx  []string
+		duck  []string
+		match bool
+	}{
+		{"identical", []string{"a", "b"}, []string{"a", "b"}, true},
+		{"same rows, other order", []string{"b", "a"}, []string{"a", "b"}, false},
+		{"row count", []string{"a"}, []string{"a", "b"}, false},
+		{"different row", []string{"a", "c"}, []string{"a", "b"}, false},
+	} {
+		rec := pRec(c.arcx)
+		diff := compareScanOrdered(rec, pRows(c.duck))
+		rec.Release()
+		if c.match != (diff == "") {
+			t.Errorf("%s: match=%t, got %q", c.name, c.match, diff)
+		}
+		if strings.Contains(diff, "p=") {
+			t.Errorf("%s: the diff must withhold values, got %q", c.name, diff)
+		}
+	}
+	// ±0 compare equal (DuckDB ties them; the sign is not part of the answer).
+	fb := array.NewFloat64Builder(memory.DefaultAllocator)
+	fb.Append(0)
+	neg := array.NewRecord(arrow.NewSchema([]arrow.Field{{Name: "x", Type: arrow.PrimitiveTypes.Float64}}, nil),
+		[]arrow.Array{fb.NewArray()}, 1)
+	defer neg.Release()
+	if d := compareScanOrdered(neg, []scanRow{{"x=-0"}}); d != "" {
+		t.Errorf("-0 vs 0 must match, got %q", d)
+	}
+}
+
+func TestBuildScanSQLTieBreakOracle(t *testing.T) {
+	d := Decision{
+		Cols:    []string{"p", "length(p)"},
+		OrderBy: []scanOrderKey{{col: "k"}, {col: "t", desc: true}},
+		Limit:   10,
+	}
+	d.tieBreakOracle = true
+	got, ok := buildScanSQL(d, "['/p.parquet']")
+	want := "SELECT p, length(p) FROM read_parquet(['/p.parquet'], union_by_name=true) ORDER BY k ASC, t DESC, 1 ASC NULLS LAST, 2 ASC NULLS LAST LIMIT 10"
+	if !ok || got != want {
+		t.Fatalf("got (%q, %t), want %q", got, ok, want)
+	}
+	d.Limit = 0
+	got, _ = buildScanSQL(d, "['/p.parquet']")
+	if !strings.HasSuffix(got, " LIMIT 1000001") {
+		t.Fatalf("an unlimited tie re-run must be capped at the shadow drain, got %q", got)
+	}
+	if m, ok := eligibleShape("SELECT p FROM cpu WHERE k > 0 ORDER BY k LIMIT 2147483648"); ok && m.shape == ShapeScan {
+		t.Fatal("a scan LIMIT above the cap must not be eligible")
+	}
+}
+
+// End to end against DuckDB: k has ties, p (the only selected column) is distinct, so a
+// LIMIT cut inside k's tie class has many valid answers — Q25's shape (the ORDER key is
+// not selected).
+func TestVerifyScanTie(t *testing.T) {
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	base := t.TempDir()
+	dir := filepath.Join(base, "prod", "cpu", "2026", "02", "03", "10")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// k: 1 for a,b; 2 for c,d,e,f (the cut class); 3 for g.
+	if _, err := db.Exec(`COPY (SELECT * FROM (VALUES (1, 'b'), (1, 'a'), (2, 'f'), (2, 'd'),
+		(2, 'e'), (2, 'c'), (3, 'g')) v(k, p), (SELECT TIMESTAMPTZ '2026-02-03 10:00:00+00' AS time))
+		TO '` + filepath.Join(dir, "a.parquet") + `' (FORMAT parquet)`); err != nil {
+		t.Fatal(err)
+	}
+	deps := newLocalDeps(t, base)
+	deps.DB = db
+	d := Decision{
+		Eligible: true,
+		Shape:    ShapeScan,
+		Ctx:      arcxengine.Context{Database: "prod", Measurement: "cpu", TimeColumn: "time"},
+		Cols:     []string{"p"},
+		OrderBy:  []scanOrderKey{{col: "k"}},
+		Limit:    4,
+	}
+	ctx := context.Background()
+	for _, c := range []struct {
+		name     string
+		rows     []string
+		verified bool
+	}{
+		// The engine's answer: k=1 → a, b; then the tie-break picks c, d from k=2.
+		{"the engine's tie-break answer", []string{"a", "b", "c", "d"}, true},
+		// Another valid SQL answer, but not the tie-break's: a wrong row tied with the
+		// boundary must still alarm (the re-run is exact).
+		{"a tie member the tie-break would not pick", []string{"a", "b", "c", "f"}, false},
+		{"window shifted by one", []string{"b", "c", "d", "e"}, false},
+		{"a row from past the cut", []string{"a", "b", "c", "g"}, false},
+		{"tied rows out of tie-break order", []string{"a", "b", "d", "c"}, false},
+	} {
+		rec := pRec(c.rows)
+		got, err := deps.verifyScanTie(ctx, d, rec)
+		rec.Release()
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if c.verified && !strings.HasPrefix(got, "tiediff:") {
+			t.Errorf("%s: want a verified tiediff, got %q", c.name, got)
+		}
+		if !c.verified && (got == "" || strings.Contains(got, "diff:") || strings.HasPrefix(got, skipPrefix)) {
+			t.Errorf("%s: want the mismatch alarm, got %q", c.name, got)
+		}
+	}
+	// Wired through compareToOracle with the user's own query as the oracle: the engine's
+	// answer is a match or a verified tie; the shifted window alarms.
+	deps.ConvertedSQL = "SELECT p FROM read_parquet('" + filepath.Join(dir, "a.parquet") +
+		"') ORDER BY k LIMIT 4"
+	for _, c := range []struct {
+		rows []string
+		ok   bool
+	}{
+		{[]string{"a", "b", "c", "d"}, true},
+		{[]string{"b", "c", "d", "e"}, false},
+	} {
+		rec := pRec(c.rows)
+		got, err := deps.compareToOracle(ctx, d, rec)
+		rec.Release()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.ok && !(got == "" || strings.HasPrefix(got, "tiediff:")) {
+			t.Errorf("%v: want match or verified tie, got %q", c.rows, got)
+		}
+		if !c.ok && (got == "" || strings.Contains(got, "diff:")) {
+			t.Errorf("%v: want the alarm, got %q", c.rows, got)
+		}
+	}
+	// A failing re-run is the oracle-error path, never a match or a tie.
+	dead, _ := sql.Open("duckdb", "")
+	dead.Close()
+	broken := deps
+	broken.DB = dead
+	rec := pRec([]string{"a", "b", "c", "d"})
+	defer rec.Release()
+	if got, err := broken.verifyScanTie(ctx, d, rec); err == nil {
+		t.Fatalf("a failed tie re-run must be an error, got %q", got)
+	}
+}
