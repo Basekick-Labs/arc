@@ -17,6 +17,7 @@ package arcxrouter
 import (
 	"database/sql"
 	"fmt"
+	"math"
 	"sort"
 	"time"
 
@@ -210,16 +211,26 @@ func toMicros(v int64, unit arrow.TimeUnit) int64 {
 // reduced to a nullable int64 (count and int-min/max are already int64;
 // timestamps become µs epoch; NULL is represented explicitly).
 
-// scalarValue is one comparable cell: an int64 (or µs epoch for a timestamp), or
-// NULL. Everything the scalar shapes produce reduces to this.
+// scalarValue is one comparable cell: an int64 (or µs epoch for a timestamp), a
+// string (arcX tm-1 text min/max), a float (the bare min/max over a DOUBLE that tm-1's
+// footer fall-through now serves), or NULL.
 type scalarValue struct {
-	isNull bool
-	v      int64
+	isNull  bool
+	v       int64
+	isStr   bool
+	s       string
+	isFloat bool
+	f       float64
 }
 
 func (s scalarValue) String() string {
-	if s.isNull {
+	switch {
+	case s.isNull:
 		return "NULL"
+	case s.isStr:
+		return fmt.Sprintf("%q", s.s)
+	case s.isFloat:
+		return fmt.Sprintf("%g", s.f)
 	}
 	return fmt.Sprintf("%d", s.v)
 }
@@ -254,6 +265,16 @@ func scalarFromArcx(rec arrow.Record) (scalarValue, error) {
 		}
 		unit := col.DataType().(*arrow.TimestampType).Unit
 		return scalarValue{v: toMicros(int64(col.Value(0)), unit)}, nil
+	case *array.String: // arcX tm-1 text min/max
+		if col.IsNull(0) {
+			return scalarValue{isNull: true}, nil
+		}
+		return scalarValue{isStr: true, s: col.Value(0)}, nil
+	case *array.Float64: // arcX tm-1 / ni-fall: bare float min/max
+		if col.IsNull(0) {
+			return scalarValue{isNull: true}, nil
+		}
+		return scalarValue{isFloat: true, f: col.Value(0)}, nil
 	default:
 		return scalarValue{}, fmt.Errorf("arcx scalar unexpected col type %T", rec.Column(0))
 	}
@@ -301,6 +322,10 @@ func scalarFromRows(rows *sql.Rows) (scalarValue, error) {
 		return scalarValue{v: int64(x)}, nil
 	case time.Time:
 		return scalarValue{v: x.UnixMicro()}, nil
+	case string: // arcX tm-1 text min/max
+		return scalarValue{isStr: true, s: x}, nil
+	case float64:
+		return scalarValue{isFloat: true, f: x}, nil
 	default:
 		return scalarValue{}, fmt.Errorf("duckdb scalar unexpected type %T", raw)
 	}
@@ -312,7 +337,7 @@ func compareScalar(rec arrow.Record, oracle scalarValue) string {
 	if err != nil {
 		return skipPrefix + "arcx scalar decode error: " + err.Error()
 	}
-	if got.isNull != oracle.isNull || (!got.isNull && got.v != oracle.v) {
+	if got.isNull != oracle.isNull || (!got.isNull && !scalarEqual(got, oracle)) {
 		// NO VALUES (see compareCanonical): report the divergence CLASS only.
 		if got.isNull != oracle.isNull {
 			return fmt.Sprintf("scalar differs (null-ness: arcx_null=%t duckdb_null=%t)", got.isNull, oracle.isNull)
@@ -320,6 +345,27 @@ func compareScalar(rec arrow.Record, oracle scalarValue) string {
 		return "scalar differs (both non-null, values withheld from log)"
 	}
 	return ""
+}
+
+// scalarEqual compares two non-NULL scalars of the same kind. Text compares exactly
+// (min/max return one stored value). A float min/max is also a stored value, so it is
+// exact too, with the multi-agg comparator's rules: two NaNs agree (NaN is a real
+// shared answer: DuckDB orders it largest), and -0 == +0 (DuckDB's ±0 pick is
+// first-encountered, so the sign is not part of the answer — agg-1 plan F2).
+func scalarEqual(a, d scalarValue) bool {
+	switch {
+	case a.isStr || d.isStr:
+		return a.isStr && d.isStr && a.s == d.s
+	case a.isFloat || d.isFloat:
+		if !(a.isFloat && d.isFloat) {
+			return false
+		}
+		if math.IsNaN(a.f) || math.IsNaN(d.f) {
+			return math.IsNaN(a.f) && math.IsNaN(d.f)
+		}
+		return a.f == d.f
+	}
+	return a.v == d.v
 }
 
 // isScalarShape reports whether a shape produces a single-cell result compared via
