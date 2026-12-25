@@ -2,6 +2,19 @@
 
 > **Status:** Planned — January 2027 release.
 
+## New: the router sends `SELECT *` scans to the arcx engine ([#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR))
+
+**Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
+
+- **What routes.** `SELECT * FROM <measurement>` with the scan's usual `WHERE` / `ORDER BY` / `LIMIT` grammar. Among the ClickBench queries this adds Q24. `*` mixed with columns, `t.*`, and `* EXCLUDE (…)` still go to DuckDB.
+- **Column order comes from the schema anchor.** With `query.stable_schema` on (the default), DuckDB's read lists the measurement's schema anchor first, so `*` returns the anchor's columns, then any columns only the data files carry. The router gives arcx the same anchor. It takes the anchor from the SQL DuckDB runs, not from a second lookup, so the two engines cannot read different anchors.
+- **When `*` still goes to DuckDB:**
+  - the rewritten read lists no anchor (the feature is off, or the measurement's anchor is still being built on its first query);
+  - files that add different columns beyond the anchor, so the order would depend on file order;
+  - a column whose type changed, where the anchor and older files disagree;
+  - a MAP column.
+- **Shadow tie check over `*`.** The re-run that verifies rows tied at the LIMIT now breaks ties on every output column. Before, it used one column for `*`, which would have reported a false mismatch.
+
 ## New: the arcx engine answers `ORDER BY … LIMIT n` scans without holding the whole result, and sorts by text columns; shadow mode compares them in order ([#2117](https://github.com/Basekick-Labs/arc/pull/2117))
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
@@ -17,6 +30,7 @@
   - A re-run that cannot complete counts as an oracle error, as for grouped top-N ties.
   - An ordered scan without a LIMIT is still compared as a set of rows.
   - The sign of a floating-point zero is not compared (DuckDB treats -0 and +0 as equal).
+
 ## New: the arcx engine answers `min` / `max` over text columns, and a bare `min` / `max` its footers cannot prove ([#2116](https://github.com/Basekick-Labs/arc/pull/2116))
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
