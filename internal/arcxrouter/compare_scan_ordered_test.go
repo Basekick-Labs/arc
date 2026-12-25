@@ -84,22 +84,17 @@ func TestCompareScanOrdered(t *testing.T) {
 	}
 }
 
-func TestBuildScanSQLTieBreakOracle(t *testing.T) {
-	d := Decision{
-		Cols:    []string{"p", "length(p)"},
-		OrderBy: []scanOrderKey{{col: "k"}, {col: "t", desc: true}},
-		Limit:   10,
-	}
-	d.tieBreakOracle = true
-	got, ok := buildScanSQL(d, "['/p.parquet']")
-	want := "SELECT p, length(p) FROM read_parquet(['/p.parquet'], union_by_name=true) ORDER BY k ASC, t DESC, 1 ASC NULLS LAST, 2 ASC NULLS LAST LIMIT 10"
+func TestWithScanTieBreak(t *testing.T) {
+	got, ok := withScanTieBreak("SELECT p, length(p) FROM read_parquet(['/x']) WHERE k > 0 ORDER BY k ASC, t DESC LIMIT 10", 2)
+	want := "SELECT p, length(p) FROM read_parquet(['/x']) WHERE k > 0 ORDER BY k ASC, t DESC, 1 ASC NULLS LAST, 2 ASC NULLS LAST LIMIT 10"
 	if !ok || got != want {
 		t.Fatalf("got (%q, %t), want %q", got, ok, want)
 	}
-	d.Limit = 0
-	got, _ = buildScanSQL(d, "['/p.parquet']")
-	if !strings.HasSuffix(got, " LIMIT 1000001") {
-		t.Fatalf("an unlimited tie re-run must be capped at the shadow drain, got %q", got)
+	if got, ok := withScanTieBreak("select p from t order by k limit 3;", 1); !ok || got != "select p from t order by k, 1 ASC NULLS LAST limit 3;" {
+		t.Fatalf("lower-case / semicolon: got (%q, %t)", got, ok)
+	}
+	if _, ok := withScanTieBreak("SELECT p FROM t ORDER BY k", 1); ok {
+		t.Fatal("no trailing LIMIT: nothing to splice")
 	}
 	if m, ok := eligibleShape("SELECT p FROM cpu WHERE k > 0 ORDER BY k LIMIT 2147483648"); ok && m.shape == ShapeScan {
 		t.Fatal("a scan LIMIT above the cap must not be eligible")
@@ -139,6 +134,8 @@ func TestVerifyScanTie(t *testing.T) {
 		OrderBy:  []scanOrderKey{{col: "k"}},
 		Limit:    4,
 	}
+	file := filepath.Join(dir, "a.parquet")
+	deps.ConvertedSQL = "SELECT p FROM read_parquet('" + file + "') ORDER BY k LIMIT 4"
 	ctx := context.Background()
 	for _, c := range []struct {
 		name     string
@@ -155,7 +152,7 @@ func TestVerifyScanTie(t *testing.T) {
 		{"tied rows out of tie-break order", []string{"a", "b", "d", "c"}, false},
 	} {
 		rec := pRec(c.rows)
-		got, err := deps.verifyScanTie(ctx, d, rec, "observed")
+		got, err := deps.verifyScanTie(ctx, d, rec)
 		rec.Release()
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
@@ -169,8 +166,6 @@ func TestVerifyScanTie(t *testing.T) {
 	}
 	// Wired through compareToOracle with the user's own query as the oracle: the engine's
 	// answer is a match or a verified tie; the shifted window alarms.
-	deps.ConvertedSQL = "SELECT p FROM read_parquet('" + filepath.Join(dir, "a.parquet") +
-		"') ORDER BY k LIMIT 4"
 	for _, c := range []struct {
 		rows []string
 		ok   bool
@@ -191,17 +186,42 @@ func TestVerifyScanTie(t *testing.T) {
 			t.Errorf("%v: want the alarm, got %q", c.rows, got)
 		}
 	}
-	// A failing re-run reports the observed difference as a mismatch — never a skip, a
-	// match or a tie (review M3b).
+	// Deep review H1: the re-run is built from the USER's SQL, so a router translation bug
+	// that made the Decision diverge (a lost DESC, a dropped predicate) alarms instead of
+	// passing as a tie: arcx's answer to the wrong question never equals DuckDB's answer
+	// to the right one with the tie-break.
+	for _, c := range []struct {
+		name string
+		user string
+		rows []string
+	}{
+		{"DESC lost by the recognizer", "SELECT p FROM read_parquet('" + file + "') ORDER BY k DESC LIMIT 4",
+			[]string{"a", "b", "c", "d"}},
+		{"WHERE dropped by the recognizer", "SELECT p FROM read_parquet('" + file + "') WHERE p <> 'a' ORDER BY k LIMIT 4",
+			[]string{"a", "b", "c", "d"}},
+	} {
+		div := deps
+		div.ConvertedSQL = c.user
+		rec := pRec(c.rows)
+		got, err := div.compareToOracle(ctx, d, rec)
+		rec.Release()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got == "" || strings.Contains(got, "diff:") || strings.HasPrefix(got, skipPrefix) {
+			t.Errorf("%s: a translation bug must alarm, got %q", c.name, got)
+		}
+	}
+	// A failing re-run is the oracle-error path (as for the grouped verifier), never a
+	// match or a tie.
 	dead, _ := sql.Open("duckdb", "")
 	dead.Close()
 	broken := deps
 	broken.DB = dead
 	rec := pRec([]string{"a", "b", "c", "d"})
 	defer rec.Release()
-	got, err := broken.verifyScanTie(ctx, d, rec, "row 2 of 4 differs")
-	if err != nil || !strings.HasPrefix(got, "scan rows differ and the tie verification could not run") {
-		t.Fatalf("a failed tie re-run must be the mismatch alarm, got (%q, %v)", got, err)
+	if got, err := broken.verifyScanTie(ctx, d, rec); err == nil {
+		t.Fatalf("a failed tie re-run must be an oracle error, got %q", got)
 	}
 	// A row-count difference never reaches the tie re-run (review M3a).
 	short := pRec([]string{"a", "b", "c"})

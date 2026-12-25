@@ -12,8 +12,9 @@
 - **Very large LIMITs.** A LIMIT whose kept rows cannot fit in memory fails with an error that names the LIMIT ("lower the LIMIT or select fewer columns"); it does not fall back to DuckDB. A scan LIMIT above 2147483647 is not routed (the same cap as grouped top-N).
 - **Shadow comparison of an ordered scan with a LIMIT** now checks row ORDER, not just the set of rows.
   - Rows that tie on the ORDER BY values can come back in a different order, or as a different subset at the LIMIT, from DuckDB.
-  - Shadow then re-runs the query in DuckDB with arcx's tie order (every selected column, ascending) and requires the same rows in the same order.
-  - If they match, it logs a tie divergence (`arcx shadow: top-N tie at the LIMIT/OFFSET cut`). Anything else is a mismatch, as is a different row count, or a re-run that cannot complete.
+  - Shadow then re-runs your query in DuckDB with arcx's tie order appended (every selected column, ascending, before the LIMIT) and requires the same rows in the same order.
+  - If they match, it logs a tie divergence (`arcx shadow: top-N tie at the LIMIT/OFFSET cut`). Anything else is a mismatch, as is a different row count.
+  - A re-run that cannot complete counts as an oracle error, as for grouped top-N ties.
   - An ordered scan without a LIMIT is still compared as a set of rows.
   - The sign of a floating-point zero is not compared (DuckDB treats -0 and +0 as equal).
 ## New: the arcx engine answers `min` / `max` over text columns, and a bare `min` / `max` its footers cannot prove ([#2116](https://github.com/Basekick-Labs/arc/pull/2116))
