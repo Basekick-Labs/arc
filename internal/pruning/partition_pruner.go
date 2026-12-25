@@ -431,8 +431,15 @@ func evaluateRelativeTime(amount string, unit string, isAddition bool) (time.Tim
 	return evaluateRelativeTimeAt(time.Now().UTC(), amount, unit, isAddition)
 }
 
-// evaluateRelativeTimeAt is evaluateRelativeTime from a given now.
+// evaluateRelativeTimeAt is evaluateRelativeTime from a given now. The amount
+// is digits only and the unit one of intervalUnits; a result outside years
+// 0001-9999 is an error, as DuckDB's answer there (a BC or five-digit year)
+// is one no consumer of this result can spell or compare.
 func evaluateRelativeTimeAt(now time.Time, amount string, unit string, isAddition bool) (time.Time, error) {
+	// Atoi takes a sign; the grammars that call this take digits only.
+	if amount == "" || strings.Trim(amount, "0123456789") != "" {
+		return time.Time{}, fmt.Errorf("interval amount %q is not a whole number", amount)
+	}
 	n, err := strconv.Atoi(amount)
 	if err != nil {
 		return time.Time{}, err
@@ -447,26 +454,46 @@ func evaluateRelativeTimeAt(now time.Time, amount string, unit string, isAdditio
 		n = -n
 	}
 
-	unit = strings.ToLower(strings.TrimSuffix(unit, "s")) // normalize: days -> day
-
-	switch unit {
-	case "second":
-		return now.Add(time.Duration(n) * time.Second), nil
-	case "minute":
-		return now.Add(time.Duration(n) * time.Minute), nil
-	case "hour":
-		return now.Add(time.Duration(n) * time.Hour), nil
-	case "day":
-		return now.AddDate(0, 0, n), nil
-	case "week":
-		return now.AddDate(0, 0, n*7), nil
-	case "month":
-		// DuckDB clamps to the target month's last day (Mar 31 - 1 month is
-		// Feb 28); Go's AddDate normalises past it (Mar 3), a later start.
-		return addMonthsClamped(now, n), nil
-	default:
+	// Lowered before the lookup, so DAYS reads as days: stripping the plural
+	// first left "DAYS" unknown, and the pruner read no bound at all for it.
+	canonical, ok := intervalUnits[asciiLower(unit)]
+	if !ok {
 		return time.Time{}, fmt.Errorf("unknown time unit: %s", unit)
 	}
+
+	var t time.Time
+	switch canonical {
+	case "second":
+		t = now.Add(time.Duration(n) * time.Second)
+	case "minute":
+		t = now.Add(time.Duration(n) * time.Minute)
+	case "hour":
+		t = now.Add(time.Duration(n) * time.Hour)
+	case "day":
+		t = now.AddDate(0, 0, n)
+	case "week":
+		t = now.AddDate(0, 0, n*7)
+	default: // "month"
+		// DuckDB clamps to the target month's last day (Mar 31 - 1 month is
+		// Feb 28); Go's AddDate normalises past it (Mar 3), a later start.
+		t = addMonthsClamped(now, n)
+	}
+	if t.Before(minEpochCallTime) || !t.Before(maxEpochCallTime) {
+		return time.Time{}, fmt.Errorf("interval result %s is outside years 0001-9999", t.Format(time.RFC3339))
+	}
+	return t, nil
+}
+
+// intervalUnits maps each unit spelling the interval grammar takes, ASCII
+// lowered, to its singular. Matched exactly, never by Unicode case folding:
+// Go folds the Kelvin sign to k ("weeK"), which DuckDB rejects as a unit.
+var intervalUnits = map[string]string{
+	"second": "second", "seconds": "second",
+	"minute": "minute", "minutes": "minute",
+	"hour": "hour", "hours": "hour",
+	"day": "day", "days": "day",
+	"week": "week", "weeks": "week",
+	"month": "month", "months": "month",
 }
 
 // addMonthsClamped adds n months the way DuckDB does: the day of month is
