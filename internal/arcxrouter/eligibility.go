@@ -134,6 +134,267 @@ var collationTokens = []string{"collate", "default_collation"}
 // follows an in-query `SET default_order = 'desc'`. Same out-of-band caveat.
 var nullOrderTokens = []string{"default_null_order", "null_order", "default_order"}
 
+// settingGuard is which session-setting guard a query trips: a closed set, so the
+// census can map it to its bucket without ever handling input text.
+type settingGuard int
+
+const (
+	guardNone settingGuard = iota
+	guardTZ
+	guardCollation
+	guardNullOrder
+)
+
+// sessionSettingGuard (rt-2) decides the three session-setting guards above on TOKENS,
+// so a column or tag whose name merely contains a token (hits' `ClientTimeZone`,
+// `device_timezone`, `collated_at`, `default_ordering`) no longer declines every query
+// that mentions it — under the no-fallback mission each would be a failed query.
+//
+// It fails closed to the original substring scan whenever tokens cannot be trusted
+// to show what DuckDB parses:
+//   - the router's lexer rejects the SQL (double-quoted identifiers, `--` comments,
+//     several statements, bytes outside its vocabulary) — unlexable SQL is never
+//     eligible anyway, and the census keeps its buckets;
+//   - the SQL contains `/*` anywhere: DuckDB drops block comments, which breaks token
+//     adjacency (`timezone/**/(…)` is a call), and `7 //* c */ 2` is `/` plus a comment
+//     to DuckDB but `//` then `*` to the router. Comments are never eligible, so this
+//     costs nothing.
+func sessionSettingGuard(sql string) settingGuard {
+	if strings.Contains(sql, "/*") {
+		// The raw text first (a token inside a comment still declines, as before), then
+		// the text with comments removed — `timezone/**/(` and `AT TIME/**/ZONE` are
+		// calls and clauses to DuckDB. Both scans can only add catches.
+		low := strings.ToLower(sql)
+		if g := substringSettingGuard(low); g != guardNone {
+			return g
+		}
+		return substringSettingGuard(withoutBlockComments(low))
+	}
+	toks, ok := tokenize(sql)
+	if !ok {
+		return substringSettingGuard(strings.ToLower(sql))
+	}
+	return tokenSettingGuard(toks)
+}
+
+// withoutBlockComments deletes each `/* … */` (an unterminated one runs to the end),
+// joining what surrounds it, so `time/**/zone` reads `timezone`. Approximate on
+// purpose: its only use is an EXTRA substring scan, so any error adds a decline.
+func withoutBlockComments(s string) string {
+	var b strings.Builder
+	for {
+		i := strings.Index(s, "/*")
+		if i < 0 {
+			b.WriteString(s)
+			return b.String()
+		}
+		b.WriteString(s[:i])
+		j := strings.Index(s[i+2:], "*/")
+		if j < 0 {
+			return b.String()
+		}
+		s = s[i+2+j+2:]
+	}
+}
+
+// substringSettingGuard is the original scan, kept verbatim as the fail-closed path.
+func substringSettingGuard(low string) settingGuard {
+	for _, t := range tzInjectionTokens {
+		if strings.Contains(low, t) {
+			return guardTZ
+		}
+	}
+	for _, t := range collationTokens {
+		if strings.Contains(low, t) {
+			return guardCollation
+		}
+	}
+	for _, t := range nullOrderTokens {
+		if strings.Contains(low, t) {
+			return guardNullOrder
+		}
+	}
+	return guardNone
+}
+
+// tokenSettingGuard checks the guards in the original order (tz, collation, null
+// order) over identifiers and string literals. What it catches (adversarial-probed on
+// both DuckDB pins):
+//   - tz: an identifier whose function name CONTAINS `timezone` called with `(`
+//     (`timezone(…)`, `timezone_hour(…)`, `pg_timezone_names()`, `x.timezone(…)`);
+//     `extract(timezone…`; adjacent identifiers `time` `zone` (`AT TIME ZONE`, `WITH
+//     TIME ZONE`, whatever whitespace); `timezone` set by SET/RESET/PRAGMA (census
+//     only — Arc rejects those statements upstream); a string literal holding a word
+//     that STARTS with `timezone`, or `time` then `zone` (`current_setting('TimeZone')`,
+//     `date_part('timezone_hour', …)`).
+//   - collation: an identifier `collate` or `default_collation`, or one CONTAINING
+//     `collate` called with `(` (`icu_collate_de(x)`); either word in a literal.
+//   - null order: an identifier or literal word `default_null_order`, `null_order` or
+//     `default_order`.
+//
+// A bare identifier that is neither called nor set is a column in DuckDB's grammar
+// (`timezone` is not a keyword on either pin), so `GROUP BY timezone` passes. Adjacent
+// string literals are joined first (DuckDB joins `'Time'\n'Zone'`). The one literal
+// NOT scanned is a map subscript key — `tags['timezone']`: identifier, `[`, literal,
+// `]` — which is always data, never a setting name; a function inside the subscript
+// (`tags[current_setting('timezone')]`) is still scanned.
+func tokenSettingGuard(toks []token) settingGuard {
+	isPunct := func(i int, c byte) bool {
+		return i >= 0 && i < len(toks) && toks[i].kind == tokPunct && toks[i].punct == c
+	}
+	isIdent := func(i int) bool { return i >= 0 && i < len(toks) && toks[i].kind == tokIdent }
+	last := func(id string) string { return id[strings.LastIndexByte(id, '.')+1:] }
+	first := func(id string) string {
+		if j := strings.IndexByte(id, '.'); j >= 0 {
+			return id[:j]
+		}
+		return id
+	}
+	// The scanned literals, adjacent ones joined, map-subscript keys left out.
+	var lits []string
+	for i := 0; i < len(toks); i++ {
+		if toks[i].kind != tokStr {
+			continue
+		}
+		if isPunct(i-1, '[') && isIdent(i-2) && isPunct(i+1, ']') {
+			continue
+		}
+		joined := toks[i].str
+		for i+1 < len(toks) && toks[i+1].kind == tokStr {
+			i++
+			joined += toks[i].str
+		}
+		lits = append(lits, strings.ToLower(joined))
+	}
+
+	for i, t := range toks {
+		if t.kind != tokIdent {
+			continue
+		}
+		fn := last(t.lower)
+		called := isPunct(i+1, '(')
+		if called && strings.Contains(fn, "timezone") {
+			return guardTZ
+		}
+		if fn == "extract" && called && isIdent(i+2) && strings.HasPrefix(first(toks[i+2].lower), "timezone") {
+			return guardTZ
+		}
+		if fn == "time" && isIdent(i+1) && first(toks[i+1].lower) == "zone" {
+			return guardTZ
+		}
+		if fn == "timezone" && settingVerbBefore(toks, i) {
+			return guardTZ
+		}
+	}
+	for _, l := range lits {
+		ws := literalWords(l)
+		for k, w := range ws {
+			if strings.HasPrefix(w.text, "timezone") {
+				return guardTZ
+			}
+			if w.text == "time" && k+1 < len(ws) && ws[k+1].text == "zone" && ws[k+1].afterSpaceOnly {
+				return guardTZ
+			}
+		}
+	}
+
+	for i, t := range toks {
+		if t.kind != tokIdent {
+			continue
+		}
+		fn := last(t.lower)
+		if fn == "collate" || fn == "default_collation" || (isPunct(i+1, '(') && strings.Contains(fn, "collate")) {
+			return guardCollation
+		}
+	}
+	for _, l := range lits {
+		for _, w := range literalWords(l) {
+			if w.text == "collate" || w.text == "default_collation" {
+				return guardCollation
+			}
+		}
+	}
+
+	nullOrder := func(w string) bool {
+		for _, t := range nullOrderTokens {
+			if w == t {
+				return true
+			}
+		}
+		return false
+	}
+	for _, t := range toks {
+		if t.kind == tokIdent && nullOrder(last(t.lower)) {
+			return guardNullOrder
+		}
+	}
+	for _, l := range lits {
+		for _, w := range literalWords(l) {
+			if nullOrder(w.text) {
+				return guardNullOrder
+			}
+		}
+	}
+	return guardNone
+}
+
+// settingVerbBefore: the identifier at i is the target of SET / RESET / PRAGMA,
+// optionally after SESSION / LOCAL / GLOBAL.
+func settingVerbBefore(toks []token, i int) bool {
+	verb := func(j int) bool {
+		if j < 0 || toks[j].kind != tokIdent {
+			return false
+		}
+		switch toks[j].lower {
+		case "set", "reset", "pragma":
+			return true
+		}
+		return false
+	}
+	if verb(i - 1) {
+		return true
+	}
+	if i-1 >= 0 && toks[i-1].kind == tokIdent {
+		switch toks[i-1].lower {
+		case "session", "local", "global":
+			return verb(i - 2)
+		}
+	}
+	return false
+}
+
+// literalWord is one `[a-z0-9_]+` run of a lowercased literal; afterSpaceOnly says
+// the bytes since the previous word were all whitespace (DuckDB's `time zone` spelling).
+type literalWord struct {
+	text           string
+	afterSpaceOnly bool
+}
+
+func literalWords(l string) []literalWord {
+	var out []literalWord
+	isWord := func(c byte) bool {
+		return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+	}
+	spaceOnly := false
+	for i := 0; i < len(l); {
+		if !isWord(l[i]) {
+			if l[i] != ' ' && l[i] != '\t' && l[i] != '\n' && l[i] != '\r' && l[i] != '\f' && l[i] != '\v' {
+				spaceOnly = false
+			}
+			i++
+			continue
+		}
+		j := i
+		for j < len(l) && isWord(l[j]) {
+			j++
+		}
+		out = append(out, literalWord{text: l[i:j], afterSpaceOnly: spaceOnly && len(out) > 0})
+		spaceOnly = true
+		i = j
+	}
+	return out
+}
+
 // matchResult is what eligibleShape resolves a recognized query into. `unit` is
 // set only for the date_trunc agg; `col` only for the scalar column aggregates
 // (min/max/count(col)). measurement is the bare FROM token as written.
@@ -185,32 +446,20 @@ type matchResult struct {
 // "not one of our shapes" — decline silently, the overwhelmingly common path, so
 // it must be cheap (a lowercased Contains guard + one tokenize pass).
 func eligibleShape(sql string) (matchResult, bool) {
-	// Cheap TZ-injection guard first — a lowercased Contains, before tokenizing.
-	// Correctness gate (M3): never let a non-UTC session reach the UTC fast path.
-	// This matters for min/max(time) too — a non-UTC session renders timestamps
-	// differently, so the scalar timestamp shapes inherit the exclusion.
-	low := strings.ToLower(sql)
-	for _, t := range tzInjectionTokens {
-		if strings.Contains(low, t) {
-			return matchResult{}, false
-		}
+	// Session-setting guards first (M3 tz, 2b-4 collation, null order): correctness
+	// gates — never let a non-UTC, non-BINARY or reordered-NULLs query reach arcx. A
+	// non-UTC session renders timestamps differently, so the scalar timestamp shapes
+	// inherit the exclusion. Token-level since rt-2 (see sessionSettingGuard).
+	if sessionSettingGuard(sql) != guardNone {
+		return matchResult{}, false
 	}
-	// Collation guard (2b-4): arcx's byte-wise string comparison equals DuckDB only under
-	// the default BINARY collation. Any in-query collation mention makes string ordering
-	// potentially non-BINARY and thus ineligible.
-	for _, t := range collationTokens {
-		if strings.Contains(low, t) {
-			return matchResult{}, false
-		}
-	}
-	// Null-order guard: arcx's fixed NULLS_LAST footer-agg output diverges from DuckDB
-	// under an in-query `SET default_null_order = 'nulls_first'`.
-	for _, t := range nullOrderTokens {
-		if strings.Contains(low, t) {
-			return matchResult{}, false
-		}
-	}
+	return matchShape(sql)
+}
 
+// matchShape is eligibleShape without the session-setting guards: the shape matchers
+// alone. rt-2's structural test calls it directly, to prove that the tz and collation
+// functions the guards catch are also outside every matcher's allow-list.
+func matchShape(sql string) (matchResult, bool) {
 	toks, ok := tokenize(sql)
 	if !ok {
 		return matchResult{}, false
