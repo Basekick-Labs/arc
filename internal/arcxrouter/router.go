@@ -1176,10 +1176,7 @@ func (h Deps) runShadow(ctx context.Context, d Decision, engineSQL string) {
 			h.Metrics.ArcxShadowDeclined(d.Shape)
 			return
 		}
-		// Real engine error — alarm.
-		h.Logger.Error().Err(err).Str("shape", d.Shape).Str("sql", sqlutil.ForLog(engineSQL)).
-			Msg("arcx shadow: engine ERROR")
-		h.Metrics.ArcxShadowError(d.Shape)
+		h.shadowEngineError(ctx, d, engineSQL, err, "arcx shadow: engine ERROR")
 		return
 	}
 	rec, err := drainReaderToRecord(reader, shadowRowCap(len(reader.Schema().Fields())))
@@ -1210,9 +1207,7 @@ func (h Deps) runShadow(ctx context.Context, d Decision, engineSQL string) {
 		return
 	}
 	if err != nil {
-		h.Logger.Error().Err(err).Str("shape", d.Shape).Str("sql", sqlutil.ForLog(engineSQL)).
-			Msg("arcx shadow: stream drain ERROR")
-		h.Metrics.ArcxShadowError(d.Shape)
+		h.shadowEngineError(ctx, d, engineSQL, err, "arcx shadow: stream drain ERROR")
 		return
 	}
 	arcxMicros := time.Since(arcxStart).Microseconds()
@@ -1224,6 +1219,11 @@ func (h Deps) runShadow(ctx context.Context, d Decision, engineSQL string) {
 	oracleMicros := time.Since(oracleStart).Microseconds()
 	if err != nil {
 		// The oracle itself failed — can't compare. Log, don't alarm arcx for it.
+		// arcX ex-1: this is also where a known oracle divergence lands. `//` and `%`
+		// by zero are NULL on DuckDB 1.5.6 (Arc's oracle) and in arcx, but RAISE on
+		// DuckDB 2.0 by default; under a 2.0 oracle arcx's NULLs would meet a DuckDB
+		// error here — an oracle_error, never the mismatch alarm (the engine's
+		// tech-lead policy, answer over error: plan docs/2026-12-25-expressions.md).
 		h.Logger.Warn().Err(err).Str("shape", d.Shape).Msg("arcx shadow: oracle query failed; skipping compare")
 		h.Metrics.ArcxShadowOracleError(d.Shape)
 		return
@@ -1300,6 +1300,49 @@ func (h Deps) runShadow(ctx context.Context, d Decision, engineSQL string) {
 		return
 	}
 	h.Metrics.ArcxShadowMatch(d.Shape)
+}
+
+// errorAgreeTimeout bounds the DuckDB re-run that decides whether an arcx error is
+// one DuckDB raises too (the shadow context has no deadline).
+const errorAgreeTimeout = 60 * time.Second
+
+// shadowEngineError files a shadow run whose ENGINE failed (not a decline). An error
+// is a legitimate answer when DuckDB raises one for the same query: arcX ex-1 raises
+// a typed overflow error exactly where DuckDB does ("Overflow in addition of INT16"
+// for `SMALLINT + 1` at 32767; `MIN // -1`), and an integer sum past BIGINT errors on
+// both sides of Arc's int64 contract (hs-1). So run the user's query on DuckDB:
+// if it errors too, the two agree and the run is filed as oracle_error (it compared
+// nothing, and says nothing against arcx); if DuckDB answers — or the re-run could
+// not finish — the arcx error stands and alarms as before. Messages are not compared:
+// the two engines word the same error differently, and DuckDB's can quote values.
+func (h Deps) shadowEngineError(ctx context.Context, d Decision, engineSQL string, engineErr error, msg string) {
+	if h.DB != nil && h.ConvertedSQL != "" && h.oracleErrors(ctx) {
+		h.Logger.Warn().Err(engineErr).Str("shape", d.Shape).
+			Msg("arcx shadow: arcx and DuckDB both raised an error for this query (agreement; DuckDB's message withheld)")
+		h.Metrics.ArcxShadowOracleError(d.Shape)
+		return
+	}
+	h.Logger.Error().Err(engineErr).Str("shape", d.Shape).Str("sql", sqlutil.ForLog(engineSQL)).Msg(msg)
+	h.Metrics.ArcxShadowError(d.Shape)
+}
+
+// oracleErrors runs the user's query on DuckDB to completion and reports whether
+// DuckDB itself raised an error. An error can surface at QueryContext or only while
+// rows stream (an overflow in a later chunk), so the result is drained. A timeout or
+// cancellation is not DuckDB raising: false, so the arcx error alarms.
+func (h Deps) oracleErrors(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(ctx, errorAgreeTimeout)
+	defer cancel()
+	rows, err := h.DB.QueryContext(ctx, h.ConvertedSQL)
+	if err == nil {
+		for rows.Next() {
+		}
+		err = rows.Err()
+		if cerr := rows.Close(); err == nil {
+			err = cerr
+		}
+	}
+	return err != nil && ctx.Err() == nil
 }
 
 // columnNameDiff compares DuckDB's result column names with arcx's ("" = same;
