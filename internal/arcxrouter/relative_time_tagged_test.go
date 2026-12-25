@@ -5,12 +5,15 @@ package arcxrouter
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/apache/arrow-go/v18/arrow"
 
 	"github.com/basekick-labs/arc/internal/arcxengine"
 	"github.com/basekick-labs/arc/internal/metrics"
@@ -265,5 +268,90 @@ func TestRelativeTimeNeedsAPin(t *testing.T) {
 	sort.Strings(lits)
 	if lits[0] != "2026-03-31T09:30:00.123456Z" {
 		t.Fatalf("literal %q", lits)
+	}
+}
+
+// rtRun takes q through Decide → planEngine → the engine and returns the
+// decision (with its membership base), the deps carrying q's ConvertedSQL,
+// and arcx's result.
+func rtRun(t *testing.T, f rtFixture, q string) (Decision, Deps, enginePlan, arrow.Record) {
+	t.Helper()
+	deps := f.deps
+	deps.ConvertedSQL = f.converted(q)
+	d := Decide(q, "prod", deps)
+	if !d.Eligible || len(d.NowLits) == 0 {
+		t.Fatalf("%s: not routed (literals %q)", q, d.NowLits)
+	}
+	plan, ok := deps.planEngine(context.Background(), d)
+	if !ok {
+		t.Fatalf("%s: planEngine declined", q)
+	}
+	d.memberSQL = memberSQLFor(d, plan)
+	reader, err := arcxengine.QueryStream(plan.sql, d.Ctx)
+	if err != nil {
+		t.Fatalf("%s: engine (%v)\n%s", q, err, plan.sql)
+	}
+	rec, err := drainReaderToRecord(reader, ShadowMaxRows)
+	reader.Release()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d, deps, plan, rec
+}
+
+// The other two ConvertedSQL oracle sites with a now() bound: the scan tie
+// re-run (verifyScanTie) and the gl-1 membership check, each on the pinned
+// oracle. Unpinned, DuckDB's now() is months after every row and both fail.
+func TestRelativeTimeTieAndMembershipOracles(t *testing.T) {
+	f := newRTFixture(t)
+	ctx := context.Background()
+	q := "SELECT host, time FROM cpu WHERE time >= now() - INTERVAL '30 days' ORDER BY host LIMIT 3"
+	d, deps, _, rec := rtRun(t, f, q)
+	if rec.NumRows() != 3 {
+		t.Fatalf("%s: %d rows", q, rec.NumRows())
+	}
+	if v, err := deps.verifyScanTie(ctx, d, rec); err != nil || !strings.HasPrefix(v, "tiediff:") {
+		t.Errorf("%s: tie re-run %q, %v; want a verified tiediff", q, v, err)
+	}
+	if v, err := deps.compareToOracle(ctx, d, rec); err != nil || (v != "" && !strings.HasPrefix(v, "tiediff:")) {
+		t.Errorf("%s: compare %q, %v", q, v, err)
+	}
+	rec.Release()
+
+	q = "SELECT host, count(*) FROM cpu WHERE time >= now() - INTERVAL '30 days' GROUP BY host LIMIT 1"
+	d, deps, _, rec = rtRun(t, f, q)
+	if !isUnorderedLimit(d) || d.memberSQL == "" {
+		t.Fatalf("%s: not the membership check", q)
+	}
+	if v, err := deps.compareToOracle(ctx, d, rec); err != nil || v != "" {
+		t.Errorf("%s: membership %q, %v", q, v, err)
+	}
+	rec.Release()
+}
+
+// The error-agreement re-run reads the pinned oracle too, and a pin that does
+// not cover exactly the router's operands is never agreement: the arcx error
+// alarms.
+func TestRelativeTimeErrorAgreementNeedsThePin(t *testing.T) {
+	f := newRTFixture(t)
+	ctx := context.Background()
+	q := "SELECT time, host FROM cpu WHERE time > now() - INTERVAL '1 hour'"
+	d, deps, plan, rec := rtRun(t, f, q)
+	rec.Release()
+	// DuckDB raises an Invalid Input Error on the oracle, the class arcx "raised".
+	raising := strings.Replace(f.converted(q), "WHERE ", "WHERE error('boom') IS NULL AND ", 1)
+	engineErr := errors.New("arcx: Invalid Input Error: boom")
+	for _, c := range []struct{ oracle, want string }{
+		{raising, metrics.ShadowErrorAgree},
+		{raising + " AND current_timestamp > TIMESTAMPTZ '2000-01-01 00:00:00+00'", metrics.ShadowError},
+	} {
+		rec := &shadowRecorder{}
+		sd := deps
+		sd.Metrics = rec
+		sd.ConvertedSQL = c.oracle
+		sd.shadowEngineError(ctx, d, plan.sql, engineErr, "arcx shadow: engine ERROR")
+		if len(rec.got) != 1 || rec.got[0] != c.want {
+			t.Errorf("oracle %s: outcomes %v, want [%s]", c.oracle, rec.got, c.want)
+		}
 	}
 }
