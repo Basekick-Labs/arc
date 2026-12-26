@@ -1478,6 +1478,9 @@ func (m *Metrics) Snapshot() map[string]interface{} {
 		// shadow mode). `error` is the serve alarm; `declined` and `file_removed`
 		// are DuckDB answering in arcx's place.
 		"arcx_serve": m.arcxServeSnapshot(),
+		// Why the engine declined, per mode (ur-1): each row sums to that mode's
+		// `declined` above. `unknown` is an engine too old to say.
+		"arcx_decline": m.arcxDeclineSnapshot(),
 		// Planning outcomes per request (Run/RunArrow): `planned`, or why the router
 		// refused (the engine's files could differ from DuckDB's read). Distinct from
 		// the engine `declined` cells above, which count after planning.
