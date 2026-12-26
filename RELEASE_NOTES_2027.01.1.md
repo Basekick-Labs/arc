@@ -68,8 +68,6 @@ Arc rewrites `date_trunc('hour', time)` (and `time_bucket`) into epoch arithmeti
 
 **Metrics:** the census (`arcx_shape_census`) counts these queries as `group_by` (or `having`) instead of `eligible`.
 
-## New: arcx declines carry a reason class; new metric `arcx_decline{mode,class}` ([#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR))
-
 ## New: arcx declines carry a reason class, counted in a new `arcx_decline` metrics table ([#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR))
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds report the new table as all zeros.
