@@ -61,6 +61,27 @@ A Grafana server whose clock is not UTC sends its `$__timeFilter` bounds with a 
 
 **arcx.** The arcx engine now answers offset literals (arcX rt-1b): a `TIMESTAMPTZ` column applies the offset, a naive one drops it, and a text column compares the spelling as text, as DuckDB does on both 1.5.6 and 2.0. The router already sent these queries; until now the engine declined them (class `type` in `arcx_decline`) and DuckDB answered. These were the only Grafana panels the router planned and the engine declined in the live Grafana run. No router change: offset literals go to arcx on every path that takes a `Z` literal. Explicit casts (`'…'::timestamp`, `TIMESTAMP '…'`) and spellings outside the list above stay on DuckDB.
 
+## New: Grafana template variables (`SELECT DISTINCT`) reach arcx ([#2140](https://github.com/Basekick-Labs/arc/pull/2140))
+
+**Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
+
+A Grafana dashboard variable fills its dropdown with the builder's tag-value lookup, `SELECT DISTINCT "host" AS "value" FROM "cpu" WHERE $__timeFilter(time) AND "region" = 'eu' ORDER BY 1 LIMIT 101`, each time the dashboard loads or refreshes. The router never sent `SELECT DISTINCT` to arcx, so these lookups ran on DuckDB (arcX dt-1).
+
+- **The change:** `SELECT DISTINCT` over one to four columns goes to arcx. The columns may be bare, double-quoted or renamed (`"host" AS "value"`). The query may carry any `WHERE` the router already reads (including `$__timeFilter`, `now()` bounds and offset literals), an `ORDER BY` over the selected columns by position, name or new name, and `LIMIT` and `OFFSET`. A `GROUP BY` with no aggregate over the same columns (`SELECT host, region FROM cpu GROUP BY 1, 2`) asks the same question and goes too. arcx answers both as one grouped query with no aggregate.
+  - **A new name may be another column's name.** The builder's `"host" AS "value"` on a measurement that has a `value` field filters on the field in `WHERE` and sorts by the renamed `host` in `ORDER BY`, as DuckDB does. The result column is `value`, with `host`'s type.
+  - `NULL` is one value and `''` another. A file without the column contributes `NULL`, as with every arcx read.
+- **Still on DuckDB:**
+  - `DISTINCT ON`, `DISTINCT *`, `DISTINCT` with an aggregate, and `DISTINCT` beside `GROUP BY` or `HAVING`;
+  - `ORDER BY` a column that is not selected, or an expression;
+  - a time bucket, a computed or constant column, or a map value as a column, under `DISTINCT` or in a `GROUP BY` with no aggregate;
+  - a fifth column;
+  - a `GROUP BY` with no aggregate that names a renamed column by its new name (`SELECT host AS h FROM cpu GROUP BY h`), or that has a `HAVING`;
+  - **key types arcx does not group on.** arcx groups on text, `SMALLINT`, `INTEGER`, `BIGINT` and `USMALLINT` columns: Arc's tags are text and its integer fields `BIGINT`. It declines every other key type, here as in grouped queries with an aggregate: the time column and any other timestamp, `DATE`, `DOUBLE`, `FLOAT`, `BOOLEAN`, `TINYINT`, `UTINYINT`, `UINTEGER`, `UBIGINT`, `HUGEINT`, `DECIMAL` and `BLOB`, and a column whose type differs between files (`INTEGER` in one, `BIGINT` in another). The router sends these queries, arcx declines them and DuckDB answers; `arcx_serve` counts them as `declined`, not `error`.
+- **Row order:** when `ORDER BY` names every selected column, the order is fully defined, and arcx and DuckDB return the same rows in the same order. When it names only some, arcx orders rows that tie by the remaining columns in select order, ascending, `NULL`s last; DuckDB leaves that order unspecified. When a `LIMIT` cuts through tied rows, shadow mode re-runs DuckDB with arcx's tie order and requires the same rows. A `LIMIT` with no `ORDER BY` returns arcx's choice of rows. Shadow mode then checks that arcx returns as many rows as DuckDB, none twice, and each of them a row of DuckDB's full answer.
+- **Speed:** `SELECT DISTINCT` costs exactly what the equivalent `count(*) … GROUP BY` costs, a query arcx already serves. Without a `WHERE`, at 300 hosts, arcx and DuckDB both take about 3 ms. The builder's lookup is slower on arcx: at 300 hosts over 8 million rows, arcx takes 17 ms of engine time where DuckDB takes 9 ms (1.9× with all threads, 1.4× on one thread). The whole gap is evaluating the `WHERE` (the time range and the tag filter), not finding the distinct values; the fix is tracked as pe-1. Over a column with a million distinct values arcx is 2 to 3 times slower (66 ms against 21 ms), as for any grouped query over such a column; that is tracked separately (hg-1).
+
+**Metrics:** the census (`arcx_shape_census`) counts these queries as `eligible`. Before, `SELECT DISTINCT` was counted as `distinct` and a `GROUP BY` without an aggregate as `group_by`. `DISTINCT ON` and the other forms above are still counted as `distinct`.
+
 ## New: Grafana multi-series panels (a time bucket and two to four tags) reach arcx ([#2139](https://github.com/Basekick-Labs/arc/pull/2139))
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
@@ -231,10 +252,11 @@ grafana-arc-datasource's visual query builder, the default for new panels, doubl
   - grouped by one tag, or two tags without a time bucket (a time bucket with two to four tags reaches arcx too, with the multi-series entry above);
   - `count(*) AS "count"`;
   - tag filters: `=`, `!=`, `IN`, `IS NULL`, `NOT LIKE … OR IS NULL`, numeric comparisons;
-  - measurements with a hyphen in their name.
+  - measurements with a hyphen in their name;
+  - the tag-value lookup of a dashboard variable (`SELECT DISTINCT`), with the template-variable entry above.
 - **Still on DuckDB:**
   - **Names that need their quotes:** an alias with a space (`AS "CPU idle"`), and field names with a hyphen, a dot or non-ASCII letters (`"disk-free"`, `"cpu.idle"`). The arcx engine has no quoted names yet (qi-2).
-  - `SELECT DISTINCT` (the builder's tag-value lookup), the spread (`max - min`) and percentile aggregates, `regexp_matches` and `coalesce(… NOT IN …)` filters.
+  - the spread (`max - min`) and percentile aggregates, `regexp_matches` and `coalesce(… NOT IN …)` filters.
   - **A Grafana server in a time zone other than UTC.** Its `timezone(…)` buckets stay on DuckDB. Its offset literals (`'2024-01-01T01:00:00+01:00'`) are routed, but arcx declines them until rt-1b, so DuckDB answers. This counts as a decline, not an error.
   - **Older data whose files spell a column in two cases** (`host` in one, `Host` in another). arcx declines scans, aggregates and time-filtered counts over them and answers unfiltered counts; this is unchanged, and Arc's ingest has refused such names for some time.
 

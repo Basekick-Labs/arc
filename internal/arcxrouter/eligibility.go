@@ -41,7 +41,9 @@ const (
 	// Phase 3 agg-1 ungrouped aggregation: SELECT <agg list> FROM m [WHERE ...].
 	ShapeScanAgg = "scan_agg"
 	// Phase 3 agg-2b onward: the grouped class (see matchGroupedAgg for what it
-	// admits today — up to four tag keys or a bucket, WHERE, HAVING, top-N).
+	// admits today — up to four tag keys and/or a bucket, WHERE, HAVING, top-N; and
+	// since dt-1 the keys-only form, SELECT DISTINCT or a GROUP BY without an
+	// aggregate).
 	ShapeScanAggGrouped = "scan_agg_grouped"
 )
 

@@ -188,7 +188,7 @@ func TestGroupedAggDeclines(t *testing.T) {
 		// Outside the routed subclass: forms the router does not admit.
 		"SELECT host, sum(a * b) FROM cpu GROUP BY host",      // expression arg
 		"SELECT host, sum(DISTINCT x) FROM cpu GROUP BY host", // DISTINCT (cd-1 is count only)
-		"SELECT host FROM cpu GROUP BY host",                  // no count
+		"SELECT time FROM cpu GROUP BY time + 1",              // key not projected (dt-1 keys-only otherwise routes)
 		"SELECT count(*) FROM cpu GROUP BY host",              // key not projected
 		"SELECT host, count(*) FROM cpu GROUP BY region",      // wrong key
 		"SELECT host, count(*) FROM cpu GROUP BY 2",           // position at count

@@ -1240,10 +1240,12 @@ func matchScanAgg(toks []token) (items, aliases []string, whereText string, meas
 // multi-tag shapes it added are a measured 1.5–1.75× loss, tracked as perf work:
 //
 //	select {<agg>|<key>} [, ...]* from <measurement> [where <tree>] group by {<key> | <pos>}
+//	select distinct <key> [, ...]* from <measurement> [where <tree>]   (dt-1)
 //
-// Up to maxTagKeys bare key columns (mk-1; one until then), ≥1 aggregate from
+// Up to maxTagKeys bare key columns (mk-1; one until then), aggregates from
 // agg-1's set (`count(*)` or `count|sum|min|max|avg(<bare col>)`) and its later
-// widenings, any item order, an optional WHERE
+// widenings — none at all in dt-1's keys-only form (SELECT DISTINCT, or a GROUP
+// BY without an aggregate, over bare or aliased column keys) — any item order, an optional WHERE
 // through the same `reserializeWhere` boolean-tree surface the scan/agg shapes
 // use (injection-proof: emitted text is rebuilt from validated tokens, never
 // sliced from the source). Items are re-serialized from validated tokens (fn
@@ -1264,6 +1266,21 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 		return groupedMatch{}, false
 	}
 	fail := func() (groupedMatch, bool) { return groupedMatch{}, false }
+	// dt-1: `SELECT DISTINCT <keys>` is the keys-only grouped query (DuckDB gives
+	// the same set as a GROUP BY over every key), lowered to the builder's
+	// positional GROUP BY. Only the token right after SELECT: `IS DISTINCT FROM`
+	// is a predicate and `count(DISTINCT …)` an aggregate. A quoted "distinct" is
+	// a column (peekIdentLower sees bare identifiers only). DISTINCT ON keeps one
+	// row per key with its pick of the rest, which both pins make differently; the
+	// item loop would refuse `on (` too, so this is the explicit statement of it.
+	distinct := false
+	if c.peekIdentLower() == "distinct" {
+		c.next()
+		if c.peekIdentLower() == "on" {
+			return fail()
+		}
+		distinct = true
+	}
 	var items []string
 	var bucketText, whereText, meas string
 	// mk-1: the bare TAG keys, in select order, and their select-list indices.
@@ -1593,9 +1610,10 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 		}
 		break
 	}
-	// At least one key of either kind; at least one aggregate is checked after the
-	// HAVING (res-3b: `SELECT host … GROUP BY host HAVING count(*) > 100` carries
-	// its only aggregate there).
+	// At least one key of either kind. An aggregate is optional: with none in the
+	// select list the HAVING may carry it (res-3b: `SELECT host … GROUP BY host
+	// HAVING count(*) > 100`), or there is none at all (dt-1's keys-only form,
+	// scoped after the HAVING).
 	// The grouped item cap (maxGroupedItems): narrower than the engine's 128.
 	if len(items) > maxGroupedItems || (bucketItem < 0 && len(tagItems) == 0 && len(exprItems) == 0) {
 		return fail()
@@ -1624,6 +1642,13 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 	if nKeys > maxGroupKeys {
 		return fail()
 	}
+	// dt-1 v1: DISTINCT over bare or aliased column keys only. Its select list is
+	// keys by definition, so an aggregate (`DISTINCT count(*)`, a DuckDB Binder
+	// Error the engine reproduces) is not routed; a bucket or a computed key has
+	// no differential without an aggregate.
+	if distinct && (nAggs > 0 || bucketItem >= 0 || countColKeys(exprKeys) != len(exprKeys)) {
+		return fail()
+	}
 	if !c.ident("from") {
 		return fail()
 	}
@@ -1637,7 +1662,9 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 	// this matcher cannot succeed, so fail before paying for the WHERE twice — the
 	// common declining path (mk-1 lens 4: the one-tag cap used to stop 2–4 column
 	// scans at their second column, before the WHERE).
-	if !hasGroupBy(c.toks[c.i:]) {
+	// DISTINCT is the other way round: its GROUP BY is implied, and one written
+	// beside it groups first and de-duplicates after (a different query).
+	if hasGroupBy(c.toks[c.i:]) == distinct {
 		return fail()
 	}
 
@@ -1657,7 +1684,7 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 		}
 		whereText = wt
 	}
-	if !c.ident("group") || !c.ident("by") {
+	if !distinct && (!c.ident("group") || !c.ident("by")) {
 		return fail()
 	}
 	// Key references are ASYMMETRIC (oracle-probed at agg-3b): in GROUP BY,
@@ -1737,36 +1764,48 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 	}
 	// GROUP BY: a comma-list of key refs covering EVERY key exactly once
 	// (agg-3c: bucket + tag panels say `GROUP BY 1, 2` or `GROUP BY 1, host`).
-	seen := map[int]bool{}
-	for {
-		var ki int
-		if atExprRef() {
-			ki = exprRef()
-		} else {
-			kt, tok := c.next()
-			if !tok {
+	// DISTINCT has none: every key is grouped, which the builder emits.
+	// groupedByAlias: a key named by its alias (dt-1, below).
+	groupedByAlias := false
+	if !distinct {
+		seen := map[int]bool{}
+		for {
+			var ki int
+			if atExprRef() {
+				ki = exprRef()
+			} else {
+				kt, tok := c.next()
+				if !tok {
+					return fail()
+				}
+				ki = groupRef(kt)
+				if ki >= 0 && isNameTok(kt) && isExprKey(ki) && !strings.EqualFold(kt.orig, items[ki]) {
+					groupedByAlias = true
+				}
+			}
+			if ki < 0 || seen[ki] {
 				return fail()
 			}
-			ki = groupRef(kt)
+			seen[ki] = true
+			if c.i < len(c.toks) && c.toks[c.i].kind == tokPunct && c.toks[c.i].punct == ',' {
+				c.i++
+				continue
+			}
+			break
 		}
-		if ki < 0 || seen[ki] {
-			return fail()
+		if len(seen) != nKeys {
+			return fail() // every projected key must be grouped exactly once
 		}
-		seen[ki] = true
-		if c.i < len(c.toks) && c.toks[c.i].kind == tokPunct && c.toks[c.i].punct == ',' {
-			c.i++
-			continue
-		}
-		break
-	}
-	if len(seen) != nKeys {
-		return fail() // every projected key must be grouped exactly once
 	}
 	// Optional `HAVING <tree>` (agg-5a) — clause order is GROUP BY, HAVING,
 	// ORDER BY. Re-serialized from validated parts; the grammar is the engine's,
-	// so a shape accepted here cannot be one the engine declines.
+	// so a shape accepted here cannot be one the engine declines. Never beside
+	// DISTINCT (the engine raises DuckDB's Binder Error or declines).
 	havingText, havingUnstable := "", ""
 	if c.peekIdentLower() == "having" {
+		if distinct {
+			return fail()
+		}
 		c.next()
 		// res-3: aggregate aliases resolve in HAVING; the alias slice is padded to
 		// the item count here (it is otherwise padded after ORDER BY below).
@@ -1792,8 +1831,17 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 	if tagGated && len(tagKeys) > 0 {
 		return fail()
 	}
-	if nAggs == 0 && m.havingHidden == 0 {
-		return fail() // a grouped select with no aggregate anywhere (bare DISTINCT)
+	// dt-1: no aggregate anywhere is the keys-only form (DISTINCT, or a GROUP BY
+	// that lists every key). v1 is bare or aliased column keys and no HAVING: the
+	// engine declines a bucket or computed key without an aggregate, and a HAVING
+	// without one has no differential. A key named by its alias in GROUP BY is
+	// refused: DuckDB binds a bare name there to the COLUMN when one exists (a
+	// Binder Error the engine raises only when it sees the name), and the builder
+	// emits positions. The aggregate form keeps it: there the engine declines any
+	// key alias that shadows a column.
+	if nAggs == 0 && m.havingHidden == 0 &&
+		(havingText != "" || bucketItem >= 0 || countColKeys(exprKeys) != len(exprKeys) || groupedByAlias) {
+		return fail()
 	}
 
 	// Optional `ORDER BY <ref> [ASC|DESC] [NULLS FIRST|LAST] (, <ref>){0,3}

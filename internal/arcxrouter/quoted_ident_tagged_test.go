@@ -459,7 +459,8 @@ func TestQuotedCensus(t *testing.T) {
 		{`SELECT "a b" FROM cpu`, "unlexable"},
 		{`SELECT "disk-free" FROM cpu`, "unlexable"},
 		{`SELECT "host", count(*) FROM cpu GROUP BY 1 ORDER BY 2 DESC "nulls" "last"`, "group_by"},
-		{`SELECT DISTINCT "host" AS "value" FROM "cpu" ORDER BY 1 LIMIT 101`, "distinct"},
+		{`SELECT DISTINCT "host" AS "value" FROM "cpu" ORDER BY 1 LIMIT 101`, "eligible"},
+		{`SELECT DISTINCT ON ("host") "host" AS "value" FROM "cpu" ORDER BY 1 LIMIT 101`, "distinct"},
 		{`SELECT count(*) FROM "rocket-01"`, "eligible"},
 	} {
 		if got, _ := CensusClassify(c.q, "prod"); got != c.want {

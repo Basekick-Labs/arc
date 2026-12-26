@@ -121,7 +121,10 @@ func TestCountDistinctDecline(t *testing.T) {
 		"SELECT sum(DISTINCT a) FROM t",
 		"SELECT avg(DISTINCT a) FROM t",
 		"SELECT approx_count_distinct(a) FROM t",
-		"SELECT DISTINCT host FROM t",
+		// SELECT DISTINCT routes since dt-1 (select_distinct_test.go); not with a
+		// DISTINCT count in it.
+		"SELECT DISTINCT count(DISTINCT host) FROM t",
+		"SELECT DISTINCT host, count(DISTINCT id) FROM t GROUP BY host",
 		// Grouped: a map-subscript argument is not routed grouped.
 		"SELECT host, count(DISTINCT tags['k']) FROM t GROUP BY host",
 		// A DISTINCT count that is not a select item cannot be an ORDER BY target.

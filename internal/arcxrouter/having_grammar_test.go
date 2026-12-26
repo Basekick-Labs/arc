@@ -66,8 +66,8 @@ func TestHavingGrammarRecognized(t *testing.T) {
 func TestHavingGrammarDecline(t *testing.T) {
 	const b = "SELECT date_trunc('hour', time) AS t, "
 	for _, sql := range []string{
-		// No aggregate anywhere (bare DISTINCT).
-		"SELECT host FROM cpu GROUP BY host",
+		// No aggregate anywhere: the keys-only form routes since dt-1, but not with a
+		// HAVING (no differential).
 		"SELECT host FROM cpu GROUP BY host HAVING host = 'a'",
 		// Grouped mode is never routed, hidden or not.
 		b + "count(*) FROM cpu GROUP BY 1 HAVING mode(code) > 1",

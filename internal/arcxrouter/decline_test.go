@@ -27,7 +27,9 @@ func TestCensusClassifySeparatesShapes(t *testing.T) {
 		{"SELECT host, row_number() OVER (ORDER BY value) FROM cpu", "window"},
 		// (hidden HAVING aggregates route since res-3b, `+ - * /` since res-3c; `//` declines)
 		{"SELECT host FROM cpu GROUP BY host HAVING count(host) // 2 > 1", "having"},
-		{"SELECT DISTINCT host FROM cpu", "distinct"},
+		// SELECT DISTINCT over tag keys routes since dt-1; beside a bucket it does not.
+		{"SELECT DISTINCT date_trunc('hour', time) AS t, host FROM cpu", "distinct"},
+		{"SELECT DISTINCT ON (host) host, v FROM cpu", "distinct"},
 		{"SELECT host FROM cpu LIMIT 10 OFFSET 5", "offset"},
 		// A bare `*` routes since sel-1; `*` beside a column still declines here.
 		{"SELECT *, host FROM cpu", "star_projection"},
