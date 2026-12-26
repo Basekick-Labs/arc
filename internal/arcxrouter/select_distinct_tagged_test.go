@@ -121,7 +121,7 @@ func keyCells(rec arrow.Record) (hasNull, hasEmpty bool) {
 func TestSelectDistinctEndToEnd(t *testing.T) {
 	f := newDTFixture(t)
 	ctx := context.Background()
-	members, memberNull, memberEmpty := 0, false, false
+	members, memberNull, memberEmpty, verifiedTies := 0, false, false, 0
 	for _, q := range dtRouted {
 		d, deps, rec := f.run(t, q)
 		if rec.NumRows() == 0 {
@@ -144,9 +144,15 @@ func TestSelectDistinctEndToEnd(t *testing.T) {
 		if diff != "" && !strings.HasPrefix(diff, "tiediff:") {
 			t.Errorf("%s: shadow %q", q, diff)
 		}
-		if strings.HasPrefix(diff, "tiediff:") && orderCoversKeys(d) {
-			t.Errorf("%s: a tie under an ORDER BY over every key: %q", q, diff)
+		if strings.HasPrefix(diff, "tiediff:") {
+			verifiedTies++
+			if orderCoversKeys(d) {
+				t.Errorf("%s: a tie under an ORDER BY over every key: %q", q, diff)
+			}
 		}
+	}
+	if verifiedTies == 0 {
+		t.Error("no cut fell inside a tie class on the shadow's own path: its tie verification is untested")
 	}
 	if members < 3 {
 		t.Errorf("%d unordered LIMIT / OFFSET shapes reached the membership check", members)

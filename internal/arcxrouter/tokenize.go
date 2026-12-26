@@ -1240,10 +1240,12 @@ func matchScanAgg(toks []token) (items, aliases []string, whereText string, meas
 // multi-tag shapes it added are a measured 1.5–1.75× loss, tracked as perf work:
 //
 //	select {<agg>|<key>} [, ...]* from <measurement> [where <tree>] group by {<key> | <pos>}
+//	select distinct <key> [, ...]* from <measurement> [where <tree>]   (dt-1)
 //
-// Up to maxTagKeys bare key columns (mk-1; one until then), ≥1 aggregate from
+// Up to maxTagKeys bare key columns (mk-1; one until then), aggregates from
 // agg-1's set (`count(*)` or `count|sum|min|max|avg(<bare col>)`) and its later
-// widenings, any item order, an optional WHERE
+// widenings — none at all in dt-1's keys-only form (SELECT DISTINCT, or a GROUP
+// BY without an aggregate, over bare or aliased column keys) — any item order, an optional WHERE
 // through the same `reserializeWhere` boolean-tree surface the scan/agg shapes
 // use (injection-proof: emitted text is rebuilt from validated tokens, never
 // sliced from the source). Items are re-serialized from validated tokens (fn
@@ -1269,7 +1271,8 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 	// positional GROUP BY. Only the token right after SELECT: `IS DISTINCT FROM`
 	// is a predicate and `count(DISTINCT …)` an aggregate. A quoted "distinct" is
 	// a column (peekIdentLower sees bare identifiers only). DISTINCT ON keeps one
-	// row per key with its pick of the rest, which both pins make differently.
+	// row per key with its pick of the rest, which both pins make differently; the
+	// item loop would refuse `on (` too, so this is the explicit statement of it.
 	distinct := false
 	if c.peekIdentLower() == "distinct" {
 		c.next()
@@ -1607,9 +1610,10 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 		}
 		break
 	}
-	// At least one key of either kind; at least one aggregate is checked after the
-	// HAVING (res-3b: `SELECT host … GROUP BY host HAVING count(*) > 100` carries
-	// its only aggregate there).
+	// At least one key of either kind. An aggregate is optional: with none in the
+	// select list the HAVING may carry it (res-3b: `SELECT host … GROUP BY host
+	// HAVING count(*) > 100`), or there is none at all (dt-1's keys-only form,
+	// scoped after the HAVING).
 	// The grouped item cap (maxGroupedItems): narrower than the engine's 128.
 	if len(items) > maxGroupedItems || (bucketItem < 0 && len(tagItems) == 0 && len(exprItems) == 0) {
 		return fail()

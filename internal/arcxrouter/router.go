@@ -729,7 +729,9 @@ func buildScanAggSQL(d Decision, pathArray string) (string, bool) {
 // buildGroupedSQL constructs the engine SQL for the allow-listed grouped class:
 // `SELECT <items> FROM read_parquet([...]) [WHERE <tree>] GROUP BY <keys>`. Items
 // re-validate as agg-1 aggregate items (`isAggItem`), the rebuilt bucket, or
-// exactly one of the bare tag keys;
+// exactly one of the bare tag keys (or an ex-1 expression key); with no aggregate
+// item, either a hidden HAVING aggregate or dt-1's keys-only form (SELECT DISTINCT
+// arrives here as its GROUP BY over every key);
 // decline rather than emit unsafe SQL — same defense-in-depth as the other
 // builders. WhereText is reserializeWhere's rebuilt-from-validated-tokens text,
 // the same already-reviewed injection surface the scan/agg builders emit.
