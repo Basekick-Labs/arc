@@ -50,6 +50,8 @@ Workarounds for existing data:
 
 ## Improved (every build): time literals with a UTC offset narrow the partitions a query reads; arcx serves them ([#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR))
 
+## Improved (every build): time literals with a UTC offset narrow the partitions a query reads; arcx serves them ([#2137](https://github.com/Basekick-Labs/arc/pull/2137))
+
 **Who is affected:** every build, for the partition pruning and DELETE changes; Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode, for the arcx change.
 
 A Grafana server whose clock is not UTC sends its `$__timeFilter` bounds with a local offset: `(time) >= '2024-01-01T01:00:00+01:00' AND (time) < '2024-01-02T01:00:00+01:00'`. Arc's own docs also suggest offset literals for zone-aware predicates.
