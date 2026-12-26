@@ -5,9 +5,13 @@ package api
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -252,6 +256,80 @@ func TestArcxShadowMatchesRelabelledBuckets(t *testing.T) {
 		if _, served := arcxrouter.RunArrow(ctx, d, deps, arcxrouter.ModeShadow); served {
 			t.Fatalf("%s: shadow mode served", q)
 		}
+		var got []string
+		for deadline := time.Now().Add(20 * time.Second); len(got) == 0 && time.Now().Before(deadline); {
+			time.Sleep(5 * time.Millisecond)
+			got = rec.take()
+		}
+		if len(got) != 1 || got[0] != metrics.ShadowMatch {
+			t.Errorf("%s: shadow outcome %q, want a match", q, got)
+		}
+	}
+}
+
+// bn-1b: an unfiltered footer query over data with NULL-time rows has a NULL bucket
+// (date_trunc(NULL) is NULL), which the shadow compared on neither side: arcx's was a
+// decode skip, DuckDB's a scan error filed as an oracle error. It now compares, with
+// the order checked under ORDER BY 1 (DuckDB's NULL bucket last), across files.
+func TestArcxShadowComparesTheNullTimeBucket(t *testing.T) {
+	e := newFieldSchemaEnv(t, fieldschema.Options{}, true)
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for h := 0; h < 3; h++ {
+		dir := filepath.Join(e.dataDir, "mydb", "cpu", "2024", "01", "01", fmt.Sprintf("%02d", h))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Each file: rows across the hour and two NULL-time rows.
+		q := fmt.Sprintf(`COPY (SELECT CASE WHEN g %% 4 = 3 THEN NULL ELSE TIMESTAMPTZ '2024-01-01 %02d:00:00+00' + INTERVAL (g*7) MINUTE END AS time,
+ (g*1.0)::DOUBLE AS v FROM range(8) r(g)) TO '%s' (FORMAT parquet)`, h, filepath.Join(dir, "f.parquet"))
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.h.InvalidateCaches()
+	ctx := context.Background()
+	for _, q := range []string{
+		`SELECT date_trunc('hour', time), count(*) FROM cpu GROUP BY 1`,
+		`SELECT date_trunc('hour', time), count(*) FROM cpu GROUP BY 1 ORDER BY 1`,
+		`SELECT date_trunc('day', time), count(*) FROM cpu GROUP BY 1 ORDER BY 1`,
+		`SELECT date_trunc('month', time), count(*) FROM cpu GROUP BY 1 ORDER BY 1`,
+		`SELECT date_trunc('Year', TIME), count(*) FROM cpu GROUP BY 1 ORDER BY 1`,
+	} {
+		tr := e.h.convertSQLToStoragePathsWithHeaderDB(ctx, q, "mydb")
+		nulls := 0
+		rows, err := e.duck.QueryContext(ctx, tr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for rows.Next() {
+			var b sql.NullTime
+			var n int64
+			if err := rows.Scan(&b, &n); err != nil {
+				t.Fatal(err)
+			}
+			if !b.Valid {
+				nulls++
+			}
+		}
+		rows.Close()
+		if nulls != 1 {
+			t.Fatalf("%s: DuckDB returned %d NULL buckets; the fixture is vacuous", q, nulls)
+		}
+		rec := &shadowOutcomes{}
+		deps := arcxrouter.Deps{
+			Storage: e.backend, Pruner: e.h.pruner, DB: e.duck, Logger: zerolog.Nop(), Metrics: rec,
+			Mode: arcxrouter.ModeShadow, ConvertedSQL: tr, IsAnchorFor: e.reg.IsLocalAnchorFor,
+			AllowedDirs: e.duck.AllowedDirectories(),
+		}
+		d := arcxrouter.Decide(q, "mydb", deps)
+		if !d.Eligible || d.Shape != arcxrouter.ShapeDateTruncCent {
+			t.Fatalf("%s: not routed as the footer shape (%v, %s)", q, d.Eligible, d.Shape)
+		}
+		arcxrouter.RunArrow(ctx, d, deps, arcxrouter.ModeShadow)
 		var got []string
 		for deadline := time.Now().Add(20 * time.Second); len(got) == 0 && time.Now().Before(deadline); {
 			time.Sleep(5 * time.Millisecond)

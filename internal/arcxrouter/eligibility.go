@@ -516,7 +516,9 @@ type matchResult struct {
 	nowLits []string
 	// bn-1b: an unaliased date_trunc bucket's relabel, from the engine's name for it
 	// to Arc's DuckDB path's (zero = none).
-	relabel columnRelabel
+	relabel columnRelabel // date_trunc_count only: the query ends ORDER BY 1, so the shadow compares the
+	// rows in order (bn-1b).
+	orderByBucket bool
 }
 
 // eligibleShape is eligibleShapeAt with no pinned instant: a now() bound declines.
@@ -569,8 +571,8 @@ func matchShapeAt(sql string, now time.Time) (matchResult, bool) {
 
 // matchTokens tries each shape on the lexed query, most specific first.
 func matchTokens(toks []token) (matchResult, bool) {
-	if u, meas, whereText, relabel, ok := matchDateTruncCount(toks); ok {
-		return matchResult{shape: ShapeDateTruncCent, unit: u, measurement: meas, whereText: whereText, relabel: relabel}, true
+	if u, meas, whereText, relabel, ordered, ok := matchDateTruncCount(toks); ok {
+		return matchResult{shape: ShapeDateTruncCent, unit: u, measurement: meas, whereText: whereText, relabel: relabel, orderByBucket: ordered}, true
 	}
 	if meas, alias, ok := matchCountStar(toks); ok {
 		return matchResult{shape: ShapeCountStar, measurement: meas, aggAlias: alias}, true

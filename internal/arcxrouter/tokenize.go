@@ -799,29 +799,29 @@ func matchScalarAgg(toks []token) (fn, col, meas, alias string, ok bool) {
 //	group by 1  [order by 1]
 //
 // The bucket column must be "time" (Arc's convention, F1) and the unit one of the
-// supported set. Returns the unit literal as written, the measurement, the WHERE and
-// the bucket column's relabel.
-func matchDateTruncCount(toks []token) (unit, meas, whereText string, relabel columnRelabel, ok bool) {
+// supported set. Returns the unit literal as written, the measurement, the WHERE, the
+// bucket column's relabel and whether the query orders by the bucket.
+func matchDateTruncCount(toks []token) (unit, meas, whereText string, relabel columnRelabel, ordered bool, ok bool) {
 	c := &cursor{toks: toks}
 	if !c.ident("select") || !c.ident("date_trunc") || !c.punct('(') {
-		return "", "", "", columnRelabel{}, false
+		return "", "", "", columnRelabel{}, false, false
 	}
 	// Unit literal.
 	ut, ok := c.next()
 	if !ok || ut.kind != tokStr {
-		return "", "", "", columnRelabel{}, false
+		return "", "", "", columnRelabel{}, false, false
 	}
 	unit = ut.str
 	if !supportedUnits[strings.ToLower(unit)] {
-		return "", "", "", columnRelabel{}, false
+		return "", "", "", columnRelabel{}, false, false
 	}
 	if !c.punct(',') {
-		return "", "", "", columnRelabel{}, false
+		return "", "", "", columnRelabel{}, false, false
 	}
 	// Bucket column — must be the identifier "time", in any case, quoted or not.
 	col, ok := c.next()
 	if !ok || !isNameTok(col) || col.lower != timeColumn {
-		return "", "", "", columnRelabel{}, false
+		return "", "", "", columnRelabel{}, false, false
 	}
 	// Serve mode must not change a column's type (quotedFixedUnitBucket), nor its
 	// name: this item is never aliased, so it is named after its text, and the builder
@@ -829,15 +829,15 @@ func matchDateTruncCount(toks []token) (unit, meas, whereText string, relabel co
 	// date_trunc('<unit>', "time"). Arc's DuckDB path names it after the spelling, and
 	// after its rewrite where that replaces the call: the result column is relabelled.
 	if quotedFixedUnitBucket(unit, col) {
-		return "", "", "", columnRelabel{}, false
+		return "", "", "", columnRelabel{}, false, false
 	}
 	relabel = bucketRelabel(0, unit, timeColumn, col)
 	if !c.punct(')') || !c.punct(',') || !c.ident("count") || !c.punct('(') || !c.punct('*') || !c.punct(')') || !c.ident("from") {
-		return "", "", "", columnRelabel{}, false
+		return "", "", "", columnRelabel{}, false, false
 	}
 	mt, ok := c.next()
 	if !ok || !isMeasTok(mt) {
-		return "", "", "", columnRelabel{}, false
+		return "", "", "", columnRelabel{}, false, false
 	}
 	meas = mt.orig
 
@@ -847,22 +847,23 @@ func matchDateTruncCount(toks []token) (unit, meas, whereText string, relabel co
 		c.next()
 		wt, ok := reserializeTimeWhere(c)
 		if !ok {
-			return "", "", "", columnRelabel{}, false
+			return "", "", "", columnRelabel{}, false, false
 		}
 		whereText = wt
 	}
 
 	if !c.ident("group") || !c.ident("by") || !c.numOne() {
-		return "", "", "", columnRelabel{}, false
+		return "", "", "", columnRelabel{}, false, false
 	}
 	// Optional ORDER BY 1.
 	if !c.atEnd() {
 		if !c.ident("order") || !c.ident("by") || !c.numOne() {
-			return "", "", "", columnRelabel{}, false
+			return "", "", "", columnRelabel{}, false, false
 		}
+		ordered = true
 	}
 	if !c.atEnd() {
-		return "", "", "", columnRelabel{}, false
+		return "", "", "", columnRelabel{}, false, false
 	}
 	// Sub-hour units (minute/second) require a time-range WHERE. The WHERE above is
 	// optional, so a no-WHERE sub-hour query reaches here with whereText=="". The
@@ -871,9 +872,9 @@ func matchDateTruncCount(toks []token) (unit, meas, whereText string, relabel co
 	// here (and the engine declines it too). Above-hour units answer unfiltered from
 	// footers (NULL bucket included), so they are unaffected.
 	if isSubHour(unit) && whereText == "" {
-		return "", "", "", columnRelabel{}, false
+		return "", "", "", columnRelabel{}, false, false
 	}
-	return unit, meas, whereText, relabel, true
+	return unit, meas, whereText, relabel, ordered, true
 }
 
 // reserializeTimeWhere recognizes the footer-agg WHERE — a time-range filter on the

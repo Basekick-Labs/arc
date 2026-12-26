@@ -249,6 +249,11 @@ type Decision struct {
 	// the recognizer from the query's text; engineStream applies it to every engine
 	// result, served or shadowed.
 	Relabel columnRelabel
+	// date_trunc_count only: the query ends ORDER BY 1. The footer builder does not
+	// send it: the serve path relies on the engine answering in bucket order. The
+	// shadow compares the rows in order, DuckDB's NULL bucket last, so it alarms
+	// where that does not hold (it held on every fixture bn-1b probed).
+	OrderByBucket bool
 }
 
 // Decide is the cheap per-query pre-filter. It never calls the engine; it only
@@ -306,6 +311,7 @@ func Decide(sql, headerDB string, h Handler) Decision {
 		NowLits:        m.nowLits,
 		Now:            h.Now,
 		Relabel:        m.relabel,
+		OrderByBucket:  m.orderByBucket,
 	}
 }
 
@@ -1935,7 +1941,7 @@ func (h Deps) compareToOracle(ctx context.Context, d Decision, rec arrow.Record)
 	if err != nil {
 		return "", err
 	}
-	return compareResults(rec, oracle), nil
+	return compareResults(rec, oracle, d.OrderByBucket), nil
 }
 
 // runServe streams arcx's result for a green shape. Falls back (handled=false) on

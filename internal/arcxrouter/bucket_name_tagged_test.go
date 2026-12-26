@@ -28,10 +28,11 @@ func TestBucketNameEndToEnd(t *testing.T) {
 		{`SELECT date_trunc('hour', time) AS bucket, "host", avg(v) FROM cpu GROUP BY 1, 2 ORDER BY 1, 2`, "bucket"},
 		{`SELECT date_trunc('minute', time) AS "time", "host", avg("usage_idle") AS "mean" FROM "cpu" WHERE ` + gfQW + ` GROUP BY 1, 2 ORDER BY 1`, "time"},
 		{`SELECT ` + gfB + `, "host", avg("usage_idle") AS "mean" FROM "cpu" WHERE ` + gfQW + ` GROUP BY 1, 2 ORDER BY 1`, "time"},
-		// Unaliased, named alike on both paths.
-		// Filtered: the footer shape's oracle compare cannot scan the NULL-time bucket
-		// an unfiltered query over this fixture has (pre-existing, not a name matter).
+		// Unaliased, named alike on both paths. Unfiltered, the fixture's NULL-time
+		// row is a NULL bucket, which the footer compare reads since bn-1b.
 		{`SELECT date_trunc('month', time), count(*) FROM cpu WHERE ` + gfQW + ` GROUP BY 1 ORDER BY 1`, `date_trunc('month', "time")`},
+		{`SELECT date_trunc('month', time), count(*) FROM cpu GROUP BY 1 ORDER BY 1`, `date_trunc('month', "time")`},
+		{`SELECT date_trunc('year', time), count(*) FROM cpu GROUP BY 1`, `date_trunc('year', "time")`},
 		{`SELECT date_trunc('month', "time"), count(*) FROM cpu WHERE ` + gfQW + ` GROUP BY 1 ORDER BY 1`, `date_trunc('month', "time")`},
 	} {
 		d, deps, rec := qiRun(t, f, c.q)

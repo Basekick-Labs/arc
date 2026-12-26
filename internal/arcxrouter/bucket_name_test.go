@@ -282,3 +282,18 @@ func TestQuotedTimeFooterFamily(t *testing.T) {
 		}
 	}
 }
+
+// The footer shape carries its ORDER BY 1 to the shadow, which compares in order.
+func TestFooterOrderByBucketIsCarried(t *testing.T) {
+	for q, want := range map[string]bool{
+		`SELECT date_trunc('hour', time), count(*) FROM cpu GROUP BY 1`:                                  false,
+		`SELECT date_trunc('hour', time), count(*) FROM cpu GROUP BY 1 ORDER BY 1`:                       true,
+		`SELECT date_trunc('month', time), count(*) FROM cpu WHERE ` + bnWhere + ` GROUP BY 1`:           false,
+		`SELECT date_trunc('Year', TIME), count(*) FROM cpu WHERE ` + bnWhere + ` GROUP BY 1 ORDER BY 1`: true,
+	} {
+		m, ok := eligibleShape(q)
+		if !ok || m.shape != ShapeDateTruncCent || m.orderByBucket != want {
+			t.Errorf("%s: (%v, %s, ordered %v), want ordered %v", q, ok, m.shape, m.orderByBucket, want)
+		}
+	}
+}
