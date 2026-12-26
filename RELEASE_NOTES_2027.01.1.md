@@ -48,6 +48,19 @@ Workarounds for existing data:
 
 **New continuous-query warning.** A continuous query whose result has two columns of one name still writes the later one, as before: `SELECT *, date_trunc('hour', time) AS time` writes the bucketed time. Each such run now logs a warning naming the query and the columns. If a run warns about a column you did not alias twice, a NUL-named source column is the likely cause: run the script above.
 
+## Improved (every build): time literals with a UTC offset narrow the partitions a query reads; arcx serves them ([#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR))
+
+**Who is affected:** every build, for the partition pruning and DELETE changes; Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode, for the arcx change.
+
+A Grafana server whose clock is not UTC sends its `$__timeFilter` bounds with a local offset: `(time) >= '2024-01-01T01:00:00+01:00' AND (time) < '2024-01-02T01:00:00+01:00'`. Arc's own docs also suggest offset literals for zone-aware predicates.
+
+**Pruning (every build).** Before, a literal with an offset gave the partition pruner no time range, so a query bounded only by such literals read every partition of the measurement. Now it narrows the read. DuckDB reads an offset two ways: a `TIMESTAMPTZ` column (Arc's `time`) applies it, while a naive `TIMESTAMP` column or an explicit `::timestamp` cast drops it. The pruner cannot know which applies, so it reads from the earlier of the two instants to the later one. For a `+01:00` day that is 25 hours of partitions instead of the whole measurement. DuckDB still applies the predicate exactly, so answers are unchanged.
+- **Spellings that prune:** `YYYY-MM-DD HH:MM:SS` (with `T` or a space between the date and the time, and up to six fraction digits), followed by `Z`, `±HH`, `±HHMM` or `±HH:MM`, with the offset at most 23:59. A `Z` literal written with a space (`'2024-01-01 10:00:00Z'`) now prunes too.
+- **Spellings that still read every partition, as before:** no seconds, a space before the offset, `±HH:MM:SS`, an offset past 23:59, a zone name or ` UTC`, more than six fraction digits, or an instant that leaves the years 0001–9999 under either reading.
+- **The same range now applies to** the DELETE window (a DELETE bounded by offset literals reads only the files of those hours, plus its usual one-hour pad), the cold-tier checks (a read is refused or kept from the cold tier only when no cold data can lie in that range), and the empty-range proof (a range that holds no partition under either reading can be answered from the schema anchor, as a `Z` range can).
+
+**arcx.** The arcx engine now answers offset literals (arcX rt-1b): a `TIMESTAMPTZ` column applies the offset, a naive one drops it, and a text column compares the spelling as text, as DuckDB does on both 1.5.6 and 2.0. The router already sent these queries; until now the engine declined them (class `type` in `arcx_decline`) and DuckDB answered. These were the only Grafana panels the router planned and the engine declined in the live Grafana run. No router change: offset literals go to arcx on every path that takes a `Z` literal. Explicit casts (`'…'::timestamp`, `TIMESTAMP '…'`) and spellings outside the list above stay on DuckDB.
+
 ## Fix (every build): DELETE could remove the wrong rows when a measurement has a column named like a SQL time keyword ([#2129](https://github.com/Basekick-Labs/arc/pull/2129))
 
 **Who is affected:** every build, standalone and cluster, local, S3 and Azure storage, hot and cold tiers. Only measurements with a column named `current_timestamp`, `current_date`, `current_time`, `localtimestamp` or `localtime` (in any letter case), and only DELETEs whose WHERE names one of those words without parentheses.
