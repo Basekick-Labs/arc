@@ -13,6 +13,8 @@ func TestBucketAliasIsAcceptedAndReEmitted(t *testing.T) {
 		sql       string
 		wantAlias string
 	}{
+		// Unaliased, the column is relabelled to Arc's name (bn-1b, bucket_name_test.go).
+		{"unaliased", "SELECT date_trunc('hour', time), count(*) FROM cpu GROUP BY 1", ""},
 		{"aliased AS time (Grafana)", "SELECT date_trunc('hour', time) AS time, count(*) FROM cpu GROUP BY 1", "time"},
 		{"aliased AS h", "SELECT date_trunc('hour', time) AS h, count(*) FROM cpu GROUP BY 1", "h"},
 		{"aliased + ORDER BY the alias", "SELECT date_trunc('hour', time) AS time, count(*) FROM cpu GROUP BY 1 ORDER BY time", "time"},

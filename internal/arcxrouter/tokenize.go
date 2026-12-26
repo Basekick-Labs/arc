@@ -798,44 +798,46 @@ func matchScalarAgg(toks []token) (fn, col, meas, alias string, ok bool) {
 //	select date_trunc ( '<unit>' , time ) , count ( * ) from <measurement>
 //	group by 1  [order by 1]
 //
-// The bucket column must be exactly "time" (Arc's convention, F1) and the unit
-// one of the supported set. Returns (unit-literal-as-written, measurement, ok).
-func matchDateTruncCount(toks []token) (unit, meas, whereText string, ok bool) {
+// The bucket column must be "time" (Arc's convention, F1) and the unit one of the
+// supported set. Returns the unit literal as written, the measurement, the WHERE and
+// the bucket column's relabel.
+func matchDateTruncCount(toks []token) (unit, meas, whereText string, relabel columnRelabel, ok bool) {
 	c := &cursor{toks: toks}
 	if !c.ident("select") || !c.ident("date_trunc") || !c.punct('(') {
-		return "", "", "", false
+		return "", "", "", columnRelabel{}, false
 	}
 	// Unit literal.
 	ut, ok := c.next()
 	if !ok || ut.kind != tokStr {
-		return "", "", "", false
+		return "", "", "", columnRelabel{}, false
 	}
 	unit = ut.str
 	if !supportedUnits[strings.ToLower(unit)] {
-		return "", "", "", false
+		return "", "", "", columnRelabel{}, false
 	}
 	if !c.punct(',') {
-		return "", "", "", false
+		return "", "", "", columnRelabel{}, false
 	}
-	// Bucket column — must be the bare identifier "time".
+	// Bucket column — must be the identifier "time", in any case, quoted or not.
 	col, ok := c.next()
 	if !ok || !isNameTok(col) || col.lower != timeColumn {
-		return "", "", "", false
+		return "", "", "", columnRelabel{}, false
 	}
-	// This item is never aliased, so its column name is derived from its text, and
-	// the builder emits `time` whatever the spelling: a `TIME` or `"Time"` would be
-	// named differently than on Arc's DuckDB path, and so would a call Arc's rewrite
-	// replaces. Serve mode must not change a column's name, nor its type
-	// (quotedFixedUnitBucket).
-	if col.orig != timeColumn || arcRenamesDateTrunc(unit, col) || quotedFixedUnitBucket(unit, col) {
-		return "", "", "", false
+	// Serve mode must not change a column's type (quotedFixedUnitBucket), nor its
+	// name: this item is never aliased, so it is named after its text, and the builder
+	// emits `time` whatever the spelling, which the engine names
+	// date_trunc('<unit>', "time"). Arc's DuckDB path names it after the spelling, and
+	// after its rewrite where that replaces the call: the result column is relabelled.
+	if quotedFixedUnitBucket(unit, col) {
+		return "", "", "", columnRelabel{}, false
 	}
+	relabel = bucketRelabel(0, unit, timeColumn, col)
 	if !c.punct(')') || !c.punct(',') || !c.ident("count") || !c.punct('(') || !c.punct('*') || !c.punct(')') || !c.ident("from") {
-		return "", "", "", false
+		return "", "", "", columnRelabel{}, false
 	}
 	mt, ok := c.next()
 	if !ok || !isMeasTok(mt) {
-		return "", "", "", false
+		return "", "", "", columnRelabel{}, false
 	}
 	meas = mt.orig
 
@@ -845,22 +847,22 @@ func matchDateTruncCount(toks []token) (unit, meas, whereText string, ok bool) {
 		c.next()
 		wt, ok := reserializeTimeWhere(c)
 		if !ok {
-			return "", "", "", false
+			return "", "", "", columnRelabel{}, false
 		}
 		whereText = wt
 	}
 
 	if !c.ident("group") || !c.ident("by") || !c.numOne() {
-		return "", "", "", false
+		return "", "", "", columnRelabel{}, false
 	}
 	// Optional ORDER BY 1.
 	if !c.atEnd() {
 		if !c.ident("order") || !c.ident("by") || !c.numOne() {
-			return "", "", "", false
+			return "", "", "", columnRelabel{}, false
 		}
 	}
 	if !c.atEnd() {
-		return "", "", "", false
+		return "", "", "", columnRelabel{}, false
 	}
 	// Sub-hour units (minute/second) require a time-range WHERE. The WHERE above is
 	// optional, so a no-WHERE sub-hour query reaches here with whereText=="". The
@@ -869,9 +871,9 @@ func matchDateTruncCount(toks []token) (unit, meas, whereText string, ok bool) {
 	// here (and the engine declines it too). Above-hour units answer unfiltered from
 	// footers (NULL bucket included), so they are unaffected.
 	if isSubHour(unit) && whereText == "" {
-		return "", "", "", false
+		return "", "", "", columnRelabel{}, false
 	}
-	return unit, meas, whereText, true
+	return unit, meas, whereText, relabel, true
 }
 
 // reserializeTimeWhere recognizes the footer-agg WHERE — a time-range filter on the
@@ -1447,15 +1449,15 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 			} else {
 				c.i = save
 			}
-			// Unaliased, the engine names the column after the call, as DuckDB does;
-			// where Arc's rewrite has replaced the call, its name is DuckDB's.
-			if alias == "" && arcRenamesDateTrunc(ut.str, bc) {
-				return fail()
-			}
 			m.bucketUnit = ut.str
 			m.bucketCol = bc.orig
 			m.bucketAlias = alias
 			bucketItem = len(items)
+			// Unaliased, the engine names the column after the call; Arc's DuckDB
+			// path names it after its rewrite, which replaces the call.
+			if alias == "" {
+				m.relabel = bucketRelabel(bucketItem, ut.str, bc.orig, bc)
+			}
 			bucketText = "date_trunc('" + ut.str + "', " + bc.orig + ")"
 			if alias != "" {
 				bucketText += " AS " + alias
@@ -2015,6 +2017,8 @@ type groupedMatch struct {
 	// the MANDATORY alias — validated parts the builder re-emits.
 	epochWidthSecs int
 	bucketAlias    string
+	// bn-1b: the unaliased date_trunc bucket's relabel (zero = none).
+	relabel columnRelabel
 }
 
 // hasGroupBy reports whether `group by` appears in toks. A string literal lexes
@@ -2162,23 +2166,29 @@ var fixedWidthUnits = map[string]bool{
 }
 
 // arcEpochRewriteUnits is the unit set Arc's DuckDB path rewrites date_trunc over
-// (api.rewriteDateTrunc / intervalToSeconds): the fixed-length units.
-var arcEpochRewriteUnits = map[string]bool{
-	"second": true,
-	"minute": true,
-	"hour":   true,
-	"day":    true,
-	"week":   true,
+// (api.rewriteDateTrunc / intervalToSeconds), the fixed-length units, each with its
+// width in seconds.
+var arcEpochRewriteUnits = map[string]int64{
+	"second": 1,
+	"minute": 60,
+	"hour":   3600,
+	"day":    86400,
+	"week":   604800,
 }
 
 // arcRenamesDateTrunc reports whether Arc's DuckDB path replaces the call
 // date_trunc('<unit>', <col>) with epoch arithmetic before DuckDB sees it. An
 // unaliased item is then named after that `make_timestamptz(…)` expression on the
-// DuckDB path, while the engine names it `date_trunc(…)`. The rewrite leaves a
-// double-quoted column alone (it duplicates only masker-clean text, #1488), so
-// such a call keeps its name on both paths.
+// DuckDB path, while the engine names it `date_trunc(…)` (bn-1b relabels it,
+// arcBucketColumnName). The rewrite leaves a double-quoted column alone (it
+// duplicates only masker-clean text, #1488). The router's grammar admits nothing
+// else in the call that would stop the rewrite: no comment (`--` is unlexable, `/*`
+// matches no shape), no parenthesized column (paren_column collapses only WHERE
+// operands), the unit literal plain. The tokenizer's \v whitespace, which the
+// rewrite's \s does not match, is a query DuckDB refuses to parse anyway.
 func arcRenamesDateTrunc(unit string, col token) bool {
-	return arcEpochRewriteUnits[strings.ToLower(unit)] && col.kind == tokIdent
+	_, ok := arcEpochRewriteUnits[strings.ToLower(unit)]
+	return ok && col.kind == tokIdent
 }
 
 // quotedFixedUnitBucket reports a date_trunc bucket the router must not route

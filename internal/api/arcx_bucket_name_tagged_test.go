@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -17,8 +18,8 @@ import (
 
 // bn-1a: serve mode must not change a column's name. Every bucket form the router
 // routes is served by the engine with exactly the column names Arc's DuckDB path
-// gives the same query, its date_trunc/time_bucket rewrite included; every form
-// whose names would differ stays on DuckDB.
+// gives the same query, its date_trunc/time_bucket rewrite included: since bn-1b,
+// an unaliased bucket Arc's rewrite renames is served relabelled to that name.
 func TestArcxBucketColumnNamesMatchArcsDuckDBPath(t *testing.T) {
 	e := newFieldSchemaEnv(t, fieldschema.Options{}, true)
 	day := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -60,9 +61,10 @@ func TestArcxBucketColumnNamesMatchArcsDuckDBPath(t *testing.T) {
 		`SELECT date_trunc('hour', "TIME"), host, avg(v) FROM cpu GROUP BY 1, 2 ORDER BY 1, 2`,
 		`SELECT date_trunc('hour', "time") AS "time", avg("v") AS "mean" FROM "cpu" WHERE ` + w + ` GROUP BY 1 ORDER BY 1`,
 	}
-	// declined: each with the name the engine gives its bucket column; Arc's DuckDB
-	// path names it otherwise (make_timestamptz(…), or after the spelling).
-	declined := []struct{ q, arcx string }{
+	// relabelled: each with the name the engine gives its bucket column; Arc's DuckDB
+	// path names it otherwise (make_timestamptz(…), or after the spelling). bn-1a
+	// declined these; bn-1b serves them under Arc's name.
+	relabelled := []struct{ q, arcx string }{
 		{`SELECT date_trunc('hour', time), count(*) FROM cpu WHERE ` + w + ` GROUP BY 1 ORDER BY 1`, `date_trunc('hour', "time")`},
 		{`SELECT date_trunc('day', time), count(*) FROM cpu GROUP BY 1`, `date_trunc('day', "time")`},
 		{`SELECT date_trunc('minute', time), count(*) FROM cpu WHERE ` + tw + ` GROUP BY 1`, `date_trunc('minute', "time")`},
@@ -75,6 +77,9 @@ func TestArcxBucketColumnNamesMatchArcsDuckDBPath(t *testing.T) {
 		{`SELECT date_trunc('Hour', TIME), avg(v) FROM cpu GROUP BY 1`, `date_trunc('Hour', "TIME")`},
 		{`SELECT date_trunc('second', time), max(v) FROM cpu WHERE ` + tw + ` GROUP BY 1`, `date_trunc('second', "time")`},
 		{`SELECT date_trunc('hour', time), avg("v") AS "mean" FROM "cpu" WHERE ` + w + ` GROUP BY 1 ORDER BY 1`, `date_trunc('hour', "time")`},
+		{`SELECT count(*), date_trunc('hour', Time) FROM cpu GROUP BY 2 ORDER BY 2`, `date_trunc('hour', "Time")`},
+		{`SELECT host, date_trunc('day', TIME), sum(v) FROM cpu GROUP BY 1, 2 ORDER BY 1, 2`, `date_trunc('day', "TIME")`},
+		{`SELECT date_trunc('Year', "TIME"), count(*) FROM cpu GROUP BY 1`, `date_trunc('Year', "time")`},
 	}
 	// The served side's names are the engine's: never read them from a handler that
 	// may itself be serving through arcx.
@@ -110,19 +115,21 @@ func TestArcxBucketColumnNamesMatchArcsDuckDBPath(t *testing.T) {
 		}
 	}
 
-	for _, q := range served {
+	// serve checks q's names served by arcx against Arc's DuckDB path, in the
+	// reader's schema and in every batch, and returns DuckDB's names and the Decision.
+	serve := func(q string) ([]string, arcxrouter.Decision) {
 		tr := e.h.convertSQLToStoragePathsWithHeaderDB(ctx, q, "mydb")
 		want := duckNames(q, tr)
 		deps := depsFor(tr)
 		d := arcxrouter.Decide(q, "mydb", deps)
 		if !d.Eligible {
 			t.Errorf("%s: not routed", q)
-			continue
+			return want, d
 		}
 		reader, ok := arcxrouter.RunArrow(ctx, d, deps, arcxrouter.ModeServe)
 		if !ok || reader == nil {
 			t.Errorf("%s: not served", q)
-			continue
+			return want, d
 		}
 		var got []string
 		for _, f := range reader.Schema().Fields() {
@@ -130,7 +137,11 @@ func TestArcxBucketColumnNamesMatchArcsDuckDBPath(t *testing.T) {
 		}
 		rows := 0
 		for reader.Next() {
-			rows += int(reader.Record().NumRows())
+			b := reader.RecordBatch()
+			rows += int(b.NumRows())
+			if !b.Schema().Equal(reader.Schema()) {
+				t.Errorf("%s: a batch's schema is not the reader's", q)
+			}
 		}
 		reader.Release()
 		if rows == 0 {
@@ -139,6 +150,10 @@ func TestArcxBucketColumnNamesMatchArcsDuckDBPath(t *testing.T) {
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("%s:\n arcx   %q\n DuckDB %q", q, got, want)
 		}
+		return want, d
+	}
+	for _, q := range served {
+		serve(q)
 	}
 	for _, q := range typeDeclined {
 		tr := e.h.convertSQLToStoragePathsWithHeaderDB(ctx, q, "mydb")
@@ -146,20 +161,19 @@ func TestArcxBucketColumnNamesMatchArcsDuckDBPath(t *testing.T) {
 			t.Errorf("%s: routed as %s", q, d.Shape)
 		}
 	}
-	for _, c := range declined {
-		tr := e.h.convertSQLToStoragePathsWithHeaderDB(ctx, c.q, "mydb")
-		names := duckNames(c.q, tr)
-		if d := arcxrouter.Decide(c.q, "mydb", depsFor(tr)); d.Eligible {
-			t.Errorf("%s: routed as %s", c.q, d.Shape)
+	for _, c := range relabelled {
+		names, d := serve(c.q)
+		if d.Relabel.From != c.arcx {
+			t.Errorf("%s: the router expects the engine to name the bucket %q, the engine names it %q", c.q, d.Relabel.From, c.arcx)
 		}
-		if len(names) == 0 || names[0] == c.arcx {
-			t.Errorf("%s: DuckDB names the bucket %q as the engine does; the decline is not needed", c.q, names)
+		if len(names) == 0 || slices.Contains(names, c.arcx) {
+			t.Errorf("%s: DuckDB names the bucket %q as the engine does; the relabel is not needed", c.q, names)
 		}
-		if strings.Contains(c.q, "'month'") || strings.Contains(c.q, "'year'") {
+		if strings.Contains(strings.ToLower(c.q), "'month'") || strings.Contains(strings.ToLower(c.q), "'year'") {
 			continue // the rewrite keeps these; the spelling differs
 		}
-		if !strings.HasPrefix(names[0], "make_timestamptz(") {
-			t.Errorf("%s: DuckDB names the bucket %q, not after Arc's rewrite", c.q, names[0])
+		if !slices.ContainsFunc(names, func(n string) bool { return strings.HasPrefix(n, "make_timestamptz(") }) {
+			t.Errorf("%s: DuckDB names the bucket %q, not after Arc's rewrite", c.q, names)
 		}
 	}
 }

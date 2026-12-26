@@ -125,11 +125,13 @@ var rtPredicates = []struct {
 	}},
 }
 
-// The four routed paths with a time predicate, plus the ungrouped aggregate.
+// The routed paths with a time predicate (the footer shape, and an aliased bucket,
+// which never tries it), plus the ungrouped aggregate.
 var rtPaths = []struct{ name, q, suffix string }{
 	{"scan", "SELECT time, host FROM cpu WHERE ", ""},
 	{"top-N", "SELECT time, host FROM cpu WHERE ", " ORDER BY time DESC LIMIT 4"},
 	{"grouped", "SELECT host, count(*) FROM cpu WHERE ", " GROUP BY host"},
+	{"footer", "SELECT date_trunc('hour', time), count(*) FROM cpu WHERE ", " GROUP BY 1 ORDER BY 1"},
 	{"bucket", "SELECT date_trunc('hour', time) AS bucket, count(*) FROM cpu WHERE ", " GROUP BY 1 ORDER BY 1"},
 	{"count", "SELECT count(*) FROM cpu WHERE ", ""},
 }
