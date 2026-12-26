@@ -32,6 +32,10 @@ func TestBucketNameEndToEnd(t *testing.T) {
 		{`SELECT date_trunc('month', time), count(*) FROM cpu WHERE ` + gfQW + ` GROUP BY 1 ORDER BY 1`, `date_trunc('month', "time")`},
 		{`SELECT date_trunc('hour', "time"), count(*) FROM cpu WHERE ` + gfQW + ` GROUP BY 1 ORDER BY 1`, `date_trunc('hour', "time")`},
 		{`SELECT date_trunc('hour', "time"), avg("v") FROM "cpu" WHERE ` + gfQW + ` GROUP BY 1 ORDER BY 1`, `date_trunc('hour', "time")`},
+		// The footer shape declines "Time" (its builder writes `time`); the grouped
+		// shape takes it and carries the spelling.
+		{`SELECT date_trunc('hour', "Time"), count(*) FROM cpu GROUP BY 1 ORDER BY 1`, `date_trunc('hour', "Time")`},
+		{`SELECT date_trunc('minute', "TIME"), count(*) FROM cpu WHERE ` + gfQW + ` GROUP BY 1 ORDER BY 1`, `date_trunc('minute', "TIME")`},
 	} {
 		d, deps, rec := qiRun(t, f, c.q)
 		if rec.NumRows() == 0 {

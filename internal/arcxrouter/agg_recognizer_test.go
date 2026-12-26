@@ -273,7 +273,7 @@ func TestCompositeKeyDeclines(t *testing.T) {
 		// evidence (multi_tag_test.go covers tag-only keys).
 		"SELECT date_trunc('hour', time) AS bucket, host, region, count(*) FROM cpu GROUP BY 1, 2, 3",
 		// Two buckets.
-		"SELECT date_trunc('hour', time) AS bucket, date_trunc('minute', time) AS bucket, count(*) FROM cpu GROUP BY 1, 2",
+		"SELECT date_trunc('hour', time) AS bucket, date_trunc('minute', time) AS bucket2, count(*) FROM cpu GROUP BY 1, 2",
 		// A projected key missing from GROUP BY (closure both ways).
 		"SELECT date_trunc('hour', time) AS bucket, host, count(*) FROM cpu GROUP BY 1",
 		"SELECT date_trunc('hour', time) AS bucket, host, count(*) FROM cpu GROUP BY 2",

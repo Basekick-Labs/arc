@@ -22,7 +22,7 @@ var gfPanels = []struct{ name, q, shape string }{
 	{"$__timeGroup AS time", "SELECT to_timestamp((epoch_ns(time) // 1000000000 // 60) * 60) AS time, avg(usage_idle) AS mean FROM cpu WHERE " + gfWhere + " GROUP BY 1 ORDER BY 1", ShapeScanAggGrouped},
 	{"$__timeGroup daily", "SELECT to_timestamp((epoch_ns(time) // 1000000000 // 86400) * 86400) AS time, avg(usage_idle) AS mean FROM cpu WHERE " + gfWhere + " GROUP BY 1 ORDER BY 1", ShapeScanAggGrouped},
 	{"$__timeGroup + one tag", "SELECT to_timestamp((epoch_ns(time) // 1000000000 // 60) * 60) AS time, host, avg(usage_idle) AS mean FROM cpu WHERE " + gfWhere + " GROUP BY 1, 2 ORDER BY 1", ShapeScanAggGrouped},
-	{"date_trunc AS time + count(*)", "SELECT date_trunc('hour', time) AS time, count(*) FROM cpu WHERE " + gfWhere + " GROUP BY 1 ORDER BY 1", ShapeScanAggGrouped},
+	{"date_trunc + count(*)", "SELECT date_trunc('hour', \"time\"), count(*) FROM cpu WHERE " + gfWhere + " GROUP BY 1 ORDER BY 1", ShapeDateTruncCent},
 	{"IN filter", "SELECT time, usage_idle FROM cpu WHERE " + gfWhere + " AND host IN ('a','b') ORDER BY time", ShapeScan},
 	{"template variable", "SELECT time, usage_idle FROM cpu WHERE " + gfWhere + " AND host = '$host' ORDER BY time", ShapeScan},
 	{"from before midnight", "SELECT time, v FROM cpu WHERE (time) >= '2023-12-31T23:59:00Z' AND (time) < '2024-01-02T00:00:00Z' ORDER BY time", ShapeScan},
