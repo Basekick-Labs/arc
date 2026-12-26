@@ -213,6 +213,13 @@ func (f olFixture) keeps(t *testing.T, i int, applied bool) int {
 // range, such as IN), the read is the unpruned one.
 func (f olFixture) olRun(t *testing.T, q, meas, pred string, narrow bool) int64 {
 	t.Helper()
+	return f.olServe(t, q, meas, pred, narrow, true)
+}
+
+// olServe is olRun; without oracle it skips the oracle compare and returns the
+// sum of the second column (a footer count) instead.
+func (f olFixture) olServe(t *testing.T, q, meas, pred string, narrow, oracle bool) int64 {
+	t.Helper()
 	ctx := context.Background()
 	full := "read_parquet(" + quotePath(f.glob(t, meas)) + ", hive_partitioning=false)"
 	deps := f.deps
@@ -274,9 +281,25 @@ func (f olFixture) olRun(t *testing.T, q, meas, pred string, narrow bool) int64 
 		t.Fatal(err)
 	}
 	defer rec.Release()
-	oracle := deps
-	oracle.ConvertedSQL = olRead(q, meas, full)
-	if diff, err := oracle.compareToOracle(ctx, d, rec); err != nil || diff != "" {
+	if !oracle {
+		c, ok := rec.Column(1).(interface {
+			Value(int) int64
+			IsNull(int) bool
+		})
+		if !ok {
+			t.Fatalf("%s: count column %T", q, rec.Column(1))
+		}
+		var sum int64
+		for i := 0; i < int(rec.NumRows()); i++ {
+			if !c.IsNull(i) {
+				sum += c.Value(i)
+			}
+		}
+		return sum
+	}
+	od := deps
+	od.ConvertedSQL = olRead(q, meas, full)
+	if diff, err := od.compareToOracle(ctx, d, rec); err != nil || diff != "" {
 		t.Errorf("%s: diff %q err %v\n engine %s", q, diff, err, plan.sql)
 	}
 	if strings.HasPrefix(q, "SELECT count(*)") {
@@ -289,19 +312,20 @@ func (f olFixture) olRun(t *testing.T, q, meas, pred string, narrow bool) int64 
 }
 
 // olPaths are the routed paths with a time predicate. The footer shape runs at
-// month on both columns (the filtered footer count reconciles the column's zone
-// first) and at hour on the TIMESTAMPTZ one only: this oracle runs the user's
-// date_trunc, which Arc rewrites at second to day (to TIMESTAMPTZ epoch
-// arithmetic), so over a naive column only month and year compare like for like.
+// month and hour (the filtered footer count reconciles the column's zone first).
+// This oracle runs the user's date_trunc, which Arc rewrites at second to day (to
+// TIMESTAMPTZ epoch arithmetic), so over a naive column the hour bucket's type
+// differs from the oracle's: there its counts are checked against the wall
+// reading's rows instead (sumOnNaive).
 var olPaths = []struct {
 	name, q, suffix string
-	tzOnly          bool
+	sumOnNaive      bool
 }{
 	{name: "scan", q: "SELECT time, host FROM %s WHERE "},
 	{name: "top-N", q: "SELECT time, host FROM %s WHERE ", suffix: " ORDER BY time DESC LIMIT 4"},
 	{name: "grouped", q: "SELECT host, count(*), avg(usage_idle) FROM %s WHERE ", suffix: " GROUP BY host"},
 	{name: "footer-month", q: "SELECT date_trunc('month', time), count(*) FROM %s WHERE ", suffix: " GROUP BY 1 ORDER BY 1"},
-	{name: "footer-hour", q: "SELECT date_trunc('hour', time), count(*) FROM %s WHERE ", suffix: " GROUP BY 1 ORDER BY 1", tzOnly: true},
+	{name: "footer-hour", q: "SELECT date_trunc('hour', time), count(*) FROM %s WHERE ", suffix: " GROUP BY 1 ORDER BY 1", sumOnNaive: true},
 	{name: "count", q: "SELECT count(*) FROM %s WHERE "},
 }
 
@@ -321,10 +345,13 @@ func TestOffsetLiteralEndToEnd(t *testing.T) {
 					p.pred, m.meas, want, len(f.rows), f.keeps(t, i, !m.applied))
 			}
 			for _, path := range olPaths {
-				if path.tzOnly && !m.applied {
+				q := fmt.Sprintf(path.q, m.meas) + p.pred + path.suffix
+				if path.sumOnNaive && !m.applied {
+					if got := f.olServe(t, q, m.meas, p.pred, true, false); got != -1 && got != int64(want) {
+						t.Errorf("%s: buckets count %d rows, the wall reading keeps %d", q, got, want)
+					}
 					continue
 				}
-				q := fmt.Sprintf(path.q, m.meas) + p.pred + path.suffix
 				got := f.olRun(t, q, m.meas, p.pred, true)
 				if (path.name == "scan" || path.name == "count") && got != int64(want) {
 					t.Errorf("%s: %d rows, the %s reading keeps %d", q, got, map[bool]string{true: "applied", false: "wall"}[m.applied], want)
