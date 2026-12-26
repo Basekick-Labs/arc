@@ -37,7 +37,9 @@ func TestCensusCountDistinct(t *testing.T) {
 	cases := []struct{ sql, want string }{
 		{"SELECT count(DISTINCT host) FROM cpu", "eligible"},
 		{"SELECT count(DISTINCT host, region) FROM cpu", "agg_fn"},
-		{"SELECT DISTINCT host FROM cpu", "distinct"},
+		// SELECT DISTINCT routes since dt-1; DISTINCT ON still claims the bucket.
+		{"SELECT DISTINCT host FROM cpu", "eligible"},
+		{"SELECT DISTINCT ON (host) host, v FROM cpu", "distinct"},
 		{"SELECT count(DISTINCT host) FROM cpu UNION SELECT 1 FROM mem", "set_op"},
 	}
 	for _, c := range cases {

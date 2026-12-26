@@ -777,8 +777,9 @@ func buildGroupedSQL(d Decision, pathArray string) (string, bool) {
 		}
 	}
 	// At least one key of any kind: checked after the item loop, which finds the
-	// ex-1 expression keys (Q43's only key is one).
-	if len(d.AggItems) < 2 && d.HavingHidden == 0 {
+	// ex-1 expression keys (Q43's only key is one). dt-1: a key alone is the
+	// keys-only form (SELECT DISTINCT host).
+	if len(d.AggItems) == 0 {
 		return "", false
 	}
 	sawBucket, sawAgg, countDistinct := false, false, false
@@ -841,9 +842,18 @@ func buildGroupedSQL(d Decision, pathArray string) (string, bool) {
 		}
 		b.WriteString(as)
 	}
-	// res-3b: a select list without an aggregate is valid only when the HAVING
-	// carries one (a hidden item) — never a bare DISTINCT.
-	if (!sawAgg && (d.HavingHidden == 0 || d.HavingText == "")) || (bucketText != "" && !sawBucket) {
+	// A select list without an aggregate is valid when the HAVING carries one (a
+	// hidden item, res-3b), or as dt-1's keys-only form: bare or aliased column
+	// keys, no HAVING — the recognizer's v1 scope, and SELECT DISTINCT's lowering.
+	if !sawAgg {
+		hiddenOnly := d.HavingHidden > 0 && d.HavingText != ""
+		keysOnly := d.HavingHidden == 0 && d.HavingText == "" && bucketText == "" &&
+			countColKeys(exprKeys) == len(exprKeys)
+		if !hiddenOnly && !keysOnly {
+			return "", false
+		}
+	}
+	if bucketText != "" && !sawBucket {
 		return "", false
 	}
 	for _, seen := range sawTag {
