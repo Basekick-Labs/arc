@@ -125,6 +125,8 @@ func (h *LineProtocolHandler) RegisterRoutes(app *fiber.App) {
 	app.Post("/api/v1/write/line-protocol", writeAuth, h.WriteSimple)
 	// Prometheus Remote Write 1.0 endpoint.
 	app.Post(prometheusRemoteWritePath, writeAuth, h.WritePrometheusRemoteWrite)
+	// OpenTelemetry Protocol metrics over HTTP.
+	app.Post(otlpMetricsPath, writeAuth, h.WriteOTLPMetrics)
 	// Flush endpoint — admin-gated.
 	app.Post("/api/v1/write/line-protocol/flush", adminAuth, h.Flush)
 
