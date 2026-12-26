@@ -27,6 +27,10 @@ type ErrUnsupported struct{ msg string }
 
 func (e ErrUnsupported) Error() string { return "arcx: unsupported: " + e.msg }
 
+// Class mirrors the real build's method (same parser). The stub's own reason has
+// no class prefix, so it reads as ClassUnrecognized.
+func (e ErrUnsupported) Class() string { return declineClass(e.msg) }
+
 // Query always declines in the stub build — the caller falls back to DuckDB.
 func Query(sql string, ctx Context) (arrow.Record, error) {
 	return nil, ErrUnsupported{msg: "arcx engine not built into this binary"}

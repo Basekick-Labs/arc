@@ -303,7 +303,13 @@ func (r *shadowRecorder) ArcxShadowOracleError(string) {
 func (r *shadowRecorder) ArcxShadowErrorAgree(string) {
 	r.got = append(r.got, metrics.ShadowErrorAgree)
 }
-func (r *shadowRecorder) ArcxShadowDeclined(string) { r.got = append(r.got, metrics.ShadowDeclined) }
+func (r *shadowRecorder) ArcxDecline(_, mode, _ string) {
+	if mode != metrics.DeclineModeShadow {
+		r.got = append(r.got, mode+"/"+metrics.ShadowDeclined) // a wiring bug: never expected
+		return
+	}
+	r.got = append(r.got, metrics.ShadowDeclined)
+}
 func (r *shadowRecorder) ArcxShadowTieDivergence(string) {
 	r.got = append(r.got, metrics.ShadowTieDiff)
 }

@@ -23,13 +23,25 @@ import (
 )
 
 type outcomeRecorder struct {
-	Metrics  // nil: any method other than ArcxServeOutcome / ArcxPlanOutcome panics
+	Metrics  // nil: any method other than ArcxServeOutcome / ArcxDecline / ArcxPlanOutcome panics
 	outcomes []string
 	plans    []string
+	classes  []string // mode/class of each ArcxDecline
 }
 
 func (r *outcomeRecorder) ArcxServeOutcome(_, outcome string) {
 	r.outcomes = append(r.outcomes, outcome)
+}
+
+// ArcxDecline is a serve path's `declined` outcome (metrics.IncArcxDecline moves
+// arcx_serve.declined), so it lands in outcomes like the other buckets.
+func (r *outcomeRecorder) ArcxDecline(_, mode, class string) {
+	if mode == metrics.DeclineModeServe {
+		r.outcomes = append(r.outcomes, metrics.ServeDeclined)
+	} else {
+		r.outcomes = append(r.outcomes, mode+"/declined")
+	}
+	r.classes = append(r.classes, mode+"/"+class)
 }
 
 // ArcxPlanOutcome records, so tests can assert the planning cell; any OTHER metric
