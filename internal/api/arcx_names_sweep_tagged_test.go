@@ -277,8 +277,18 @@ var bucketForms = map[string]func(q, shape string) bool{
 	"unaliased date_trunc, footer": func(q, shape string) bool {
 		return shape == arcxrouter.ShapeDateTruncCent
 	},
-	"unaliased date_trunc, grouped (quoted column)": func(q, shape string) bool {
-		return shape == arcxrouter.ShapeScanAggGrouped && hasDateTrunc(q, false)
+	// bn-1b: an unaliased bucket Arc's rewrite renames, served relabelled.
+	"unaliased date_trunc, footer, relabelled": func(q, shape string) bool {
+		_, name, ok := arcxrouter.ExpectedBucketColumnName(q)
+		return shape == arcxrouter.ShapeDateTruncCent && ok && strings.HasPrefix(name, "make_timestamptz(")
+	},
+	"unaliased date_trunc, grouped, relabelled": func(q, shape string) bool {
+		_, name, ok := arcxrouter.ExpectedBucketColumnName(q)
+		return shape == arcxrouter.ShapeScanAggGrouped && ok && strings.HasPrefix(name, "make_timestamptz(")
+	},
+	"unaliased date_trunc, footer, spelling relabelled": func(q, shape string) bool {
+		_, name, ok := arcxrouter.ExpectedBucketColumnName(q)
+		return shape == arcxrouter.ShapeDateTruncCent && ok && strings.HasPrefix(name, "date_trunc(") && !strings.HasSuffix(name, `, "time")`)
 	},
 }
 

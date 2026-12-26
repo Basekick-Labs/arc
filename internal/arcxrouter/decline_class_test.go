@@ -96,7 +96,7 @@ func TestWithDeclineLogsReasonOnlyThroughErr(t *testing.T) {
 	}
 }
 
-// Both engine call sites count through countEngineDecline with their own mode, and
+// Both engine call sites (engineStream's callers) count through countEngineDecline with their own mode, and
 // nothing else moves a `declined` bucket: a direct ServeDeclined/ShadowDeclined
 // increment beside IncArcxDecline would double-count and break the row sum. The
 // files are tagged, so this reads their source.
@@ -109,7 +109,12 @@ func TestEngineDeclineWiring(t *testing.T) {
 		return string(b)
 	}
 	router := src("router.go")
-	if n := strings.Count(router, "arcxengine.QueryStream("); n != 2 {
+	// bn-1b: the engine is called in one place, engineStream (which serves the result
+	// under its delivered schema), from the two sites.
+	if n := strings.Count(router, "arcxengine.QueryStream("); n != 1 {
+		t.Fatalf("router.go calls the engine in %d places; only engineStream may", n)
+	}
+	if n := strings.Count(router, "engineStream(") - strings.Count(router, "func engineStream("); n != 2 {
 		t.Fatalf("router.go has %d engine call sites; each must count its declines", n)
 	}
 	// Each mode inside its own function, so a swap between the sites fails here.

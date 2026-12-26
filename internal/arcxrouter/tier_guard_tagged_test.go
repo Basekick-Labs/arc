@@ -67,7 +67,7 @@ func TestTierGuardEveryShape(t *testing.T) {
 		"SELECT sum(v) FROM cpu",
 		"SELECT host, count(*) FROM cpu GROUP BY host",
 		"SELECT host, count(*) FROM cpu GROUP BY host ORDER BY 2 DESC LIMIT 2",
-		"SELECT date_trunc('hour', \"time\"), count(*) FROM cpu GROUP BY 1",
+		"SELECT date_trunc('month', \"time\"), count(*) FROM cpu GROUP BY 1",
 		"SELECT date_trunc('hour', time) AS time, count(*) FROM cpu GROUP BY 1",
 		"SELECT host, v FROM cpu WHERE v > 1",
 		"SELECT * FROM cpu ORDER BY time LIMIT 5",

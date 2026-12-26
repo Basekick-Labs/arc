@@ -1,14 +1,14 @@
 // Value comparison between arcx's Arrow result and DuckDB's rows, normalized to a
 // common canonical form and compared as a multiset (GROUP BY order isn't
-// guaranteed; Phase 1 declines ORDER BY so multiset is correct). Tagged: it reads
-// the arcx arrow.Record.
+// guaranteed), or in order when the footer query ends ORDER BY 1 (bn-1b). Tagged:
+// it reads the arcx arrow.Record.
 //
 // arcx result shapes (from arcx/src/lib.rs):
 //   - count(*): one Int64 column "count_star()", one row.
 //   - agg:      Timestamp(µs, "UTC") bucket + Int64 "count_star()".
-// DuckDB via *sql.Rows scans the bucket as time.Time and the count as int64. The
-// canonical form reduces both to (bucketMicros int64, count int64); count(*) uses
-// a sentinel bucket so the two shapes share one comparator.
+// DuckDB via *sql.Rows scans the bucket as sql.NullTime and the count as int64. The
+// canonical form reduces both to (bucket µs or NULL, count); count(*) uses a
+// sentinel bucket so the two shapes share one comparator.
 
 //go:build cgo && arcx_engine
 
@@ -18,6 +18,7 @@ import (
 	"database/sql"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"time"
 
@@ -29,9 +30,13 @@ import (
 // time bucket). A real bucket is a µs epoch; math.MinInt64 never collides.
 const noBucket int64 = -1 << 62
 
-// canonicalRow is one comparable (bucket, count) pair.
+// canonicalRow is one comparable (bucket, count) pair. bucketNull marks the NULL
+// bucket an unfiltered footer query has for NULL-time rows (date_trunc(NULL) is
+// NULL), explicitly: no bucketMicros value can stand for it, since DuckDB keeps
+// infinite timestamps as the extreme int64 values.
 type canonicalRow struct {
 	bucketMicros int64
+	bucketNull   bool
 	count        int64
 }
 
@@ -76,7 +81,8 @@ func canonicalFromArcx(rec arrow.Record) (canonicalResult, error) {
 		rows := make([]canonicalRow, 0, n)
 		for i := 0; i < n; i++ {
 			if ts.IsNull(i) {
-				return canonicalResult{}, fmt.Errorf("arcx bucket[%d] is null", i)
+				rows = append(rows, canonicalRow{bucketNull: true, count: cnt.Value(i)})
+				continue
 			}
 			rows = append(rows, canonicalRow{
 				bucketMicros: toMicros(int64(ts.Value(i)), unit),
@@ -121,13 +127,17 @@ func canonicalFromRows(rows *sql.Rows) (canonicalResult, error) {
 		var out canonicalResult
 		out.numCols = 2
 		for rows.Next() {
-			var bucket time.Time
+			var bucket sql.NullTime
 			var c int64
 			if err := rows.Scan(&bucket, &c); err != nil {
 				return canonicalResult{}, err
 			}
+			if !bucket.Valid {
+				out.rows = append(out.rows, canonicalRow{bucketNull: true, count: c})
+				continue
+			}
 			out.rows = append(out.rows, canonicalRow{
-				bucketMicros: bucket.UnixMicro(),
+				bucketMicros: bucket.Time.UnixMicro(),
 				count:        c,
 			})
 		}
@@ -142,8 +152,10 @@ func canonicalFromRows(rows *sql.Rows) (canonicalResult, error) {
 
 // compareResults returns "" if arcx (rec) and the DuckDB oracle match as a
 // multiset, else a short human-readable diff for the alarm log. A shape mismatch
-// (column count) or any scan error is itself a mismatch worth alarming.
-func compareResults(rec arrow.Record, oracle canonicalResult) string {
+// (column count) or any scan error is itself a mismatch worth alarming. ordered:
+// the query asked for ORDER BY 1, so the order is part of the answer and the rows
+// are compared as they came, DuckDB's NULL bucket last.
+func compareResults(rec arrow.Record, oracle canonicalResult, ordered bool) string {
 	got, err := canonicalFromArcx(rec)
 	if err != nil {
 		return skipPrefix + "arcx result decode error: " + err.Error()
@@ -156,8 +168,10 @@ func compareResults(rec arrow.Record, oracle canonicalResult) string {
 	}
 	a := append([]canonicalRow(nil), got.rows...)
 	b := append([]canonicalRow(nil), oracle.rows...)
-	sortRows(a)
-	sortRows(b)
+	if !ordered {
+		sortRows(a)
+		sortRows(b)
+	}
 	for i := range a {
 		if a[i] != b[i] {
 			// NO VALUES in the diff: bucket timestamps and counts are result
@@ -167,8 +181,11 @@ func compareResults(rec arrow.Record, oracle canonicalResult) string {
 			// where; the values themselves come from re-running the comparison
 			// locally, a deliberate act.
 			kind := "count_differs"
-			if a[i].bucketMicros != b[i].bucketMicros {
+			if a[i].bucketMicros != b[i].bucketMicros || a[i].bucketNull != b[i].bucketNull {
 				kind = "bucket_differs"
+			}
+			if ordered && sameRows(a, b) {
+				kind = "order_differs"
 			}
 			return fmt.Sprintf("canonical row %d of %d differs (%s)", i, len(a), kind)
 		}
@@ -176,13 +193,26 @@ func compareResults(rec arrow.Record, oracle canonicalResult) string {
 	return ""
 }
 
+// sortRows orders rows by bucket, the NULL bucket last, then count.
 func sortRows(r []canonicalRow) {
 	sort.Slice(r, func(i, j int) bool {
+		if r[i].bucketNull != r[j].bucketNull {
+			return r[j].bucketNull
+		}
 		if r[i].bucketMicros != r[j].bucketMicros {
 			return r[i].bucketMicros < r[j].bucketMicros
 		}
 		return r[i].count < r[j].count
 	})
+}
+
+// sameRows: a and b hold the same rows in some order.
+func sameRows(a, b []canonicalRow) bool {
+	x := append([]canonicalRow(nil), a...)
+	y := append([]canonicalRow(nil), b...)
+	sortRows(x)
+	sortRows(y)
+	return slices.Equal(x, y)
 }
 
 // toMicros normalizes an Arrow timestamp value to microseconds. arcx emits µs

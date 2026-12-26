@@ -55,14 +55,58 @@ If such a field ever reaches the schema, `GET /api/v1/databases/:database/measur
 
 Some rarer types (nested types, durations, intervals, naive non-microsecond timestamps) still show non-DuckDB names.
 
+## Improved: unaliased `date_trunc` buckets reach arcx again, under the exact column name DuckDB gives them ([#2135](https://github.com/Basekick-Labs/arc/pull/2135))
+
+**Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
+
+[#2133](https://github.com/Basekick-Labs/arc/pull/2133) kept an unaliased `date_trunc` bucket on DuckDB whenever arcx would have named the column differently, which sent hand-written Grafana code-mode panels such as `SELECT date_trunc('hour', time), count(*) FROM cpu WHERE $__timeFilter(time) GROUP BY 1 ORDER BY 1` back to DuckDB. They reach arcx again, and the column keeps exactly the name DuckDB gives it.
+
+- **The change:** the router computes the name Arc's DuckDB path gives the column: DuckDB's rendering of Arc's epoch-arithmetic rewrite (`make_timestamptz((946857600000000 + …))`) for a `second`, `minute`, `hour` or `day` unit over an unquoted column, or `date_trunc('<unit>', <column>)` as you spelled them otherwise. arcx's result column is renamed to it before the response is written, in every Arrow batch, so JSON, msgpack and `/api/v1/query/arrow` carry the same names as on DuckDB. The router computes the name from the query text; it runs no extra DuckDB query.
+- **Reaches arcx again:**
+  - grouped queries with an unaliased `date_trunc(…)` at `second` to `day` over an unquoted column, any case, at any position;
+  - the plain `date_trunc(…), count(*)` form answered from Parquet footers over `time` spelled any way (`time`, `TIME`, `Time`), and over a quoted `"TIME"` or `"Time"` at `month` or `year`.
+- **Still on DuckDB:** `week` and `time_bucket`, and, in this release, a `date_trunc` bucket over a double-quoted column at `second` to `day` (`date_trunc('hour', "time")`, aliased or not), because its type differs over a naive time column (see the type fix below).
+- **Identical responses:** against the router turned off, JSON and msgpack bodies are identical apart from the elapsed time and the response timestamp. Arrow IPC bodies have the same schema and the same values; the padding bits under `NULL` slots, which Arrow leaves undefined, may differ.
+- **Every served column is declared nullable, on every arcx-served query:** arcx marked a count column (`count(*)`, `count(col)`, `regr_count`) non-nullable in the Arrow schema, where DuckDB declares every column nullable, so `/api/v1/query/arrow` bodies differed from DuckDB's in that flag for any served count. The values never differed; the schema now matches.
+- **A name mismatch is an error, never a wrong name:** if arcx's result does not have the column the router planned to rename, the query falls back to DuckDB and the `arcx_serve` `error` counter counts it (in shadow mode, the `error` outcome).
+- **Shadow mode** now also compares the `NULL` bucket that an unfiltered `date_trunc(…), count(*)` query has for rows without a time. Until now it skipped the comparison (counted as an oracle error), so a wrong count for that bucket went unnoticed. With `ORDER BY 1`, shadow mode also checks the row order, with `NULL` last as in DuckDB.
+- **`ORDER BY 1`** on the plain `date_trunc(…), count(*)` form is now passed to arcx, which still answers it from Parquet footers, so the order is requested rather than following from how arcx builds the result.
+- **Arc's DuckDB version:** the router carries DuckDB 1.5.6's keyword list. A plain `go test` fails if Arc's embedded DuckDB changes the list or the name of any bucket form.
+
+**Metrics:** the census (`arcx_shape_census`) counts these queries as `eligible` again.
+
+## Improved: shadow mode compares result column types ([#2135](https://github.com/Basekick-Labs/arc/pull/2135))
+
+**Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` mode. Stock builds have no arcx engine and are unchanged.
+
+Shadow mode compared values, which hides some type differences: a timestamp with a zone and one without read as the same instant, and an `INTEGER` and a `BIGINT` as the same number. That is how the type difference in the fix below went unnoticed.
+
+- **The change:** shadow mode compares each result column's delivered Arrow type, the type the client receives, with the type Arc's DuckDB path delivers: a timestamp's unit and zone (`TIMESTAMP WITH TIME ZONE` arrives in UTC, which Arc sets for DuckDB), integer width and sign, and float width. A difference is reported as a mismatch. The log names the column's position and both types, never the column name.
+- **Not reported:**
+  - Integer sums (`HUGEINT` in DuckDB) and decimals follow Arc's decimal rule on both paths: `int64`, or `float64` for a decimal with a fractional part. A request with `x-arc-decimals: exact` never reaches arcx: the Arrow endpoint answers it on DuckDB, and JSON and msgpack refuse it.
+  - Nullability: every served column is declared nullable, as on DuckDB (above).
+  - Types the comparison does not map (nested types, `INTERVAL`, `UUID`, `ENUM` and a few others) are not compared.
+- On the router's whole test corpus, served over time columns with a zone, without one, and in nanoseconds, the only difference found was the one the fix below removes.
+
+## Fix: a `date_trunc` bucket over a double-quoted column keeps DuckDB's type ([#2135](https://github.com/Basekick-Labs/arc/pull/2135))
+
+**Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `serve` mode, and only measurements whose bucketed column is a naive `TIMESTAMP` (Parquet written outside Arc without a UTC flag). Arc's own ingest writes `TIMESTAMP WITH TIME ZONE`, where both paths agree. Stock builds have no arcx engine and are unchanged.
+
+Arc rewrites `date_trunc('hour', time)` into epoch arithmetic, whose result is `TIMESTAMP WITH TIME ZONE`, but it leaves a call over a double-quoted column alone, so `date_trunc('hour', "time")` runs as DuckDB's own `date_trunc`, which keeps the column's type: `TIMESTAMP` over a naive column. arcx's bucket at `second`, `minute`, `hour` and `day` is always `TIMESTAMP WITH TIME ZONE`. So over a naive column, a served query such as `SELECT date_trunc('minute', "time") AS "time", … GROUP BY 1` returned a zoned timestamp where DuckDB returns a naive one. The values were the same instants; the difference showed as a different Arrow column type on `/api/v1/query/arrow` (JSON and msgpack write both alike).
+
+- **The change:** in this release, a `date_trunc` bucket at `second`, `minute`, `hour` or `day` (any case) over a double-quoted column goes to DuckDB, aliased or not, in both the grouped shape and the plain `date_trunc(…), count(*)` form, whatever the column's type: the router cannot see it. This includes `date_trunc(…), count(*)` over `"TIME"` or `"Time"` at those units, which [#2133](https://github.com/Basekick-Labs/arc/pull/2133) had served as a grouped scan.
+- **Unaffected:** the same bucket over an unquoted column (`date_trunc('minute', time) AS "time"`), which Arc rewrites, so both paths return `TIMESTAMP WITH TIME ZONE`; and `month` or `year` over a quoted column, whose type follows the column on both paths.
+
+**Metrics:** the census (`arcx_shape_census`) counts these queries as `group_by` (or `having`) instead of `eligible`.
+
 ## Fix: an unaliased `date_trunc` column keeps its name when arcx could serve it ([#2133](https://github.com/Basekick-Labs/arc/pull/2133))
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
 
 Arc rewrites `date_trunc('hour', time)` (and `time_bucket`) into epoch arithmetic before DuckDB runs it, so an unaliased bucket column is named after that expression (`make_timestamptz((946857600000000 + …))`). arcx named the same column `date_trunc('hour', "time")`. So a hand-written panel such as `SELECT date_trunc('hour', time), count(*) FROM cpu … GROUP BY 1` returned a different field name when arcx served it. That breaks Grafana overrides, transformations and alerts keyed by the field name.
 
-- **The change:** an unaliased `date_trunc` column whose name would differ now stays on DuckDB, so its name does not change. That is a `second`, `minute`, `hour` or `day` unit (any case) over an unquoted column, and `date_trunc('month' or 'year', …), count(*)` over a column spelled other than `time` (`TIME`, `"Time"`), which arcx named `time`.
-- **Served differently:** `date_trunc(…), count(*)` over a double-quoted `"TIME"` or `"Time"` at `second` to `day` still reaches arcx, but as a grouped scan instead of the footer count, so the column keeps DuckDB's name.
+- **The change:** an unaliased `date_trunc` column whose name would differ now stays on DuckDB, so its name does not change. That is a `second`, `minute`, `hour` or `day` unit (any case) over an unquoted column, and `date_trunc('month' or 'year', …), count(*)` over a column spelled other than `time` (`TIME`, `"Time"`), which arcx named `time`. (Since [#2135](https://github.com/Basekick-Labs/arc/pull/2135), above, these reach arcx again under the same name.)
+- **Served differently:** `date_trunc(…), count(*)` over a double-quoted `"TIME"` or `"Time"` at `second` to `day` still reaches arcx, but as a grouped scan instead of the footer count, so the column keeps DuckDB's name. (Since [#2135](https://github.com/Basekick-Labs/arc/pull/2135), above, these stay on DuckDB: a quoted column at these units is typed differently over a naive column.)
 - **Unaffected:** an aliased bucket (`AS "time"`, `AS bucket`), which is what Grafana's visual builder writes, and its `$__timeGroup` epoch bucket, which always carries an alias. Also unaffected: unaliased forms Arc does not rewrite, which keep the same name on both paths: a `month` or `year` unit, or a double-quoted column (`date_trunc('hour', "time")`). `time_bucket` never reached arcx and still doesn't.
 - **Shadow mode** no longer excuses a difference in column names: any served column named differently than on the DuckDB path is reported as a mismatch.
 

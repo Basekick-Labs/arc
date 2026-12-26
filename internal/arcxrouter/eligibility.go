@@ -514,6 +514,12 @@ type matchResult struct {
 	// rt-1a: the literal each now() operand became, in
 	// query order (substituteNow); its length is how many the oracle pins.
 	nowLits []string
+	// bn-1b: an unaliased date_trunc bucket's relabel, from the engine's name for it
+	// to Arc's DuckDB path's (zero = none).
+	relabel columnRelabel
+	// date_trunc_count only: the query ends ORDER BY 1, which the footer builder
+	// sends to the engine and the shadow compares in order (bn-1b).
+	orderByBucket bool
 }
 
 // eligibleShape is eligibleShapeAt with no pinned instant: a now() bound declines.
@@ -566,8 +572,8 @@ func matchShapeAt(sql string, now time.Time) (matchResult, bool) {
 
 // matchTokens tries each shape on the lexed query, most specific first.
 func matchTokens(toks []token) (matchResult, bool) {
-	if u, meas, whereText, ok := matchDateTruncCount(toks); ok {
-		return matchResult{shape: ShapeDateTruncCent, unit: u, measurement: meas, whereText: whereText}, true
+	if u, meas, whereText, relabel, ordered, ok := matchDateTruncCount(toks); ok {
+		return matchResult{shape: ShapeDateTruncCent, unit: u, measurement: meas, whereText: whereText, relabel: relabel, orderByBucket: ordered}, true
 	}
 	if meas, alias, ok := matchCountStar(toks); ok {
 		return matchResult{shape: ShapeCountStar, measurement: meas, aggAlias: alias}, true
@@ -607,6 +613,7 @@ func matchTokens(toks []token) (matchResult, bool) {
 			havingUnstable: gm.havingUnstable,
 			havingHidden:   gm.havingHidden,
 			measurement:    gm.meas,
+			relabel:        gm.relabel,
 		}, true
 	}
 	// Scan is tried LAST: it's the broadest shape (a bare column list matches many

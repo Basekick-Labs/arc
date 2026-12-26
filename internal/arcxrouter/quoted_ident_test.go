@@ -115,7 +115,7 @@ func TestQuotedNamesRouteAsTheirBareSpelling(t *testing.T) {
 		`SELECT count("v") FROM "cpu"`,
 		`SELECT count(*) AS "n" FROM "cpu"`,
 		`SELECT date_trunc('month', "time"), count(*) FROM "cpu" WHERE "time" >= '2024-01-01T00:00:00Z' GROUP BY 1`,
-		`SELECT date_trunc('hour', "time") AS "b", avg("v") FROM cpu GROUP BY 1 ORDER BY "b"`,
+		`SELECT date_trunc('hour', time) AS "b", avg("v") FROM cpu GROUP BY 1 ORDER BY "b"`,
 		`SELECT "v" + 1 AS "w", count(*) FROM cpu GROUP BY 1`,
 		`SELECT count_if("ok"), bool_and("ok") FROM cpu WHERE "v" BETWEEN 1 AND 2`,
 		`SELECT count_if("v" > 1 AND "host" IS NOT NULL) FROM cpu`,

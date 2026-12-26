@@ -244,6 +244,15 @@ type Decision struct {
 	// compares only when it pinned exactly len(NowLits) of them.
 	NowLits []string
 	Now     time.Time
+	// bn-1b: an unaliased date_trunc bucket's result column, renamed from the name the
+	// engine gives it to the name Arc's DuckDB path gives it (zero = none). Computed by
+	// the recognizer from the query's text; engineStream applies it to every engine
+	// result, served or shadowed.
+	Relabel columnRelabel
+	// date_trunc_count only: the query ends ORDER BY 1. The footer builder sends it
+	// to the engine, and the shadow compares the rows in order, DuckDB's NULL bucket
+	// last.
+	OrderByBucket bool
 }
 
 // Decide is the cheap per-query pre-filter. It never calls the engine; it only
@@ -300,6 +309,8 @@ func Decide(sql, headerDB string, h Handler) Decision {
 		BucketAlias:    m.bucketAlias,
 		NowLits:        m.nowLits,
 		Now:            h.Now,
+		Relabel:        m.relabel,
+		OrderByBucket:  m.orderByBucket,
 	}
 }
 
@@ -620,6 +631,11 @@ func shapeSQLFor(d Decision, pathArray string) (string, bool) {
 			b.WriteString(d.WhereText)
 		}
 		b.WriteString(" GROUP BY 1")
+		// The user's ORDER BY 1 goes to the engine (its footer matcher takes it), so
+		// the served order is asked for rather than read off the engine's bucket map.
+		if d.OrderByBucket {
+			b.WriteString(" ORDER BY 1")
+		}
 		return b.String(), true
 	case ShapeMinCol, ShapeMaxCol, ShapeCountCol:
 		// The engine's parser expects the column as a BARE identifier. d.Col came
@@ -1224,7 +1240,7 @@ func (h Deps) runShadow(ctx context.Context, d Decision, engineSQL string) {
 	// machinery is exercised on every shadow query — otherwise the streaming serve path
 	// would first run in prod only at the serve-flip (its riskiest moment). Drain the
 	// reader into ONE record for the existing comparators (which take a single Record).
-	reader, err := arcxengine.QueryStream(engineSQL, d.Ctx)
+	reader, err := engineStream(engineSQL, d)
 	if err != nil {
 		if class, declined := countEngineDecline(h.Metrics, d.Shape, metrics.DeclineModeShadow, err); declined {
 			// Expected engine decline (e.g. hour-over-daily, F2). Not an alarm —
@@ -1443,8 +1459,8 @@ func sameErrorClass(engineErr, duckErr error) bool {
 // columnNameDiff compares DuckDB's result column names with arcx's ("" = same;
 // index only in the message — names may be data-bearing). No divergence is
 // exempted: a served name that differs from the DuckDB path's is a user-visible
-// change, which is why the router declines an unaliased bucket Arc's date_trunc
-// rewrite renames (bn-1a, arcRenamesDateTrunc) rather than excusing it here.
+// change, which is why an unaliased bucket Arc's date_trunc rewrite renames is
+// relabelled to that name (bn-1b, Decision.Relabel) rather than excused here.
 func columnNameDiff(oracleCols []string, rec arrow.Record) string {
 	if len(oracleCols) != int(rec.NumCols()) {
 		return "" // the cell comparators report the arity difference
@@ -1838,6 +1854,17 @@ func (h Deps) compareToOracle(ctx context.Context, d Decision, rec arrow.Record)
 			return diff, nil
 		}
 	}
+	// bn-1b (c): and their types, which the positional cell comparators below
+	// normalize away (resultTypeDiff).
+	if cts, err := rows.ColumnTypes(); err == nil {
+		duckTypes := make([]string, len(cts))
+		for i, ct := range cts {
+			duckTypes[i] = ct.DatabaseTypeName()
+		}
+		if diff := resultTypeDiff(duckTypes, rec.Schema()); diff != "" {
+			return diff, nil
+		}
+	}
 
 	if d.Shape == ShapeScan {
 		// A `*` (sel-1) can differ in WIDTH, which columnNameDiff leaves to the cell
@@ -1918,7 +1945,7 @@ func (h Deps) compareToOracle(ctx context.Context, d Decision, rec arrow.Record)
 	if err != nil {
 		return "", err
 	}
-	return compareResults(rec, oracle), nil
+	return compareResults(rec, oracle, d.OrderByBucket), nil
 }
 
 // runServe streams arcx's result for a green shape. Falls back (handled=false) on
@@ -1959,7 +1986,7 @@ func (h Deps) runServe(c *fiber.Ctx, ctx context.Context, d Decision, plan engin
 // to it (served / no_streamer / canceled), so every engine call lands in one bucket.
 func (h Deps) serveQuery(d Decision, plan enginePlan, path string) (array.RecordReader, bool) {
 	t0 := time.Now()
-	reader, err := arcxengine.QueryStream(plan.sql, d.Ctx)
+	reader, err := engineStream(plan.sql, d)
 	if err == nil {
 		return reader, true
 	}
@@ -1976,6 +2003,27 @@ func (h Deps) serveQuery(d Decision, plan enginePlan, path string) (array.Record
 		h.Metrics.ArcxServeOutcome(d.Shape, metrics.ServeError)
 	}
 	return nil, false
+}
+
+// engineStream runs sql on the engine and serves its result under its delivered
+// schema (every field nullable, as on Arc's DuckDB path, and d's relabel): the one
+// place an engine result enters the router, for serveQuery and runShadow alike, so
+// the schema served and the schema the shadow compares are the same. A relabel the
+// engine's schema does not fit releases the reader and returns the *RelabelError,
+// which both callers file as an engine error (serve: the ERROR log, the error
+// outcome and DuckDB's answer, before any byte is written; shadow: the error alarm).
+func engineStream(sql string, d Decision) (array.RecordReader, error) {
+	r, err := arcxengine.QueryStream(sql, d.Ctx)
+	if err != nil {
+		return nil, err
+	}
+	rr, err := relabelStream(r, d.Relabel)
+	if err != nil {
+		r.Release()
+		runtime.KeepAlive(r)
+		return nil, err
+	}
+	return rr, nil
 }
 
 // logServeDecline records an engine decline on a serve path. Falling back is the

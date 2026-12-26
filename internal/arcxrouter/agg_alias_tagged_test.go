@@ -58,8 +58,9 @@ func namesRec(t *testing.T, names ...string) arrow.Record {
 }
 
 // Review H1/B1: the shadow name check. bn-1a removed its exemption for Arc's
-// date_trunc rewrite: no routed shape has such a column now, and one that did would
-// change the name a user sees.
+// date_trunc rewrite: since bn-1b the router relabels such a column to Arc's name
+// before the shadow compares it, so an engine name reaching the compare is a
+// mismatch, the name a user would see changed.
 func TestColumnNameDiff(t *testing.T) {
 	rewritten := `make_timestamptz((946857600000000 + ((((epoch_us("time") - 946857600000000) // 3600000000)) * 3600000000)))`
 	cases := []struct {
