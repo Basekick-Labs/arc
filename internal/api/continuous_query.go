@@ -2097,11 +2097,34 @@ func cqUUIDText(v interface{}) interface{} {
 
 // scanCQRecords reads a continuous query's result rows into records keyed
 // by column name. A UUID column is written as its text (#440).
+// cqDuplicateColumnError refuses a result with two columns of one name.
+// Rows are keyed by column name, so the later column would silently replace
+// the earlier one. DuckDB hands result names out as C strings, cut at a NUL
+// byte, so a source column "host\x00x" beside "host", or "time\x00x", reaches
+// here as a second "host" or "time" (ingest refuses NUL in names now, but
+// older files and replayed entries can hold them).
+func cqDuplicateColumnError(columns []string) error {
+	seen := make(map[string]struct{}, len(columns))
+	for _, c := range columns {
+		if _, dup := seen[c]; dup {
+			return fmt.Errorf("query result has more than one column named %s; "+
+				"select and alias the columns explicitly (a source column whose name holds a NUL byte "+
+				"is returned cut at the NUL: SELECT COLUMNS(c -> NOT contains(c, chr(0))) leaves such columns out)",
+				strconv.Quote(ingest.TruncateColumnName(c)))
+		}
+		seen[c] = struct{}{}
+	}
+	return nil
+}
+
 func scanCQRecords(rows *sql.Rows) ([]map[string]interface{}, error) {
 	// Get column names
 	columns, err := rows.Columns()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get columns: %w", err)
+	}
+	if err := cqDuplicateColumnError(columns); err != nil {
+		return nil, err
 	}
 	uuidCol := cqUUIDColumns(rows, len(columns))
 
