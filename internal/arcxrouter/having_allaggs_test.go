@@ -107,7 +107,7 @@ func TestHavingAllAggsDecline(t *testing.T) {
 func TestTopNTolerantKeyGateUsesItemIndices(t *testing.T) {
 	for _, sql := range []string{
 		"SELECT avg(x), host FROM cpu GROUP BY host ORDER BY 1, 2",
-		"SELECT date_trunc('hour', time), host, avg(x) FROM cpu GROUP BY 1, 2 ORDER BY 3, 1",
+		"SELECT date_trunc('hour', time) AS bucket, host, avg(x) FROM cpu GROUP BY 1, 2 ORDER BY 3, 1",
 	} {
 		if _, ok := eligibleShape(sql); ok {
 			t.Fatalf("should decline (tolerant aggregate not last): %s", sql)
@@ -115,7 +115,7 @@ func TestTopNTolerantKeyGateUsesItemIndices(t *testing.T) {
 	}
 	for _, sql := range []string{
 		"SELECT host, avg(x) FROM cpu GROUP BY host ORDER BY 1, 2",
-		"SELECT date_trunc('hour', time), host, avg(x) FROM cpu GROUP BY 1, 2 ORDER BY 2, 1, 3",
+		"SELECT date_trunc('hour', time) AS bucket, host, avg(x) FROM cpu GROUP BY 1, 2 ORDER BY 2, 1, 3",
 	} {
 		if _, ok := eligibleShape(sql); !ok {
 			t.Fatalf("should route: %s", sql)

@@ -44,14 +44,14 @@ func TestGroupedAggMoments(t *testing.T) {
 		items []string
 	}{
 		// Bucket-keyed moments route (engine folds bucket runs: 6.1 s vs 8.9 s).
-		{"SELECT date_trunc('hour', time), var_samp(value) FROM cpu GROUP BY 1",
-			[]string{"date_trunc('hour', time)", "var_samp(value)"}},
-		{"SELECT date_trunc('minute', time), count(*), stddev(v), mean(v) FROM cpu WHERE v > 1 GROUP BY 1",
-			[]string{"date_trunc('minute', time)", "count(*)", "stddev(v)", "mean(v)"}},
+		{"SELECT date_trunc('hour', time) AS bucket, var_samp(value) FROM cpu GROUP BY 1",
+			[]string{"date_trunc('hour', time) AS bucket", "var_samp(value)"}},
+		{"SELECT date_trunc('minute', time) AS bucket, count(*), stddev(v), mean(v) FROM cpu WHERE v > 1 GROUP BY 1",
+			[]string{"date_trunc('minute', time) AS bucket", "count(*)", "stddev(v)", "mean(v)"}},
 		// NOTE: a FLOAT literal in HAVING (`> 0.5`) declines today for every
 		// aggregate, sum included — a pre-existing recognizer limit, not agg-6a's.
-		{"SELECT date_trunc('hour', time), count(*), stddev(v) FROM cpu GROUP BY 1 HAVING stddev(v) > 1",
-			[]string{"date_trunc('hour', time)", "count(*)", "stddev(v)"}},
+		{"SELECT date_trunc('hour', time) AS bucket, count(*), stddev(v) FROM cpu GROUP BY 1 HAVING stddev(v) > 1",
+			[]string{"date_trunc('hour', time) AS bucket", "count(*)", "stddev(v)"}},
 		// mean is avg: tag-keyed is fine (same state as avg).
 		{"SELECT host, mean(v), count(*) FROM cpu WHERE v > 1 GROUP BY host HAVING count(*) > 1 ORDER BY host",
 			[]string{"host", "mean(v)", "count(*)"}},

@@ -15,8 +15,8 @@ func TestShapeStatsRoute(t *testing.T) {
 	}{
 		{"SELECT skewness(v), KURTOSIS(V), kurtosis_pop(v) FROM cpu WHERE host = 'a'",
 			[]string{"skewness(v)", "kurtosis(V)", "kurtosis_pop(v)"}},
-		{"SELECT date_trunc('hour', time), skewness(cpu_user), stddev(cpu_user) FROM cpu GROUP BY 1",
-			[]string{"date_trunc('hour', time)", "skewness(cpu_user)", "stddev(cpu_user)"}},
+		{"SELECT date_trunc('hour', time) AS bucket, skewness(cpu_user), stddev(cpu_user) FROM cpu GROUP BY 1",
+			[]string{"date_trunc('hour', time) AS bucket", "skewness(cpu_user)", "stddev(cpu_user)"}},
 	}
 	for _, c := range cases {
 		m, ok := eligibleShape(c.sql)

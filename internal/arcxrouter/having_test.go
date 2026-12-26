@@ -17,7 +17,7 @@ func TestHavingEligibility(t *testing.T) {
 		{"AND tree", "SELECT host, count(*), sum(x) FROM cpu GROUP BY host HAVING count(*) > 1 AND sum(x) > 2", "count(*) > 1 AND sum(x) > 2"},
 		{"OR tree", "SELECT host, count(*), sum(x) FROM cpu GROUP BY host HAVING count(*) > 1 OR sum(x) > 2", "count(*) > 1 OR sum(x) > 2"},
 		{"parens", "SELECT host, count(*), sum(x) FROM cpu GROUP BY host HAVING (count(*) > 1 OR sum(x) > 2) AND host != 'a'", "(count(*) > 1 OR sum(x) > 2) AND host != 'a'"},
-		{"bucket + HAVING", "SELECT date_trunc('day', time), count(*) FROM cpu GROUP BY 1 HAVING count(*) > 1", "count(*) > 1"},
+		{"bucket + HAVING", "SELECT date_trunc('day', time) AS bucket, count(*) FROM cpu GROUP BY 1 HAVING count(*) > 1", "count(*) > 1"},
 		{"bucket alias referenced in HAVING", "SELECT date_trunc('day', time) AS h, count(*) FROM cpu GROUP BY 1 HAVING h > '2024-01-01T00:00:00Z'", "h > '2024-01-01T00:00:00Z'"},
 		{"HAVING then ORDER BY", "SELECT host, count(*) FROM cpu GROUP BY host HAVING count(*) > 1 ORDER BY 1", "count(*) > 1"},
 		{"spacing is normalised", "SELECT host, count( * ) FROM cpu GROUP BY host HAVING count( * )  >  1", "count(*) > 1"},

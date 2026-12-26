@@ -43,12 +43,12 @@ func TestScanAggPredicateArgs(t *testing.T) {
 }
 
 func TestGroupedAggPredicateArgs(t *testing.T) {
-	sql := "SELECT date_trunc('hour', time), count(*), count_if(cpu_user > 90) FROM cpu WHERE host = 'a' GROUP BY 1"
+	sql := "SELECT date_trunc('hour', time) AS bucket, count(*), count_if(cpu_user > 90) FROM cpu WHERE host = 'a' GROUP BY 1"
 	m, ok := eligibleShape(sql)
 	if !ok {
 		t.Fatalf("should be eligible: %s", sql)
 	}
-	want := []string{"date_trunc('hour', time)", "count(*)", "count_if(cpu_user > 90)"}
+	want := []string{"date_trunc('hour', time) AS bucket", "count(*)", "count_if(cpu_user > 90)"}
 	if !reflect.DeepEqual(m.aggItems, want) {
 		t.Fatalf("items = %v, want %v", m.aggItems, want)
 	}
@@ -100,7 +100,7 @@ func TestPredicateArgDeclines(t *testing.T) {
 	for _, sql := range []string{
 		"SELECT corr(end, i) FROM t",
 		"SELECT arg_max(end, time) FROM t",
-		"SELECT date_trunc('hour', at), count(*), sum(v) FROM t GROUP BY 1",
+		"SELECT date_trunc('hour', at) AS bucket, count(*), sum(v) FROM t GROUP BY 1",
 		"SELECT count(*) FROM t WHERE x + end > 10",
 		"SELECT count(*) FROM t WHERE left > 0",
 		"SELECT count_if(x > 1) FROM t WHERE end > 0",

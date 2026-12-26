@@ -93,8 +93,8 @@ func TestBuildCountDistinctEngineSQL(t *testing.T) {
 			"SELECT host, count(id) FROM read_parquet(['/p.parquet']) GROUP BY 1 HAVING count(DISTINCT id) >= 2"},
 		{"SELECT host, count(DISTINCT id) FROM cpu GROUP BY host ORDER BY count(DISTINCT id) DESC LIMIT 4",
 			"SELECT host, count(DISTINCT id) FROM read_parquet(['/p.parquet']) GROUP BY 1 ORDER BY 2 DESC NULLS LAST LIMIT 4"},
-		{"SELECT date_trunc('hour', time), count(DISTINCT id) FROM cpu GROUP BY 1 ORDER BY 1",
-			"SELECT date_trunc('hour', time), count(DISTINCT id) FROM read_parquet(['/p.parquet']) GROUP BY 1 ORDER BY 1 ASC NULLS LAST"},
+		{"SELECT date_trunc('hour', time) AS bucket, count(DISTINCT id) FROM cpu GROUP BY 1 ORDER BY 1",
+			"SELECT date_trunc('hour', time) AS bucket, count(DISTINCT id) FROM read_parquet(['/p.parquet']) GROUP BY 1 ORDER BY 1 ASC NULLS LAST"},
 	}
 	for _, c := range cases {
 		d := decisionFor(t, c.sql)

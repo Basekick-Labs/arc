@@ -13,7 +13,8 @@ func TestBucketAliasIsAcceptedAndReEmitted(t *testing.T) {
 		sql       string
 		wantAlias string
 	}{
-		{"unaliased still serves", "SELECT date_trunc('hour', time), count(*) FROM cpu GROUP BY 1", ""},
+		// Unaliased, only a call Arc's rewrite leaves alone serves (bn-1a, bucket_name_test.go).
+		{"unaliased quoted column", "SELECT date_trunc('hour', \"time\"), count(*) FROM cpu GROUP BY 1", ""},
 		{"aliased AS time (Grafana)", "SELECT date_trunc('hour', time) AS time, count(*) FROM cpu GROUP BY 1", "time"},
 		{"aliased AS h", "SELECT date_trunc('hour', time) AS h, count(*) FROM cpu GROUP BY 1", "h"},
 		{"aliased + ORDER BY the alias", "SELECT date_trunc('hour', time) AS time, count(*) FROM cpu GROUP BY 1 ORDER BY time", "time"},

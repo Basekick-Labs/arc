@@ -63,13 +63,13 @@ func TestGroupedCountDistinct(t *testing.T) {
 		order  []OrderKey
 		limit  int
 	}{
-		{sql: "SELECT date_trunc('hour', time), count(DISTINCT norad_id) FROM sat GROUP BY 1 ORDER BY 1",
-			items: []string{"date_trunc('hour', time)", "count(DISTINCT norad_id)"},
+		{sql: "SELECT date_trunc('hour', time) AS bucket, count(DISTINCT norad_id) FROM sat GROUP BY 1 ORDER BY 1",
+			items: []string{"date_trunc('hour', time) AS bucket", "count(DISTINCT norad_id)"},
 			order: []OrderKey{{Pos: 1}}},
 		{sql: "SELECT host, count(DISTINCT id) AS ids, avg(v) FROM cpu WHERE v > 1 GROUP BY host",
 			items: []string{"host", "count(DISTINCT id)", "avg(v)"}},
-		{sql: "SELECT date_trunc('minute', time), host, count(DISTINCT id) FROM cpu GROUP BY 1, 2",
-			items: []string{"date_trunc('minute', time)", "host", "count(DISTINCT id)"}},
+		{sql: "SELECT date_trunc('minute', time) AS bucket, host, count(DISTINCT id) FROM cpu GROUP BY 1, 2",
+			items: []string{"date_trunc('minute', time) AS bucket", "host", "count(DISTINCT id)"}},
 		// HAVING on the selected item, by expression and by alias.
 		{sql: "SELECT host, count(DISTINCT id) AS ids FROM cpu GROUP BY host HAVING count(DISTINCT id) > 3",
 			items: []string{"host", "count(DISTINCT id)"}, having: "count(DISTINCT id) > 3"},

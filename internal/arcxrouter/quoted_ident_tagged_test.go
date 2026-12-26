@@ -336,7 +336,7 @@ func TestQuotedEngineSQLIsTheBareQuerys(t *testing.T) {
 	qs = append(qs, qiE2E...)
 	qs = append(qs,
 		`SELECT count(*) FROM "cpu"`, `SELECT count("v") AS "n" FROM "cpu"`, `SELECT max("v") FROM "cpu"`,
-		`SELECT date_trunc('hour', "time"), count(*) FROM "cpu" GROUP BY 1 ORDER BY 1`,
+		`SELECT date_trunc('month', "time"), count(*) FROM "cpu" GROUP BY 1 ORDER BY 1`,
 		`SELECT "host", max("v") FROM cpu GROUP BY "host" HAVING max("v") > 1 ORDER BY max("v") DESC NULLS FIRST LIMIT 3 OFFSET 1`,
 		`SELECT "v" + 1 AS "w", count(*) FROM cpu GROUP BY 1`,
 	)
