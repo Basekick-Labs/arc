@@ -183,11 +183,67 @@ func TestBucketMultiTagDeclines(t *testing.T) {
 		// An unstable HAVING under a cut or an aggregate order.
 		`SELECT ` + mtB + `, "host", "region", count(*) AS "n" FROM "cpu" GROUP BY 1, 2, 3 HAVING arg_max("v", time) > 1 ORDER BY 1 LIMIT 5`,
 		`SELECT ` + mtB + `, "host", "region", count(*) AS "n" FROM "cpu" GROUP BY 1, 2, 3 HAVING arg_max("v", time) > 1 ORDER BY "n"`,
+		// A computed aggregate argument beside a bucket: the builder refuses it, so the
+		// recognizer does too (the census and the planner agree).
+		`SELECT ` + mtB + `, "host", "region", sum("v" + 1) AS "s" FROM "cpu" GROUP BY 1, 2, 3 ORDER BY 1`,
+		`SELECT ` + mtB + `, "host", "region", "zone", sum(strlen("host")) AS "s" FROM "cpu" GROUP BY 1, 2, 3, 4`,
+		`SELECT date_trunc('hour', time), host, region, avg(strlen(host)), count(*) FROM cpu GROUP BY 1, 2, 3 HAVING count(*) > 1`,
 		// A map subscript in the WHERE of a grouped shape.
 		`SELECT ` + mtB + `, "host", "region", count(*) FROM "cpu" WHERE tags['k'] = 'v' GROUP BY 1, 2, 3`,
 	} {
 		if m, ok := eligibleShape(q); ok && m.shape == ShapeScanAggGrouped {
 			t.Errorf("must not match scan_agg_grouped: %s (tags %v)", q, m.tagKeys)
+		}
+	}
+}
+
+// mtComputedArg: a bucket (each form) with zero to four tags beside an aggregate over
+// a computed argument. buildGroupedSQL refuses every one (no evidence for an
+// expression beside a bucket), so the recognizer must too; without the bucket the
+// same aggregates route (ex-1).
+// mtComputedAggs: the ex-1 computed arguments that route without a bucket.
+var mtComputedAggs = []string{"sum(v + 1)", "sum(v - 2)", "sum(2 + v)", "sum(strlen(host))", "max(strlen(host))", "avg(strlen(host))"}
+
+func mtComputedArg() (withBucket, withoutBucket []string) {
+	aggs := mtComputedAggs
+	tags := []string{"host", "region", "zone", "note"}
+	for _, b := range []string{"to_timestamp((epoch_ns(time) // 1000000000 // 300) * 300) AS time", "date_trunc('minute', time) AS b", "date_trunc('hour', time)"} {
+		for nt := 0; nt <= maxTagKeys; nt++ {
+			for _, a := range aggs {
+				items := append([]string{b}, tags[:nt]...)
+				pos := make([]string, nt+1)
+				for i := range pos {
+					pos[i] = string(rune('1' + i))
+				}
+				withBucket = append(withBucket, "SELECT "+strings.Join(items, ", ")+", "+a+", count(*) FROM cpu GROUP BY "+strings.Join(pos, ", "))
+				if nt > 0 && b == "date_trunc('hour', time)" {
+					withoutBucket = append(withoutBucket, "SELECT "+strings.Join(tags[:nt], ", ")+", "+a+", count(*) FROM cpu GROUP BY "+strings.Join(pos[:nt], ", "))
+				}
+			}
+		}
+	}
+	return withBucket, withoutBucket
+}
+
+func TestBucketComputedAggArgDeclines(t *testing.T) {
+	withBucket, withoutBucket := mtComputedArg()
+	for _, q := range withBucket {
+		if m, ok := eligibleShape(q); ok && m.shape == ShapeScanAggGrouped {
+			t.Errorf("must not match scan_agg_grouped: %s", q)
+		}
+		// The same select list with a bare argument still routes: only the
+		// computed argument declines.
+		bare := q
+		for _, a := range mtComputedAggs {
+			bare = strings.Replace(bare, a, "sum(v)", 1)
+		}
+		if _, ok := eligibleShape(bare); !ok {
+			t.Errorf("the bare twin does not route: %s", bare)
+		}
+	}
+	for _, q := range withoutBucket {
+		if m, ok := eligibleShape(q); !ok || m.shape != ShapeScanAggGrouped {
+			t.Errorf("should still route (ex-1): %s", q)
 		}
 	}
 }

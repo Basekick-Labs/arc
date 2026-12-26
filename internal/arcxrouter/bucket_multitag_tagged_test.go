@@ -328,3 +328,34 @@ func TestBucketMultiTagRAW01ArrowServe(t *testing.T) {
 		t.Errorf("diff %q err %v", diff, err)
 	}
 }
+
+// The census and the planner agree: a bucket beside a computed aggregate argument
+// is counted where it declines (group_by, or having with a HAVING), and every
+// eligible bucket shape here builds engine SQL (before, the recognizer took it and
+// buildGroupedSQL refused it, counted as arcx_plan engine_sql).
+func TestBucketComputedAggArgCensusMatchesThePlanner(t *testing.T) {
+	withBucket, withoutBucket := mtComputedArg()
+	for _, q := range append(withBucket, `SELECT date_trunc('hour', time), host, region, avg(strlen(host)), count(*) FROM cpu GROUP BY 1, 2, 3 HAVING count(*) > 1`) {
+		want := "group_by"
+		if strings.Contains(q, "HAVING") {
+			want = "having"
+		}
+		if got, _ := CensusClassifyAt(q, "prod", gfPin); got != want {
+			t.Errorf("%s: census %q, want %q", q, got, want)
+		}
+		if d := Decide(q, "prod", Deps{Mode: ModeShadow, Now: gfPin}); d.Eligible {
+			t.Errorf("%s: routed", q)
+		}
+	}
+	const arr = "['/p.parquet']"
+	for _, q := range append(append([]string{}, mtRouted...), withoutBucket...) {
+		d := Decide(q, "prod", Deps{Mode: ModeShadow, Now: gfPin})
+		if !d.Eligible {
+			t.Errorf("not routed: %s", q)
+			continue
+		}
+		if _, ok := engineSQLFor(d, arr); !ok {
+			t.Errorf("eligible but the builder refuses it: %s", q)
+		}
+	}
+}

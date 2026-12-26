@@ -1603,9 +1603,19 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 	// A bucket composes with up to maxTagKeys tags (mt-1: one tag takes agg-3c's
 	// composite path, two to four the generic row-encoded one; arcX
 	// tests/bucket_multitag_differential.rs on both pins). A bucket beside an ex-1
-	// key has no evidence (none of the ClickBench or Grafana shapes has one).
-	if bucketItem >= 0 && len(exprItems) > 0 {
+	// key has no evidence (none of the ClickBench or Grafana shapes has one). Nor
+	// does a bucket beside a computed aggregate argument: buildGroupedSQL refuses
+	// both, so routing them would count eligible in the census and then decline
+	// at planning (arcx_plan engine_sql). aggExprItem is the builder's own test.
+	if bucketItem >= 0 && (len(exprItems) > 0 || len(exprAggArgs) > 0) {
 		return fail()
+	}
+	if bucketItem >= 0 {
+		for _, it := range items {
+			if _, computed := aggExprItem(it); computed {
+				return fail()
+			}
+		}
 	}
 	nKeys := len(tagItems) + len(exprItems)
 	if bucketItem >= 0 {
