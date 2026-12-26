@@ -403,3 +403,99 @@ func TestSelectDistinctEmpty(t *testing.T) {
 		}
 	}
 }
+
+// The key types the release note names: arcx serves text, SMALLINT, INTEGER, BIGINT
+// and USMALLINT keys (matching the oracle) and declines every other type, as a
+// counted serve decline, keys-only and with an aggregate alike. One measurement per
+// type: a file holding an unsupported type anywhere declines on its schema.
+func TestKeysOnlyKeyTypes(t *testing.T) {
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec("SET GLOBAL TimeZone='UTC'"); err != nil {
+		t.Fatal(err)
+	}
+	base := t.TempDir()
+	types := []struct {
+		ty, expr string
+		serves   bool
+	}{
+		{"VARCHAR", "(r % 3)::VARCHAR", true},
+		{"SMALLINT", "(r % 3)::SMALLINT", true},
+		{"INTEGER", "(r % 3)::INTEGER", true},
+		{"BIGINT", "(r % 3)::BIGINT", true},
+		{"USMALLINT", "(r % 3)::USMALLINT", true},
+		{"TINYINT", "(r % 3)::TINYINT", false},
+		{"UTINYINT", "(r % 3)::UTINYINT", false},
+		{"UINTEGER", "(r % 3)::UINTEGER", false},
+		{"UBIGINT", "(r % 3)::UBIGINT", false},
+		{"HUGEINT", "(r % 3)::HUGEINT", false},
+		{"DOUBLE", "(r % 3)::DOUBLE", false},
+		{"FLOAT", "(r % 3)::FLOAT", false},
+		{"BOOLEAN", "r % 2 = 0", false},
+		{"DATE", "DATE '2024-01-01' + (r % 3)::INTEGER", false},
+		{"TIMESTAMP", "TIMESTAMP '2024-01-01' + to_seconds(r % 3)", false},
+		{"DECIMAL", "(r % 3)::DECIMAL(10,2)", false},
+		{"BLOB", "(r % 3)::VARCHAR::BLOB", false},
+	}
+	for i, c := range types {
+		dir := filepath.Join(base, "prod", fmt.Sprintf("m%d", i), "2024", "01", "01", "00")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		q := fmt.Sprintf(`COPY (SELECT TIMESTAMPTZ '2024-01-01 00:00:00+00' + to_seconds(r) AS time,
+			CASE WHEN r %% 5 = 0 THEN NULL ELSE %s END AS c FROM range(50) t(r)) TO '%s' (FORMAT parquet)`,
+			c.expr, filepath.Join(dir, "a.parquet"))
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("%s: %v", c.ty, err)
+		}
+	}
+	deps := newLocalDeps(t, base)
+	deps.DB = db
+	deps.AllowedDirs = []string{base + "/"}
+	deps.Mode = ModeServe
+	ctx := context.Background()
+	for i, c := range types {
+		meas := fmt.Sprintf("m%d", i)
+		glob, err := storage.GetStoragePath(deps.Storage, "prod", meas)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, q := range []string{
+			"SELECT DISTINCT c FROM " + meas + " ORDER BY 1",
+			"SELECT c FROM " + meas + " GROUP BY 1 ORDER BY 1",
+			"SELECT c, count(*) FROM " + meas + " GROUP BY 1 ORDER BY 1",
+		} {
+			dd := deps
+			rec := &outcomeRecorder{}
+			dd.Metrics = rec
+			dd.ConvertedSQL = strings.Replace(q, "FROM "+meas, "FROM read_parquet("+quotePath(glob)+", hive_partitioning=false, union_by_name=true)", 1)
+			d := Decide(q, "prod", dd)
+			if !d.Eligible {
+				t.Fatalf("%s: not routed", q)
+			}
+			reader, served := RunArrow(ctx, d, dd, ModeServe)
+			if served != c.serves {
+				t.Errorf("%s (%s): served=%v, want %v (outcomes %v)", q, c.ty, served, c.serves, rec.outcomes)
+			}
+			if !served {
+				if len(rec.outcomes) != 1 || rec.outcomes[0] != metrics.ServeDeclined {
+					t.Errorf("%s (%s): outcomes %v, want one decline", q, c.ty, rec.outcomes)
+				}
+				continue
+			}
+			out, err := drainReaderToRecord(reader, ShadowMaxRows)
+			reader.Release()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff, err := dd.compareToOracle(ctx, d, out); err != nil || diff != "" {
+				t.Errorf("%s (%s): diff %q err %v", q, c.ty, diff, err)
+			}
+			out.Release()
+		}
+	}
+}
