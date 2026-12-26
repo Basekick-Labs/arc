@@ -160,9 +160,11 @@ const (
 //
 // It fails closed to the original substring scan whenever tokens cannot be trusted
 // to show what DuckDB parses:
-//   - the router's lexer rejects the SQL (double-quoted identifiers, `--` comments,
-//     several statements, bytes outside its vocabulary) — unlexable SQL is never
-//     eligible anyway, and the census keeps its buckets;
+//   - the router's lexer rejects the SQL (`--` comments, several statements, bytes
+//     outside its vocabulary, and since qi-1 any double-quoted name that is not a
+//     plain identifier: `"a b"`, `"x.y"`, `"q""t"`, a keyword) — unlexable SQL is
+//     never eligible anyway, and the census keeps its buckets. A quoted plain
+//     identifier lexes, as a tokQuoted the token guard reads as the identifier it is;
 //   - the SQL contains `/*` anywhere: DuckDB drops block comments, which breaks token
 //     adjacency (`timezone/**/(…)` is a call), and `7 //* c */ 2` is `/` plus a comment
 //     to DuckDB but `//` then `*` to the router. Comments are never eligible, so this
@@ -291,9 +293,9 @@ func substringSettingGuard(low string) settingGuard {
 //   - null order: `default_null_order`, `null_order` or `default_order` called or set,
 //     or as a literal word.
 //
-// A bare identifier that is neither called nor set is a column in DuckDB's grammar
-// (none of these setting names is a keyword on either pin), so `GROUP BY timezone`
-// and `GROUP BY null_order` pass. Adjacent
+// An identifier, quoted or not, that is neither called nor set is a column in
+// DuckDB's grammar (none of these setting names is a keyword on either pin), so
+// `GROUP BY timezone`, `SELECT "timezone"` and `GROUP BY null_order` pass. Adjacent
 // string literals are joined first (DuckDB joins `'Time'\n'Zone'`). The one literal
 // NOT scanned is a map subscript key — `tags['timezone']`: a COLUMN identifier, `[`,
 // literal, `]`, not followed by another `[` — which is always data, never a setting
@@ -305,7 +307,10 @@ func tokenSettingGuard(toks []token) settingGuard {
 	isPunct := func(i int, c byte) bool {
 		return i >= 0 && i < len(toks) && toks[i].kind == tokPunct && toks[i].punct == c
 	}
-	isIdent := func(i int) bool { return i >= 0 && i < len(toks) && toks[i].kind == tokIdent }
+	// A quoted name is an identifier here (qi-1): `"timezone"('UTC', time)` is the
+	// tz function and `SET "TimeZone"` the setting, to DuckDB. Only the verbs before
+	// a setting (settingVerbBefore) must be keywords.
+	isIdent := func(i int) bool { return i >= 0 && i < len(toks) && isMeasTok(toks[i]) }
 	last := func(id string) string { return id[strings.LastIndexByte(id, '.')+1:] }
 	first := func(id string) string {
 		if j := strings.IndexByte(id, '.'); j >= 0 {
@@ -333,7 +338,7 @@ func tokenSettingGuard(toks []token) settingGuard {
 	}
 
 	for i, t := range toks {
-		if t.kind != tokIdent {
+		if !isIdent(i) {
 			continue
 		}
 		fn := last(t.lower)
@@ -363,7 +368,7 @@ func tokenSettingGuard(toks []token) settingGuard {
 	}
 
 	for i, t := range toks {
-		if t.kind != tokIdent {
+		if !isIdent(i) {
 			continue
 		}
 		fn := last(t.lower)
@@ -390,7 +395,7 @@ func tokenSettingGuard(toks []token) settingGuard {
 		return false
 	}
 	for i, t := range toks {
-		if t.kind == tokIdent && nullOrder(last(t.lower)) && (isPunct(i+1, '(') || settingVerbBefore(toks, i)) {
+		if isIdent(i) && nullOrder(last(t.lower)) && (isPunct(i+1, '(') || settingVerbBefore(toks, i)) {
 			return guardNullOrder
 		}
 	}

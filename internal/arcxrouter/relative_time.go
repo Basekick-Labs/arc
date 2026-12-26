@@ -44,6 +44,10 @@ var nowOperandEnd = map[string]bool{
 // a result outside years 0001-9999, or tokens left over after it. A now()
 // anywhere else is left as it is, and declines as it always did.
 func substituteNow(toks []token, now time.Time) (out []token, lits []string, ok bool) {
+	// The interval arithmetic and the literal's Z are UTC, as DuckDB evaluates them
+	// under Arc's pinned UTC session: a pin carried in another zone would step days
+	// and months by that zone's calendar and print its wall clock as UTC.
+	now = now.UTC()
 	has := false
 	for i := range toks {
 		if isNowCall(toks, i) {
@@ -174,7 +178,8 @@ func rangeOrEqOp(op string) bool {
 	return false
 }
 
-func isTimeIdent(t token) bool { return t.kind == tokIdent && t.lower == timeColumn }
+// isTimeIdent: the time column, a name, so `"time"` is it too.
+func isTimeIdent(t token) bool { return isNameTok(t) && t.lower == timeColumn }
 
 func isIdentTok(t token, lower string) bool { return t.kind == tokIdent && t.lower == lower }
 

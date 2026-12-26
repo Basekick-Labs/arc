@@ -178,6 +178,9 @@ func atScalarExpr(c *cursor) bool {
 		}
 		n, ok := next()
 		return ok && n.kind == tokPunct && (n.punct == '+' || n.punct == '-')
+	case tokQuoted:
+		n, ok := next()
+		return isExprColumnTok(t) && ok && n.kind == tokPunct && (n.punct == '+' || n.punct == '-')
 	}
 	return false
 }
@@ -186,7 +189,7 @@ func atScalarExpr(c *cursor) bool {
 // is_column_ident (not a clause keyword, not a DuckDB reserved word) — that the
 // engine's lexer also reads as ONE identifier (no dot).
 func isExprColumnTok(t token) bool {
-	return t.kind == tokIdent && isBareIdent(t.orig) && !strings.Contains(t.orig, ".") &&
+	return isNameTok(t) && isBareIdent(t.orig) && !strings.Contains(t.orig, ".") &&
 		!isScanKeyword(t.lower) && !duckdbNonColumnKeywords[t.lower] &&
 		t.lower != "between" && t.lower != "like"
 }

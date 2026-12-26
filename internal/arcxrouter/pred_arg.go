@@ -69,7 +69,7 @@ var (
 // predicate rather than a bare column closed by `)` (the agg-6b' form).
 func predArgFollows(c *cursor) bool {
 	i := c.i
-	bare := i+1 < len(c.toks) && c.toks[i].kind == tokIdent &&
+	bare := i+1 < len(c.toks) && isNameTok(c.toks[i]) &&
 		c.toks[i+1].kind == tokPunct && c.toks[i+1].punct == ')'
 	return !bare
 }
@@ -135,7 +135,7 @@ func predArgPrim(c *cursor, b *strings.Builder, depth int, atoms *int) bool {
 	// has no `.` at all.
 	// `between`/`like` are clause words to the engine's lexer (SCAN_CLAUSE_KEYWORDS)
 	// although DuckDB allows them as columns — the engine declines, so does this.
-	if !ok || col.kind != tokIdent || !isBareIdent(col.orig) || strings.Contains(col.orig, ".") ||
+	if !ok || !isNameTok(col) || !isBareIdent(col.orig) || strings.Contains(col.orig, ".") ||
 		isScanKeyword(col.lower) || duckdbNonColumnKeywords[col.lower] ||
 		col.lower == "between" || col.lower == "like" {
 		return false

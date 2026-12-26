@@ -96,9 +96,11 @@ func whereSpan(toks []token) (int, int) {
 	return start, len(toks)
 }
 
-// parenColumn: an identifier that can be a column, undotted.
+// parenColumn: an identifier that can be a column, undotted. A quoted one too:
+// `("time")` is the column to DuckDB, and the pruner reads its range as it reads
+// `(time)`'s (pruning.scanTimeBoundsAt maps a quoted time to the column).
 func parenColumn(t token) bool {
-	return t.kind == tokIdent && isBareIdent(t.orig) && !strings.Contains(t.orig, ".") &&
+	return isNameTok(t) && isBareIdent(t.orig) && !strings.Contains(t.orig, ".") &&
 		!isScanKeyword(t.lower) && !duckdbNonColumnKeywords[t.lower]
 }
 

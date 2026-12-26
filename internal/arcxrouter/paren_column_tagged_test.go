@@ -267,7 +267,7 @@ func TestParenColumnCensus(t *testing.T) {
 	}
 	for _, c := range []struct{ q, want string }{
 		{"SELECT timezone('Europe/Madrid', date_trunc('day', timezone('Europe/Madrid', time))) AS time, avg(usage_idle) AS mean FROM cpu WHERE " + gfWhere + " GROUP BY 1 ORDER BY 1", "tz_setting"},
-		{`SELECT time, "host", "usage_idle" FROM "cpu" WHERE ` + gfWhere + " ORDER BY time ASC", "unlexable"},
+		{`SELECT time, "disk free" FROM "cpu" WHERE ` + gfWhere + " ORDER BY time ASC", "unlexable"},
 		{"SELECT time, v FROM cpu WHERE ((time)) >= '2024-01-01T00:00:00Z'", "fn_other"}, // its bucket before rt-1g
 	} {
 		if got, _ := CensusClassify(c.q, "prod"); got != c.want {
