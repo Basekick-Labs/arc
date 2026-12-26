@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -13,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/rs/zerolog"
 
 	"github.com/basekick-labs/arc/internal/arcxengine"
@@ -183,12 +186,30 @@ func (f olFixture) pruned(t *testing.T, q, meas string) string {
 // keeps counts the fixture rows the predicate keeps under one reading.
 func (f olFixture) keeps(t *testing.T, i int, applied bool) int {
 	t.Helper()
+	return len(f.kept(t, i, applied))
+}
+
+// hourBuckets counts the fixture rows the predicate keeps under one reading by
+// the hour of their stored value: date_trunc('hour') over the naive column, whose
+// stored value is the wall clock.
+func (f olFixture) hourBuckets(t *testing.T, i int, applied bool) map[string]int64 {
+	t.Helper()
+	b := map[string]int64{}
+	for _, r := range f.kept(t, i, applied) {
+		b[r.Truncate(time.Hour).UTC().Format(time.RFC3339Nano)]++
+	}
+	return b
+}
+
+// kept is the fixture rows the predicate keeps under one reading.
+func (f olFixture) kept(t *testing.T, i int, applied bool) []time.Time {
+	t.Helper()
 	p := olPredicates[i]
 	from, to := olTime(t, p.wall0), olTime(t, p.wall1)
 	if applied {
 		from, to = olTime(t, p.applied0), olTime(t, p.applied1)
 	}
-	n := 0
+	var out []time.Time
 	for _, r := range f.rows {
 		lowOK := !r.Before(from)
 		if p.lowerOpen {
@@ -199,36 +220,42 @@ func (f olFixture) keeps(t *testing.T, i int, applied bool) int {
 			highOK = !r.After(to)
 		}
 		if lowOK && highOK {
-			n++
+			out = append(out, r)
 		}
 	}
-	return n
+	return out
 }
 
 // olRun plans q over the pruner's read of meas, checks the planned file list holds
 // every file with a matching row (DuckDB over the unpruned read decides) and, when
-// narrow, fewer than all; runs the engine, and compares it with the oracle over the
-// UNPRUNED read, so a partition the pruner left out shows as a diff. It returns
-// arcx's row count (or count(*) value). Without narrow (a predicate that is no
-// range, such as IN), the read is the unpruned one.
+// narrow, fewer than all; serves it through RunArrow (it must be served), and
+// compares it with the oracle over the UNPRUNED read, so a partition the pruner
+// left out shows as a diff. It returns arcx's row count (or count(*) value), or -1
+// for a shape the router declines with Z literals too. Without narrow (a predicate
+// that is no range, such as IN), the read is the unpruned one.
 func (f olFixture) olRun(t *testing.T, q, meas, pred string, narrow bool) int64 {
 	t.Helper()
-	return f.olServe(t, q, meas, pred, narrow, true)
+	return f.olServe(t, q, meas, pred, narrow, nil)
 }
 
-// olServe is olRun; without oracle it skips the oracle compare and returns the
-// sum of the second column (a footer count) instead.
-func (f olFixture) olServe(t *testing.T, q, meas, pred string, narrow, oracle bool) int64 {
+// olServe is olRun. With check, the query must be routed, and check judges the
+// served record in place of the oracle.
+func (f olFixture) olServe(t *testing.T, q, meas, pred string, narrow bool, check func(arrow.Record)) int64 {
 	t.Helper()
 	ctx := context.Background()
 	full := "read_parquet(" + quotePath(f.glob(t, meas)) + ", hive_partitioning=false)"
 	deps := f.deps
+	deps.Mode = ModeServe
+	deps.Metrics = &outcomeRecorder{}
 	deps.ConvertedSQL = olRead(q, meas, full)
 	if narrow {
 		deps.ConvertedSQL = olRead(q, meas, f.pruned(t, q, meas))
 	}
 	d := Decide(q, "prod", deps)
 	if !d.Eligible {
+		if check != nil {
+			t.Fatalf("%s: not routed", q)
+		}
 		// A shape the router declines with Z literals as well is not this slice's.
 		zq := olOffset.ReplaceAllString(q, "'${1}Z'")
 		zdeps := deps
@@ -236,7 +263,7 @@ func (f olFixture) olServe(t *testing.T, q, meas, pred string, narrow, oracle bo
 		if zq == q || Decide(zq, "prod", zdeps).Eligible {
 			t.Fatalf("%s: not routed, and its Z spelling is", q)
 		}
-		t.Logf("not routed with Z literals either: %s", q)
+		t.Logf("skipped, an existing router gap: the router declines this shape with Z literals too: %s", q)
 		return -1
 	}
 	plan, ok := deps.planEngine(ctx, d)
@@ -271,9 +298,9 @@ func (f olFixture) olServe(t *testing.T, q, meas, pred string, narrow, oracle bo
 	if len(matching) == 0 {
 		t.Fatalf("%s: no file matches: the case is vacuous", q)
 	}
-	reader, err := arcxengine.QueryStream(plan.sql, d.Ctx)
-	if err != nil {
-		t.Fatalf("%s: engine (%v)\n%s", q, err, plan.sql)
+	reader, served := RunArrow(ctx, d, deps, ModeServe)
+	if !served || reader == nil {
+		t.Fatalf("%s: not served by the engine (%v)\n%s", q, deps.Metrics.(*outcomeRecorder).classes, plan.sql)
 	}
 	rec, err := drainReaderToRecord(reader, ShadowMaxRows)
 	reader.Release()
@@ -281,25 +308,27 @@ func (f olFixture) olServe(t *testing.T, q, meas, pred string, narrow, oracle bo
 		t.Fatal(err)
 	}
 	defer rec.Release()
-	if !oracle {
-		c, ok := rec.Column(1).(interface {
-			Value(int) int64
-			IsNull(int) bool
-		})
-		if !ok {
-			t.Fatalf("%s: count column %T", q, rec.Column(1))
+	if check != nil {
+		check(rec)
+		return rec.NumRows()
+	}
+	// This oracle runs the user's date_trunc unrewritten, so it names an unaliased
+	// bucket as the engine does; the served record carries Arc's DuckDB-path name
+	// (bn-1b's relabel). Check that name, and compare values under the oracle's.
+	cmp := rec
+	if rl := d.Relabel; rl.To != "" {
+		if got := rec.ColumnName(rl.Pos); got != rl.To {
+			t.Errorf("%s: served column %d as %q, the relabel names it %q", q, rl.Pos, got, rl.To)
 		}
-		var sum int64
-		for i := 0; i < int(rec.NumRows()); i++ {
-			if !c.IsNull(i) {
-				sum += c.Value(i)
-			}
-		}
-		return sum
+		fields := append([]arrow.Field(nil), rec.Schema().Fields()...)
+		fields[rl.Pos].Name = rl.From
+		md := rec.Schema().Metadata()
+		cmp = array.NewRecordBatch(arrow.NewSchema(fields, &md), rec.Columns(), rec.NumRows())
+		defer cmp.Release()
 	}
 	od := deps
 	od.ConvertedSQL = olRead(q, meas, full)
-	if diff, err := od.compareToOracle(ctx, d, rec); err != nil || diff != "" {
+	if diff, err := od.compareToOracle(ctx, d, cmp); err != nil || diff != "" {
 		t.Errorf("%s: diff %q err %v\n engine %s", q, diff, err, plan.sql)
 	}
 	if strings.HasPrefix(q, "SELECT count(*)") {
@@ -315,17 +344,17 @@ func (f olFixture) olServe(t *testing.T, q, meas, pred string, narrow, oracle bo
 // month and hour (the filtered footer count reconciles the column's zone first).
 // This oracle runs the user's date_trunc, which Arc rewrites at second to day (to
 // TIMESTAMPTZ epoch arithmetic), so over a naive column the hour bucket's type
-// differs from the oracle's: there its counts are checked against the wall
-// reading's rows instead (sumOnNaive).
+// differs from the oracle's: there each bucket's count is checked against the
+// wall reading's rows of that hour, counted in Go, instead (bucketsOnNaive).
 var olPaths = []struct {
 	name, q, suffix string
-	sumOnNaive      bool
+	bucketsOnNaive  bool
 }{
 	{name: "scan", q: "SELECT time, host FROM %s WHERE "},
 	{name: "top-N", q: "SELECT time, host FROM %s WHERE ", suffix: " ORDER BY time DESC LIMIT 4"},
 	{name: "grouped", q: "SELECT host, count(*), avg(usage_idle) FROM %s WHERE ", suffix: " GROUP BY host"},
 	{name: "footer-month", q: "SELECT date_trunc('month', time), count(*) FROM %s WHERE ", suffix: " GROUP BY 1 ORDER BY 1"},
-	{name: "footer-hour", q: "SELECT date_trunc('hour', time), count(*) FROM %s WHERE ", suffix: " GROUP BY 1 ORDER BY 1", sumOnNaive: true},
+	{name: "footer-hour", q: "SELECT date_trunc('hour', time), count(*) FROM %s WHERE ", suffix: " GROUP BY 1 ORDER BY 1", bucketsOnNaive: true},
 	{name: "count", q: "SELECT count(*) FROM %s WHERE "},
 }
 
@@ -346,10 +375,10 @@ func TestOffsetLiteralEndToEnd(t *testing.T) {
 			}
 			for _, path := range olPaths {
 				q := fmt.Sprintf(path.q, m.meas) + p.pred + path.suffix
-				if path.sumOnNaive && !m.applied {
-					if got := f.olServe(t, q, m.meas, p.pred, true, false); got != -1 && got != int64(want) {
-						t.Errorf("%s: buckets count %d rows, the wall reading keeps %d", q, got, want)
-					}
+				if path.bucketsOnNaive && !m.applied {
+					f.olServe(t, q, m.meas, p.pred, true, func(rec arrow.Record) {
+						olCheckHourBuckets(t, q, rec, f.hourBuckets(t, i, false), f.hourBuckets(t, i, true))
+					})
 					continue
 				}
 				got := f.olRun(t, q, m.meas, p.pred, true)
@@ -358,6 +387,43 @@ func TestOffsetLiteralEndToEnd(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// olCheckHourBuckets checks a served date_trunc('hour'), count(*) record bucket
+// for bucket against want (the wall reading's); applied, the other reading's
+// buckets, must differ from want, or the case cannot catch an engine that applied
+// the offset.
+func olCheckHourBuckets(t *testing.T, q string, rec arrow.Record, want, applied map[string]int64) {
+	t.Helper()
+	if maps.Equal(want, applied) {
+		t.Fatalf("%s: both readings give the buckets %v: the case does not tell them apart", q, want)
+	}
+	if rec.NumCols() != 2 {
+		t.Fatalf("%s: %d columns", q, rec.NumCols())
+	}
+	ts, ok := rec.Column(0).(*array.Timestamp)
+	if !ok {
+		t.Fatalf("%s: bucket column %T", q, rec.Column(0))
+	}
+	unit := ts.DataType().(*arrow.TimestampType).Unit
+	cnt, ok := rec.Column(1).(*array.Int64)
+	if !ok {
+		t.Fatalf("%s: count column %T", q, rec.Column(1))
+	}
+	got := map[string]int64{}
+	for r := 0; r < int(rec.NumRows()); r++ {
+		if ts.IsNull(r) || cnt.IsNull(r) {
+			t.Fatalf("%s: row %d has a NULL", q, r)
+		}
+		b := ts.Value(r).ToTime(unit).UTC().Format(time.RFC3339Nano)
+		if _, dup := got[b]; dup {
+			t.Errorf("%s: bucket %v twice", q, b)
+		}
+		got[b] = cnt.Value(r)
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("%s: buckets %v, the wall reading's are %v", q, got, want)
 	}
 }
 
