@@ -47,6 +47,14 @@ Write `now()` for the current time to avoid all of these.
 
 Partition pruning read `time > current_timestamp - INTERVAL '1 hour'` as "the last hour" and left out older partitions. When the measurement has a `current_timestamp` column, DuckDB compares with the column instead, so the query could miss rows. Now a bare `current_timestamp` never narrows the partitions read, on hot-only and tiered reads alike: Arc cannot prove a measurement has no such column across tiers and cluster nodes. The query reads every partition its other conditions allow: the answer is correct, and such queries may read more files than before. **Write `now()` for the current time to keep pruning:** it is unchanged and always prunes. A DELETE keeps its time range when it decided the word means the current time.
 
+## Fix: the measurement schema endpoint names TIME and unsigned integer columns as DuckDB does ([#2130](https://github.com/Basekick-Labs/arc/pull/2130))
+
+**Who is affected:** in practice, no one today. This is a defensive rendering fix. No current Arc write path stores a `TIME` or unsigned integer column in a measurement's field schema: ingest infers only integers, floats, strings, booleans, binary, timestamps and dates; import maps unsigned integers to `BIGINT` and rejects `TIME`; and the schema rebuild skips both.
+
+If such a field ever reaches the schema, `GET /api/v1/databases/:database/measurements/:measurement/schema` and the field-type conflict logs now show `TIME` (or `TIME_NS` for nanosecond precision) and `UTINYINT` … `UBIGINT`, as DuckDB's own `DESCRIBE` does, instead of their Arrow names (`time64[us]`, `uint8` … `uint64`). The Grafana plugin's query builder would then treat the unsigned columns as numbers. The stored schema is unchanged.
+
+Some rarer types (nested types, durations, intervals, naive non-microsecond timestamps) still show non-DuckDB names.
+
 ## Fix: columns whose names contain "timezone", "collate" or "null_order" no longer keep a query off arcx
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
