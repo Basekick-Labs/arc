@@ -35,34 +35,54 @@ arc() { # arc <curl args...>: the body; non-zero when the request failed
 	fi
 }
 
-dbs=$(arc "$ARC/api/v1/databases") || { printf 'ERROR\t-\t-\t%s\n' "listing databases failed"; exit 1; }
-names=$(printf '%s' "$dbs" | jq -er '.databases | map(.name)[]') || {
-	printf 'ERROR\t-\t-\t%s\n' "$dbs"
-	exit 1
+error() { # error <database> <measurement> <detail>
+	printf 'ERROR\t%s\t%s\t%s\n' "$1" "$2" "$3"
+	failed=1
 }
 
-for db in $names; do
+dbs=$(arc "$ARC/api/v1/databases") || { error - - "listing databases failed"; exit 1; }
+if ! printf '%s' "$dbs" | jq -e '.databases | type == "array"' >/dev/null 2>&1; then
+	error - - "$dbs"
+	exit 1
+fi
+if printf '%s' "$dbs" | jq -e '.databases | length == 0' >/dev/null; then
+	echo "find-nul-column-names: no databases" >&2
+	exit 0
+fi
+
+# Names are read one per line, never word-split or glob-expanded: a
+# measurement directory may be called "*" or "a b".
+while IFS= read -r db; do
+	[ -n "$db" ] || continue
 	db_uri=$(jq -rn --arg s "$db" '$s | @uri')
-	ms=$(arc "$ARC/api/v1/databases/$db_uri/measurements") || { printf 'ERROR\t%s\t-\t%s\n' "$db" "listing measurements failed"; failed=1; continue; }
+	ms=$(arc "$ARC/api/v1/databases/$db_uri/measurements") || { error "$db" - "listing measurements failed"; continue; }
 	if ! printf '%s' "$ms" | jq -e '.measurements | type == "array"' >/dev/null 2>&1; then
-		printf 'ERROR\t%s\t-\t%s\n' "$db" "$ms"
-		failed=1
+		error "$db" - "$ms"
 		continue
 	fi
-	mnames=$(printf '%s' "$ms" | jq -r '.measurements[].name')
-	for m in $mnames; do
+	mnames=$(printf '%s' "$ms" | jq -r '.measurements[].name') || { error "$db" - "$ms"; continue; }
+	while IFS= read -r m; do
+		[ -n "$m" ] || continue
 		body=$(jq -n --arg m "$m" '{sql: ("SELECT column_name FROM (DESCRIBE SELECT * FROM \"" + ($m | gsub("\""; "\"\"")) + "\") WHERE contains(column_name, chr(0))")}')
 		out=$(arc -X POST "$ARC/api/v1/query" -H "x-arc-database: $db" -H 'Content-Type: application/json' -d "$body") || {
-			printf 'ERROR\t%s\t%s\t%s\n' "$db" "$m" "query request failed"
-			failed=1
+			error "$db" "$m" "query request failed"
 			continue
 		}
-		if ! printf '%s' "$out" | jq -e '.success == true' >/dev/null 2>&1; then
-			printf 'ERROR\t%s\t%s\t%s\n' "$db" "$m" "$out"
-			failed=1
+		# A measurement with no files answers success with no columns:
+		# nothing was checked, so it is not clean.
+		if ! printf '%s' "$out" | jq -e '.success == true and .columns == ["column_name"]' >/dev/null 2>&1; then
+			error "$db" "$m" "$out"
 			continue
 		fi
-		printf '%s' "$out" | jq -r --arg db "$db" --arg m "$m" '.data[] | "\($db)\t\($m)\t\(.[0] | tojson)"'
-	done
-done
+		found=$(printf '%s' "$out" | jq -r --arg db "$db" --arg m "$m" '.data[] | "\($db)\t\($m)\t\(.[0] | tojson)"') || {
+			error "$db" "$m" "$out"
+			continue
+		}
+		[ -z "$found" ] || printf '%s\n' "$found"
+	done <<EOF
+$mnames
+EOF
+done <<EOF
+$(printf '%s' "$dbs" | jq -r '.databases[].name')
+EOF
 exit $failed

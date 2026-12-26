@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -1601,6 +1602,7 @@ func (h *ContinuousQueryHandler) executeAggregation(ctx context.Context, cq *Con
 	}
 	defer rows.Close()
 
+	h.warnDuplicateResultColumns(cq, rows)
 	records, err := scanCQRecords(rows)
 	if err != nil {
 		return 0, err
@@ -2095,36 +2097,58 @@ func cqUUIDText(v interface{}) interface{} {
 	return v
 }
 
-// scanCQRecords reads a continuous query's result rows into records keyed
-// by column name. A UUID column is written as its text (#440).
-// cqDuplicateColumnError refuses a result with two columns of one name.
-// Rows are keyed by column name, so the later column would silently replace
-// the earlier one. DuckDB hands result names out as C strings, cut at a NUL
-// byte, so a source column "host\x00x" beside "host", or "time\x00x", reaches
-// here as a second "host" or "time" (ingest refuses NUL in names now, but
-// older files and replayed entries can hold them).
-func cqDuplicateColumnError(columns []string) error {
-	seen := make(map[string]struct{}, len(columns))
+// cqDuplicateColumns returns, sorted and each once, the names that occur
+// more than once among a result's columns. Rows are keyed by column name, so
+// the later column of a name wins, which is what a query like
+// SELECT *, date_trunc('hour', time) AS time means. A source column whose
+// name holds a NUL byte also lands here: DuckDB hands result names out as C
+// strings, cut at the NUL, so "host\x00x" beside "host" reads as a second
+// "host" and its value silently replaces the real one. Ingest refuses NUL in
+// names now; older files can still hold them, so the run logs a warning.
+func cqDuplicateColumns(columns []string) []string {
+	seen := make(map[string]int, len(columns))
+	var dups []string
 	for _, c := range columns {
-		if _, dup := seen[c]; dup {
-			return fmt.Errorf("query result has more than one column named %s; "+
-				"select and alias the columns explicitly (a source column whose name holds a NUL byte "+
-				"is returned cut at the NUL: SELECT COLUMNS(c -> NOT contains(c, chr(0))) leaves such columns out)",
-				strconv.Quote(ingest.TruncateColumnName(c)))
+		seen[c]++
+		if seen[c] == 2 {
+			dups = append(dups, c)
 		}
-		seen[c] = struct{}{}
 	}
-	return nil
+	sort.Strings(dups)
+	return dups
 }
 
+// warnDuplicateResultColumns logs, once per run, the result column names
+// that occur more than once; the later column of each is written.
+func (h *ContinuousQueryHandler) warnDuplicateResultColumns(cq *ContinuousQuery, rows *sql.Rows) {
+	columns, err := rows.Columns()
+	if err != nil {
+		return // scanCQRecords reports it
+	}
+	dups := cqDuplicateColumns(columns)
+	if len(dups) == 0 {
+		return
+	}
+	quoted := make([]string, len(dups))
+	for i, d := range dups {
+		quoted[i] = ingest.QuoteColumnName(d)
+	}
+	h.logger.Warn().
+		Int64("query_id", cq.ID).
+		Str("query_name", cq.Name).
+		Strs("columns", quoted).
+		Msg("Continuous query result has more than one column of a name; the later one is written. " +
+			"If the query does not mean that, a source column whose name holds a NUL byte may be cut to this name: " +
+			"run scripts/find-nul-column-names.sh, or leave such columns out with SELECT COLUMNS(lambda c: NOT contains(c, chr(0)))")
+}
+
+// scanCQRecords reads a continuous query's result rows into records keyed
+// by column name. A UUID column is written as its text (#440).
 func scanCQRecords(rows *sql.Rows) ([]map[string]interface{}, error) {
 	// Get column names
 	columns, err := rows.Columns()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get columns: %w", err)
-	}
-	if err := cqDuplicateColumnError(columns); err != nil {
-		return nil, err
 	}
 	uuidCol := cqUUIDColumns(rows, len(columns))
 

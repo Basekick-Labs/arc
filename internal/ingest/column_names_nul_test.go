@@ -85,6 +85,11 @@ func TestBufferBackstopRefusesNULOnLiveWrites(t *testing.T) {
 	err = r.buf.WriteColumnarDirect(context.Background(), "d", "m", map[string][]interface{}{
 		"time": {int64(1760000000000000)}, "a\x00b": {1.0}})
 	require.True(t, errors.Is(err, ErrUnstorableColumnName), "err = %v", err)
+	// WriteColumnarDirectNoWAL skips the WAL but is a live write: skipping
+	// the WAL is not what makes a write a replay.
+	err = r.buf.WriteColumnarDirectNoWAL(context.Background(), "d", "m", map[string][]interface{}{
+		"time": {int64(1760000000000000)}, "a\x00b": {1.0}})
+	require.True(t, errors.Is(err, ErrUnstorableColumnName), "err = %v", err)
 	batch := &TypedColumnBatch{Data: map[string]interface{}{"time": []int64{1760000000000000}, "a\x00b": []float64{1}}}
 	err = r.buf.WriteTypedColumnarDirect(context.Background(), "d", "m", batch, 1)
 	require.True(t, errors.Is(err, ErrUnstorableColumnName), "err = %v", err)

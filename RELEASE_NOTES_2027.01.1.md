@@ -4,7 +4,7 @@
 
 ## Upgrade note (every build): tag and field names containing a NUL byte are refused
 
-**Who is affected:** clients that send a tag key, field key, Prometheus label name, CSV or Parquet column name, or MQTT payload key containing a NUL byte (U+0000), and continuous queries over measurements that already hold such a column. Every build, standalone and cluster. Database and measurement names were already restricted and are unchanged.
+**Who is affected:** clients that send a tag key, field key, Prometheus label name, CSV or Parquet column name, or MQTT payload key containing a NUL byte (U+0000). Every build, standalone and cluster. Database and measurement names were already restricted and are unchanged.
 
 Arc accepted such names on every write path until now, and could not read them back under their own name:
 - Query results cut a column name at the NUL: `a\0b` came back as `a`, and `time\0x` came back as a second `time` column next to the timestamp. DuckDB hands result names out as C strings.
@@ -20,7 +20,6 @@ Now they are refused the way names Arc cannot read back have been refused since 
 | Prometheus remote write | The series is dropped and the others are written. Partial-write `400`. |
 | CSV, Parquet and LP imports | The file is refused with a `400` before anything is written. |
 | MQTT | **Behaviour change:** a payload key padded with NUL bytes (a C struct serialised as JSON, say) used to be stored, and read back under the name cut at the first NUL. That key is now dropped with a warning (at most once every 10 minutes per name), and the rest of the reading is stored. A subscription whose topic mapping has a `tag_name` with a NUL byte is refused on create, and **an existing one fails to start** (`invalid topic mapping`) until the mapping is fixed. |
-| Continuous queries | A run whose result has two columns with the same name now fails with an error naming the column, instead of the later column silently replacing the earlier one. A source column such as `host\0x` next to `host`, or `time\0x`, produces such a result, because the names arrive cut at the NUL: such a run used to "complete", writing `time\0x`'s values as `time` and `host\0x`'s value over the real host. A query that aliases two columns to one name (`SELECT a AS x, b AS x`) now fails the same way. Select and alias the columns explicitly. `SELECT COLUMNS(c -> NOT contains(c, chr(0))) FROM …` leaves out every column whose name holds a NUL. |
 | WAL replay and standby or stream replay | Unchanged. A column that an older binary accepted and acknowledged under such a name is still written on replay, so every node replays an entry the same way whatever its version. |
 
 Other control characters (`\x01`–`\x1f`, `\x7f`) are still accepted: they survive into query results, SQL and the DELETE API intact.
@@ -35,7 +34,7 @@ A spoke running this release cannot create such names through its own ingest.
 
 **Clusters: upgrade the writers first.** A reader forwards a write to the writer before any name check runs, so the refusal takes effect only once every writer runs this release.
 
-**Existing data is not changed.** `scripts/find-nul-column-names.sh` lists every tag and field name holding a NUL byte:
+**Existing data is not changed. Run `scripts/find-nul-column-names.sh` once after upgrading, and fix any NUL-named column it reports.** Such a column can silently shadow a column of the same name in a continuous query's result: DuckDB returns the name cut at the NUL, so `SELECT *` over a measurement with `host\0x` beside `host` returns two `host` columns, and the run writes the later one. The script lists every tag and field name holding a NUL byte:
 - It lists through `GET /api/v1/databases` and `GET /api/v1/databases/{db}/measurements`, so it works on S3, Azure and GCS.
 - It asks `DESCRIBE` for each measurement, so it also finds names that exist only in data files.
 - It prints every failed check as an `ERROR` line and exits non-zero, so a failure never reads as clean.
@@ -44,8 +43,10 @@ A spoke running this release cannot create such names through its own ingest.
 
 Workarounds for existing data:
 - `SELECT *` still returns such columns, under the cut name.
-- `SELECT COLUMNS(c -> NOT contains(c, chr(0))) FROM m` leaves them out.
+- `SELECT COLUMNS(lambda c: NOT contains(c, chr(0))) FROM m` leaves them out (also in a continuous query).
 - A DELETE that fails on such a measurement's hourly files succeeds once compaction has run: compacted files no longer carry the tag list the failure comes from.
+
+**New continuous-query warning.** A continuous query whose result has two columns of one name still writes the later one, as before: `SELECT *, date_trunc('hour', time) AS time` writes the bucketed time. Each such run now logs a warning naming the query and the columns. If a run warns about a column you did not alias twice, a NUL-named source column is the likely cause: run the script above.
 
 ## Fix (every build): DELETE could remove the wrong rows when a measurement has a column named like a SQL time keyword ([#2129](https://github.com/Basekick-Labs/arc/pull/2129))
 

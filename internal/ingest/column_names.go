@@ -97,8 +97,8 @@ func storedColumnNameProblem(name string) string {
 }
 
 // QuoteColumnName is name for a message or log line: as is when it is valid
-// UTF-8, otherwise Go-quoted, so an invalid byte is shown escaped and never
-// written raw. See colname.Quote.
+// UTF-8 with no control byte, otherwise Go-quoted, so an invalid or control
+// byte is shown escaped and never written raw. See colname.Quote.
 func QuoteColumnName(name string) string { return colname.Quote(name) }
 
 // maxShownNameBytes bounds a client-sent name echoed in an answer or a log.

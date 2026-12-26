@@ -13,6 +13,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
+	"github.com/basekick-labs/arc/internal/config"
 	"github.com/basekick-labs/arc/internal/ingest"
 	"github.com/stretchr/testify/require"
 )
@@ -146,4 +147,23 @@ func TestImportsRefuseNULNames(t *testing.T) {
 	ci := newChunkedImport(t, 10)
 	status, body := ci.post(t, "/api/v1/import/csv?db=d&measurement=m&time_format=epoch_s", []byte("time,\"a\tb\"\n1700000000,1\n"))
 	require.Equal(t, http.StatusOK, status, body)
+}
+
+// A deployment with ingest.decimal_columns takes line protocol through the
+// record path (NewRecordNameFilter), not the typed builder: it refuses NUL too.
+func TestLPDecimalDeploymentRefusesNULNames(t *testing.T) {
+	r := newLPWriteRig(t, &config.IngestConfig{DecimalColumns: []string{"trades:price=18,8"}})
+	status, out := r.post(t, "trades price=1.25 1700000000000000000\n"+
+		"trades,t\x00g=x price=2.5 1700000001000000000\n"+
+		"trades price=3.5,a\x00b=1 1700000002000000000\n")
+	require.Equal(t, http.StatusBadRequest, status, out)
+	require.True(t, strings.HasPrefix(out, `{"error":"partial write: 2 points dropped`), out)
+	require.Contains(t, out, `column \"t\\x00g\"`)
+	require.Contains(t, out, `column \"a\\x00b\"`)
+	require.Contains(t, out, ingest.ColumnNameNUL)
+	rows, types := r.stored(t)
+	require.Equal(t, map[string]int64{"trades": 1}, rows)
+	for name := range types["trades"] {
+		require.NotContains(t, name, "\x00")
+	}
 }

@@ -111,7 +111,7 @@ so does the field-schema anchor `_schema/{db}/{m}.parquet`.
 |---|---|---|
 | Result header, JSON / msgpack / Arrow IPC | **Cut at the NUL**: `a\0b` → `a`. Collisions: `time\0x` → a **second `time`** (BIGINT) next to the real timestamp; `host\0x` → two `host`; `f\0` → two `f` | Verbatim. JSON escapes them (`\u0001`, `\t`, `\n`), msgpack keeps the bytes, Arrow keeps the bytes |
 | Column order with `time\0x` | Real `time` first in both observed file orders, including a file where `time\0x` precedes `time`. The anchor is listed first and fixes the order. **With `stable_schema=false`, not measured** | – |
-| Address the column in SQL | **Impossible.** Arc refuses NUL in SQL text ("SQL query must not contain a NUL byte"). The truncated spelling (`SELECT a`) is a Binder Error. Only reachable through `SELECT *` or a `COLUMNS(c -> …)` lambda | Works as a quoted identifier: `SELECT "a<TAB>b"`, `GROUP BY "a\x7fb"` |
+| Address the column in SQL | **Impossible.** Arc refuses NUL in SQL text ("SQL query must not contain a NUL byte"). The truncated spelling (`SELECT a`) is a Binder Error. Only reachable through `SELECT *` or a `COLUMNS(lambda c: …)` | Works as a quoted identifier: `SELECT "a<TAB>b"`, `GROUP BY "a\x7fb"` |
 | `DESCRIBE SELECT * FROM m` | Full name, with `\u0000` | Full name |
 | `SELECT *` / aggregates on other columns | Work | Work |
 | Hourly compaction | **Succeeds**, output names verbatim. **For a NUL tag**: "Failed to read tag metadata from parquet, skipping dedup", and exact-duplicate rows survive (`ctag_nul`: two identical rows in, two out) | Same dedup skip for a **tag** name with any of these bytes. Cause: `isValidIdentifier` (`compaction/dedup.go:157`) accepts only `[A-Za-z0-9_-]`, so a space or `.` in a tag skips dedup the same way. **Not specific to control bytes.** Field names: no effect |
@@ -196,8 +196,8 @@ for an unreadable name:
 | LP import | `import_lp_chunked.go:112` | **400** before any row is written |
 | MQTT payload | `subscriber.go:659` → `StripRecordNames` | Key dropped, reading kept. Rate-limited warning |
 | MQTT topic-mapping `tag_name` | `topic_mapping.go:263` | **400** on subscription create / update |
-| Continuous query output | **not this predicate** (see §4F) | A NUL source column reaches the CQ already truncated; §4F makes a run with duplicate result column names fail |
-| Buffer backstop, live writes | `arrow_writer.go:3829` (skipWAL=false), `4208` (always live) → `unstorableColumnError` | **Widened**: `ErrUnstorableColumnName` for a live path that skipped the filter (§4E) |
+| Continuous query output | **not this predicate** (see §4F) | A NUL source column reaches the CQ already cut at the NUL. Duplicate result names keep later-wins, and the run logs a warning naming them (§4F, decision (b)) |
+| Buffer backstop, live writes | `arrow_writer.go:3847` (`writeColumnarRecord`, `replay=false`), `4226` (typed, always live) → `unstorableColumnError` | **Widened**: `ErrUnstorableColumnName` for a live path that skipped the filter (§4E) |
 | WAL / stream replay | `arrow_writer.go:2954`, `replay_claimed.go:216` → `dropUnstorableColumns` | **Not widened** (§4E): a NUL column an older binary acknowledged is written as it was |
 
 ### B. Fixes that the wider predicate needs
@@ -255,29 +255,55 @@ old replicas keep the column and upgraded ones drop it.
 **Choice:**
 - `dropUnstorableColumns` (WAL and claimed-stream replay) uses `storedColumnNameProblem`, the #1342
   rule unchanged.
-- The **backstop** stays **wide for live writes and narrow only for replay**:
-  - The typed backstop (`writeTypedColumnarRaw`, `arrow_writer.go:4208`) is reached only with
-    `skipWAL=false` (callers `:2790`, `:3013`), so it is always wide.
-  - The columnar backstop (`writeColumnarInternalWithWALCopy`, `:3829`) uses the narrow rule only
-    when `skipWAL=true`. Its only `skipWAL=true` caller is `writeColumnarDirectWithHashes` (`:2969`),
-    reached from WAL replay (`WriteColumnarDirectReplay*`) and from `WriteColumnarDirectNoWAL`, which
-    has no production caller.
+- The **backstop** stays **wide for live writes and narrow only for replay**, and replay is an
+  **explicit flag**, not `skipWAL`. The deep review pointed out that `skipWAL` alone would give a
+  future live caller of `WriteColumnarDirectNoWAL` the replay rule without anyone noticing.
+  - The typed backstop (`writeTypedColumnarRaw`, `arrow_writer.go:4226`) is always live and wide.
+  - The columnar backstop is `writeColumnarRecord` (`:3835`, check at `:3847`), which takes a
+    `replay` argument. `writeColumnarInternalWithWALCopy` is a wrapper that passes `replay=false`.
+    `writeColumnarDirect` / `writeColumnarDirectWithHashes` carry `replay` through. The
+    `WriteColumnarDirectReplay*` family passes `true`; `WriteColumnarDirectNoWAL` passes `false`, and
+    its doc comment says it is a live write for names.
 - Claimed-stream replay flushes directly (`replay_claimed.go:397-408`) and never reaches either
   backstop.
 
-So a live path that forgets the filter still fails the write. Only replay writes an acknowledged NUL
-column.
+So a live path that forgets the filter still fails the write, including `WriteColumnarDirectNoWAL`
+(pinned by a test). Only replay writes an acknowledged NUL column.
 
-### F. Continuous queries: fail a run whose result has duplicate column names (adversarial H1)
+### F. Continuous queries: later-wins plus a warning (adversarial H1; tech-lead decision (b))
 
-A NUL name never reaches the CQ's name filter as NUL. `scanCQRecords` (`continuous_query.go:2100`)
-reads `rows.Columns()`, which DuckDB has already cut at the NUL, and builds a `map[string]any` per row,
-so a later duplicate silently overwrites the earlier one. That is how the probe lost the real `host`
-values.
+A NUL name never reaches the CQ's name filter as NUL. `scanCQRecords` reads `rows.Columns()`, which
+DuckDB has already cut at the NUL, and builds a `map[string]any` per row, so a later duplicate
+overwrites the earlier one. That is how the probe lost the real `host` values.
 
-**Fix:** after `rows.Columns()`, fail the run when two result columns share a name. The error names the
-duplicate, and says that names are cut at a NUL byte and must be selected and aliased explicitly. This
-also turns a genuine `SELECT a AS x, b AS x` from silent data loss into a failed run; release-noted.
+The first implementation failed any run whose result had duplicate column names. The deep review found
+that this breaks CQ shapes that work today:
+- `SELECT *, date_trunc('hour', time) AS time`, where later-wins is what the user means;
+- any JOIN, where `time` appears twice.
+
+Three options were put to the tech lead:
+- **(a)** keep failing;
+- **(b)** keep later-wins and add a warning;
+- **(c)** fail only when a source column contains NUL, checked by `DESCRIBE` before each run.
+
+**Decision: (b).**
+- **Later-wins stays.** A duplicate result column is written as before.
+- **Each such run logs one warning** naming the CQ (`query_id`, `query_name`) and the duplicate
+  column names, escaped. It points at the finder and at
+  `SELECT COLUMNS(lambda c: NOT contains(c, chr(0)))`. This is `warnDuplicateResultColumns` in
+  `continuous_query.go`, called just before `scanCQRecords`.
+
+Why (b):
+- **(a) breaks deployed CQs on upgrade**, and `SELECT *, … AS time` is a legitimate pattern.
+- **(c) costs a `DESCRIBE` per scheduled run**: a LIST plus footer GETs on object storage, every run,
+  for a case only legacy data can produce.
+- **Ingest now refuses new NUL names**, so only existing files, pre-upgrade replay and the file-borne
+  paths (§4C) can carry one.
+- **The finder covers existing data.** The release note tells operators to run it once after
+  upgrading and fix what it reports. The new warning is the signal if one slips through.
+
+**Ledgered, not built:** (c), a cached NUL-source check for CQs (for example, keyed on the
+measurement's anchor fingerprint), if the finder ever reports NUL columns in real deployments.
 
 ### D. Deliberately unchanged
 
@@ -307,12 +333,15 @@ Unit tests:
 | Prometheus series with a NUL label name → partial-write 400 with the reason; another series in the request is written | `api` | Prom |
 | CSV header `"a\x00b"`, Parquet column `a\x00b`, LP-import NUL key → 400, nothing written | `api` | Imports |
 | `StripRecordNames` removes a NUL key and keeps the reading; `validateTopicRule` refuses a NUL `tag_name`; a stored subscription with one fails to start with "invalid topic mapping" | `mqtt` / `ingest` | MQTT, including the upgrade behaviour |
-| CQ over exactly the adversarial source (fields `time\0x`, `a\0b`; tag `host\0x` beside `host`) → the run fails naming the duplicate, and nothing is written; a clean CQ still runs | `api` | §4F |
+| CQ, run-level through `executeAggregation` (real DuckDB, local storage, buffer): `SELECT *, date_trunc('hour', time) AS time` **succeeds** and writes the bucketed time; the warning names `time`, the query id and name. Over exactly the adversarial source (fields `time\0x`, `a\0b`; tag `host\0x` beside `host`): `SELECT host, v` runs with no warning, `SELECT *` runs and warns naming `host` and `time`, and the message points at the finder and the lambda workaround (`cq_duplicate_columns_test.go`) | `api` | §4F, decision (b) |
+| Line protocol through the decimal-columns record path (`ingest.decimal_columns` set): NUL tag and NUL field → partial-write 400, clean point stored | `api` | Record path (`lineprotocol.go:353`) |
+| MQTT, message to stored file: `processMessage` with a JSON payload holding a NUL key → reading stored without it, drop logged with the name escaped. Below the broker: the repo has no embedded MQTT broker, so a real subscription cannot run in a unit test | `mqtt` | MQTT |
+| `WriteColumnarDirectNoWAL` with a NUL column → `ErrUnstorableColumnName` (a live write, not a replay); mutation-tested by passing `replay=true` | `ingest` | Review item 3 |
 | Live `WriteColumnarRecord` and `WriteTypedColumnarDirect` with a NUL column → `ErrUnstorableColumnName` | `ingest` | Decision E, live backstop wide |
 | WAL replay of an entry with a NUL column → **column kept**, rows written; an entry with `Time` → still dropped | `ingest` | Decision E, replay |
 | Every live write path in §4A refuses NUL | `api` | Per-path pins |
-| `colname.Quote("a\x00b") == "\"a\\x00b\""`, `\x01` quoted, `"plain"` unchanged | `colname` | B2 |
-| Finder script against a NUL fixture (live binary): prints the NUL names; prints `ERROR` rows for a failed query instead of reporting clean | script | §7 |
+| `QuoteColumnName` (→ `colname.Quote`): NUL, ESC and DEL Go-quoted; `temp°C` unchanged. The test lives in `ingest` (`TestQuoteColumnNameEscapesControlBytes`); `colname` has no test file | `ingest` | B2 |
+| Finder script: **manual recipe** in §7 (the repo has no shell unit-test harness; its `scripts/test_*.sh` are deployment checks). Run against a live binary on a NUL fixture, plus `shellcheck` | script | §7 |
 
 **Binary run:** rebuild, rerun `probe_ingest.py` (scratchpad) against the new binary. Expect NUL rows
 → 400 and every other control byte unchanged at 204.
@@ -352,6 +381,32 @@ The field-schema route is kept only as a quick partial check, not as the finder.
   listing returns them in a form the query header accepts is untested.
 - Cold-tier files are covered only as far as Arc's own query of the measurement covers them.
 
+**Manual test recipe for the finder** (the repo has no shell unit tests):
+1. Start a binary with auth off on a fresh data dir.
+2. Write a Parquet file with pyarrow into `<root>/<db>/<m>/2026/12/26/07/x.parquet` holding a
+   column `side\0car`. Do the same for a hyphenated measurement (`hy-phen`), a measurement directory
+   named `a b`, and one named `*`.
+3. Add a measurement directory with no files, and one holding a corrupt `.parquet`.
+4. Run `ARC=http://localhost:<port> sh scripts/find-nul-column-names.sh`. Expect:
+   - one finding line per NUL name in `hy-phen` and `sidecar`;
+   - `ERROR` lines for the empty measurement (`columns: []`) and the corrupt file;
+   - `ERROR` lines for `a b` and `*`: Arc's query refuses those names ("Quoted identifier in table
+     position is not a valid database or measurement name"). The point is that they are reported, not
+     skipped, word-split or glob-expanded. Ingest cannot create such names, so they come only from a
+     hand-made directory;
+   - exit status 1.
+
+   Ran 2026-12-26 on the fix-up binary: all of the above, as expected.
+5. Point `ARC` at a closed port: expect `ERROR - - listing databases failed` and exit 1.
+6. Run against an instance with no databases: expect "no databases" on stderr and exit 0.
+7. `shellcheck scripts/find-nul-column-names.sh` must print nothing.
+
+Review fix-ups to the finder:
+- A file-less measurement answers `success:true, columns:[]`, which is now an `ERROR`, not clean.
+- Names are read line by line, never word-split or glob-expanded.
+- The final jq's exit status is checked.
+- No databases is reported cleanly.
+
 **Why not an admin endpoint or a startup scan.**
 - An admin endpoint is new auth surface and new code for a one-time audit that two existing read
   routes already answer.
@@ -362,8 +417,10 @@ The field-schema route is kept only as a quick partial check, not as the finder.
 
 **What happens to existing NUL names today and after this change.** Reads are unchanged by this slice.
 - **Queries:** `SELECT *` works, with the header cut at the NUL. To exclude such columns:
-  `SELECT COLUMNS(c -> NOT contains(c, chr(0))) FROM m`. To read one under a new name:
-  `SELECT COLUMNS(c -> c LIKE 'time_x') AS v FROM m`, because LIKE's `_` matches the NUL. Both were
+  `SELECT COLUMNS(lambda c: NOT contains(c, chr(0))) FROM m`. To read one under a new name:
+  `SELECT COLUMNS(lambda c: c LIKE 'time_x') AS v FROM m`, because LIKE's `_` matches the NUL. Use the
+  `lambda` form: the arrow form `c -> …` warns on DuckDB 1.5.6 and is a Binder Error on 2.0.0. Both
+  forms of the workaround were verified on both pins. Both were
   validated through `/api/v1/query`.
 - **Compaction:** succeeds. A NUL tag disables dedup for the partition, with a warning, and duplicate
   rows are kept.
@@ -401,17 +458,18 @@ No config key is added or newly read.
 | Cluster, no compaction | Yes, on the writer for live ingest (a reader forwards writes to the writer, and the filter runs where the handler runs). Replay is deliberately unchanged (§4E) | `ColumnNameProblem` is pure. Mixed version: an old writer still accepts NUL; replicas replay it identically on every version (delta row 1) |
 | Cluster + compaction + `server.tls_enabled` / `cluster.tls_enabled` | Same as cluster. TLS does not touch names | – |
 | `mqtt.enabled=true` | Yes: `StripRecordNames`, and `compileTopicMapping` at subscriber construction | `topicMappingErr` is surfaced on start (`subscriber.go:187`): existing handling |
+| Continuous queries enabled | Yes: `warnDuplicateResultColumns` on every run, before `scanCQRecords`. Writes are unchanged (later-wins) | `rows` is non-nil after the `QueryContext` error check. `cq` is non-nil in both callers. A `rows.Columns()` error skips the warning, and `scanCQRecords` reports it as before |
 | Edge-sync hub | No: C is deferred | – |
 | `query.stable_schema=false` | Ingest unaffected. Only the finder needs its fallback | – |
 
 | Change | What the old form guaranteed | Who relied on it (file:line) | Still true? |
 |---|---|---|---|
 | 1. **Condition widened:** `ColumnNameProblem` refuses NUL | Replay drops exactly the names live ingest refuses. "replay must write what every replica of the entry writes" | `column_names.go:107-114` (`dropUnstorableColumns`), `arrow_writer.go:2954`, `replay_claimed.go:216` | **Deliberately split** (§4E): replay keeps `storedColumnNameProblem`, so every version replays an entry identically. New invariant: live refusals ⊇ replay drops. That is no longer equality. Reviewer: confirm no code assumes equality (for example, a test that feeds live-refused names into replay) |
-| 2. Backstop split by `skipWAL` | The backstop refused everything live ingest refuses ("every ingest path drops or refuses such names first, so it means a path that does not", `column_names.go:140-142`), and the same set on replay | `arrow_writer.go:3829`, `4208` | **True for live writes** (wide). On replay (`skipWAL=true`, columnar only) it applies the stored rule, as `dropUnstorableColumns` does just before it (`:2954`). The comment is rewritten to say so |
+| 2. Backstop split by an explicit `replay` flag | The backstop refused everything live ingest refuses ("every ingest path drops or refuses such names first, so it means a path that does not", `column_names.go`), and the same set on replay | `arrow_writer.go:3847` (columnar, `writeColumnarRecord`), `:4226` (typed) | **True for every live write**, `WriteColumnarDirectNoWAL` included (it skips the WAL but passes `replay=false`). Only the `WriteColumnarDirectReplay*` family passes `replay=true` and gets the stored rule, which `dropUnstorableColumns` has already applied (`:2962`). Comments rewritten |
 | 3. Condition widened: topic-mapping compile | A stored subscription that was valid at create stays startable | `topic_mapping.go:168` via `subscriber.go:85` | **No**: a stored NUL `tag_name` now fails start. Documented upgrade behaviour (#1342 did the same for `Time`) |
-| 4. **New refusal:** a CQ result with duplicate column names fails the run (§4F) | `scanCQRecords` built a map per row; a duplicate name silently overwrote the earlier column | `continuous_query.go:2100-2131` | **No** for such a CQ (NUL-truncated names, or a literal duplicate alias). Data loss turned into a failed run. Documented |
+| 4. **New warning, unchanged writes:** a CQ result with duplicate column names (§4F, decision (b)) | `scanCQRecords` built a map per row; a duplicate name overwrote the earlier column (later-wins) | `continuous_query.go` `scanCQRecords` | **Yes:** later-wins is unchanged, so `SELECT *, … AS time` and JOINs run as before. Each such run now also logs one warning naming the CQ and the columns. Observability only: the warning cannot fail the run (a `Columns()` error returns silently) |
 | 5. **Implicit invariant:** `newColumnName`'s `default:` meant "not UTF-8" | Only two non-empty problems existed besides time | `lp_typed.go:742-744` | No. Fixed by B1, pinned by a test |
-| 6. Display: `colname.Quote` escapes more | Raw output for valid UTF-8 | `column_names.go:135` (log fields), `prometheus_remote_write.go:905`. No equality comparison on the output (grepped) | Display only. No control flow reads it |
+| 6. Display: `colname.Quote` escapes more | Raw output for valid UTF-8 | Every caller, grepped: `ingest.quoteColumnNames` (`arrow_writer.go:2966`, `replay_claimed.go:220`), `iceberg/scheduler.go:1309`, `api/prometheus_remote_write.go:905`, `api/partial_write.go:45`, `api/continuous_query.go` (new warning), `mqtt/subscriber.go:669`, `:698`. All are log fields or messages; no equality comparison on the output | Display only. No control flow reads it |
 | 7. Comment rewritten (`column_names.go` header) | Lists the kinds Arc refuses | Readers of #1342 reasoning | Kept, extended by one kind with the C-string reason |
 | 8. Precedent cited: "as #1342" | The #1342 refusal table | `RELEASE_NOTES_2027.01.1.md:6472` | Grepped: the call sites in §4A are the ones #1342 lists, except continuous queries. #1342's CQ check is unchanged, but NUL never reaches it (§4F). The file-borne paths were **not** in #1342 either (§4C, deferred) |
 
@@ -440,5 +498,18 @@ left accepted. Its findings and how each was resolved:
 | H2 | The finder gave false "clean" answers. `/api/v1/measurements` is empty on object storage; `-sf` plus `[]?` swallow 404 and 503; the schema route misses data-file-only names; a bare `FROM m` breaks on hyphens | §7 rewritten: database and measurement listing routes, `DESCRIBE … "<m>"` with `contains(…, chr(0))`, every failure printed, admin token and cost stated. Committed as `scripts/find-nul-column-names.sh` |
 | M1 | Keep the backstop wide for live writes; narrow only for replay | §4E revised. The typed backstop is always live and wide; the columnar backstop is narrow only at `skipWAL=true`. The "Cost" paragraph is gone |
 | M2 | List every file-borne path | §2a, §4C and the release note list sync push, the relay hub poll, bundle import, backup restore and cluster replication. All deferred (a spoke retries to its cap, then marks the file failed) |
-| M3 | This is hygiene, not arcx's safety boundary; readers forward before the filter | §0 framing; release note says the refusal is effective once every writer is upgraded, and that arcX nul-1 is required regardless |
+| M3 | This is hygiene, not arcx's safety boundary; readers forward before the filter | §0 framing, including that arcX nul-1 is required regardless (internal; the public release note deliberately does not mention arcx). The release note says the refusal takes effect once every writer is upgraded |
 | LOW | `arc:tags` comma follow-up already fixed (#1258, `writableTagColumns`); state the MQTT change plainly; note the `partial write:` 400 body | Follow-up dropped; both notes are in the release note |
+
+## 12. Post-implementation deep review (2026-12-26): APPROVE WITH CHANGES
+
+No blocker or high finding. Applied in one fix-up commit:
+
+| # | Finding | Resolution |
+|---|---|---|
+| 1 | Finder: a file-less measurement read as clean; `for m in $mnames` word-splits and globs; the final jq's status was unchecked; no databases exited 1 | All fixed (§7). The repo has no shell unit tests, so §7 carries a manual recipe; shellcheck is clean |
+| 2 | `COLUMNS(c -> …)` warns on 1.5.6 and is a Binder Error on 2.0.0 | `COLUMNS(lambda c: …)` everywhere (CQ warning text, release note, plan), verified on both pins and through Arc |
+| 3 | `skipWAL` doubled as "replay": a future live caller of `WriteColumnarDirectNoWAL` would silently get the replay rule | Explicit `replay` flag (§4E); NoWAL is documented as live and pinned by a test |
+| 4 | No route test for the line-protocol decimal-columns path; no end-to-end MQTT test | Both added (§6). MQTT runs from message to stored file below the broker, because the repo has no embedded broker |
+| 5 | Nits: function placement, `QuoteColumnName` doc, plan drift (line numbers, §6 claims, §11 M3, delta row 6) | Fixed |
+| 6 | The CQ duplicate-name failure breaks `SELECT *, … AS time` and JOINs | Tech-lead decision (b): later-wins plus a warning (§4F) |

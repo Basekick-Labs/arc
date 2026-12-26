@@ -2887,19 +2887,27 @@ func (b *ArrowBuffer) WriteColumnarRecord(ctx context.Context, database string, 
 // rows it replays are still in the WAL file, which recovery keeps when the
 // barrier flush fails — and uses WriteColumnarDirectReplay instead, with an
 // empty identity for an untracked entry.
+//
+// It is a LIVE write for column names: the buffer refuses every name
+// ColumnNameProblem refuses, NUL included. Only the WriteColumnarDirectReplay
+// family writes an acknowledged NUL-named column; a caller replaying data an
+// older binary accepted must use that family, not this.
 func (b *ArrowBuffer) WriteColumnarDirectNoWAL(ctx context.Context, database, measurement string, columns map[string][]interface{}) error {
-	return b.writeColumnarDirect(ctx, database, measurement, columns, "", nil, false)
+	return b.writeColumnarDirect(ctx, database, measurement, columns, "", nil, false, false)
 }
 
-func (b *ArrowBuffer) writeColumnarDirect(ctx context.Context, database, measurement string, columns map[string][]interface{}, walIdentity string, tagColumns []string, hasWALCopy bool) error {
+func (b *ArrowBuffer) writeColumnarDirect(ctx context.Context, database, measurement string, columns map[string][]interface{}, walIdentity string, tagColumns []string, hasWALCopy, replay bool) error {
 	var hashes []string
 	if len(walIdentity) == walTrackedIdentityHexLen {
 		hashes = []string{walIdentity}
 	}
-	return b.writeColumnarDirectWithHashes(ctx, database, measurement, columns, hashes, tagColumns, hasWALCopy)
+	return b.writeColumnarDirectWithHashes(ctx, database, measurement, columns, hashes, tagColumns, hasWALCopy, replay)
 }
 
-func (b *ArrowBuffer) writeColumnarDirectWithHashes(ctx context.Context, database, measurement string, columns map[string][]interface{}, walHashes []string, tagColumns []string, hasWALCopy bool) error {
+// writeColumnarDirectWithHashes writes columns that skip the WAL. replay says
+// they are a WAL or stream entry an older binary may have acknowledged, held
+// to the stored name rule (storedColumnNameProblem) rather than the live one.
+func (b *ArrowBuffer) writeColumnarDirectWithHashes(ctx context.Context, database, measurement string, columns map[string][]interface{}, walHashes []string, tagColumns []string, hasWALCopy, replay bool) error {
 	// #590: WAL crash replay feeds
 	// RAW client payloads that never went through the live decode path's
 	// post-processing. Apply it here so replayed data behaves exactly like
@@ -2966,7 +2974,7 @@ func (b *ArrowBuffer) writeColumnarDirectWithHashes(ctx context.Context, databas
 		TagColumns:  tagColumns,
 		Columnar:    true,
 	}
-	return b.writeColumnarInternalWithWALCopy(ctx, database, record, true, walHashes, hasWALCopy)
+	return b.writeColumnarRecord(ctx, database, record, true, walHashes, hasWALCopy, replay)
 }
 
 // WriteColumnarDirectReplay is WriteColumnarDirectNoWAL for WAL recovery, with
@@ -2998,9 +3006,9 @@ func (b *ArrowBuffer) WriteColumnarDirectReplayWithTagColumns(ctx context.Contex
 				return fmt.Errorf("replayed WAL row range length %d does not match column length %d", end-start, len(column))
 			}
 		}
-		return b.writeColumnarDirectWithHashes(ctx, database, measurement, columns, []string{walIdentity}, tagColumns, true)
+		return b.writeColumnarDirectWithHashes(ctx, database, measurement, columns, []string{walIdentity}, tagColumns, true, true)
 	}
-	return b.writeColumnarDirect(ctx, database, measurement, columns, walIdentity, tagColumns, true)
+	return b.writeColumnarDirect(ctx, database, measurement, columns, walIdentity, tagColumns, true, true)
 }
 
 // WriteTypedColumnarDirect writes a pre-typed column batch to the buffer,
@@ -3818,19 +3826,25 @@ func (b *ArrowBuffer) writeColumnarInternal(ctx context.Context, database string
 }
 
 func (b *ArrowBuffer) writeColumnarInternalWithWALCopy(ctx context.Context, database string, record *models.ColumnarRecord, skipWAL bool, inheritedWALHashes []string, inheritedWALCopy bool) error {
+	return b.writeColumnarRecord(ctx, database, record, skipWAL, inheritedWALHashes, inheritedWALCopy, false)
+}
+
+// writeColumnarRecord is writeColumnarInternalWithWALCopy with replay
+// explicit. skipWAL alone does not mean replay: WriteColumnarDirectNoWAL also
+// skips the WAL and is a live write.
+func (b *ArrowBuffer) writeColumnarRecord(ctx context.Context, database string, record *models.ColumnarRecord, skipWAL bool, inheritedWALHashes []string, inheritedWALCopy, replay bool) error {
 	// Every ingest path refuses these names before here (#1342, #1475); this
 	// is the backstop, before any WAL work, so a path that misses the check
 	// fails the write instead of storing a column nothing can read back, or
 	// a database or measurement its buffer key cannot tell apart from another.
-	// skipWAL is replay (WriteColumnarDirectReplay; WriteColumnarDirectNoWAL
-	// has no production caller), held to the narrower stored rule that
-	// dropUnstorableColumns has already applied: a NUL-named column an older
-	// binary acknowledged is written as it was.
+	// A replay is held to the narrower stored rule that dropUnstorableColumns
+	// has already applied: a NUL-named column an older binary acknowledged is
+	// written as it was.
 	if err := unstorableKeyError(database, record.Measurement); err != nil {
 		return err
 	}
 	for name := range record.Columns {
-		if err := unstorableColumnError(record.Measurement, name, skipWAL); err != nil {
+		if err := unstorableColumnError(record.Measurement, name, replay); err != nil {
 			return err
 		}
 	}
@@ -4209,7 +4223,7 @@ func (b *ArrowBuffer) writeTypedColumnarRaw(ctx context.Context, database, measu
 		return err
 	}
 	for name := range typedColumns.Data {
-		if err := unstorableColumnError(measurement, name, skipWAL); err != nil {
+		if err := unstorableColumnError(measurement, name, false); err != nil { // typed writes are always live
 			return err
 		}
 	}
