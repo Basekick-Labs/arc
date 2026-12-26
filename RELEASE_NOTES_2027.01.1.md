@@ -48,8 +48,6 @@ Workarounds for existing data:
 
 **New continuous-query warning.** A continuous query whose result has two columns of one name still writes the later one, as before: `SELECT *, date_trunc('hour', time) AS time` writes the bucketed time. Each such run now logs a warning naming the query and the columns. If a run warns about a column you did not alias twice, a NUL-named source column is the likely cause: run the script above.
 
-## Improved (every build): time literals with a UTC offset narrow the partitions a query reads; arcx serves them ([#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR))
-
 ## Improved (every build): time literals with a UTC offset narrow the partitions a query reads; arcx serves them ([#2137](https://github.com/Basekick-Labs/arc/pull/2137))
 
 **Who is affected:** every build, for the partition pruning and DELETE changes; Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode, for the arcx change.
