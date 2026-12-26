@@ -1,6 +1,7 @@
 # Ingest: refuse NUL in tag and field names: plan (measurements first)
 
 > **Status:** PLAN, adversarially reviewed: **BUILD WITH CHANGES** (verdict and resolutions in §11).
+> Implemented on this branch.
 > Sections below are revised to the resolved design. Branch `fix/ingest-nul-names`, based on
 > `origin/main` @ `337885cd`.
 > `docs/progress/` is gitignored. This file is force-added (`git add -f`) because the tech lead
@@ -333,7 +334,8 @@ existing APIs, based on the reviewer's tested `finder2.sh`.**
   predicate is verified on both DuckDB pins (1.5.6 and 2.0.0). DESCRIBE reads every footer the query
   reads, so names that exist only in data files are found.
 - **Every failure is printed** as an `ERROR` row. No `-f`, no `[]?`: a 404 or 503 is never "clean".
-- Needs an **admin token** when auth is on, because the listing routes are admin.
+- Needs an **admin token** when auth is on. The listing routes take read auth, but they answer only
+  for what the token may read, so a narrower token checks less without saying so.
 - Costs one LIST plus one footer GET per file on object storage.
 
 Why the first draft's finder was wrong (adversarial H2, each reproduced by the reviewer):
