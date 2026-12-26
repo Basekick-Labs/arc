@@ -70,6 +70,8 @@ Arc rewrites `date_trunc('hour', time)` (and `time_bucket`) into epoch arithmeti
 
 ## New: arcx declines carry a reason class; new metric `arcx_decline{mode,class}` ([#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR))
 
+## New: arcx declines carry a reason class, counted in a new `arcx_decline` metrics table ([#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR))
+
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds report the new table as all zeros.
 
 When the router sends a query to arcx and the engine declines it, DuckDB answers. Until now Arc counted that (`arcx_shadow.declined`, `arcx_serve.declined`) but could not say why: the engine sent no reason. The engine now sends one, starting with a class (arcX ur-1).
@@ -85,8 +87,8 @@ When the router sends a query to arcx and the engine declines it, DuckDB answers
   - `shape`: the query binds, but arcx does not serve the construct;
   - `grammar`: arcx's template matcher did not recognise the query. This class is the least precise: it reports the last matcher tried.
 - **Arc's own labels:** `unknown` means the engine sent no reason. An arcx engine built before this release does that, so a mixed build reports every decline as `unknown`. `unrecognized` means the reason did not start with a class this Arc knows, as from a newer engine.
-- **The new table.** The JSON metrics endpoint has a new `arcx_decline` table: for `shadow` and `serve`, how many declines fell in each class. Each row also has an `invalid` cell, which should stay 0, and the table has a top-level `invalid`. **Each row sums to that mode's `declined` count** (`arcx_shadow.declined`, `arcx_serve.declined`), which is unchanged.
-- **Logs:** the decline log lines (shadow at warn level, `arcx shadow: engine declined an eligible shape`; serve at debug level, `engine declined an eligible shape; falling back to DuckDB`) gain a `decline_class` field and carry the engine's reason in `error`. Like every logged error, the reason keeps only its first line and has quoted values masked. The engine keeps file paths and other content read from files out of the reason.
+- **The new table.** The JSON metrics snapshot has a new `arcx_decline` table (mode × class): for `shadow` and `serve`, how many declines fell in each class. Each row also has an `invalid` cell, which should stay 0, and the table has a top-level `invalid`. **At rest, each row equals that mode's `declined` count** (`arcx_shadow.declined`, `arcx_serve.declined`), which is unchanged. A snapshot taken under load may show the row ahead by the declines in flight, so do not alert on exact equality.
+- **Logs:** the decline log lines (shadow at warn level, `arcx shadow: engine declined an eligible shape`; serve at debug level, `engine declined an eligible shape; falling back to DuckDB`) gain a `decline_class` field and carry the engine's reason in `error`. Like every logged error, the reason keeps only its first line and has quoted values masked. The reason can name a column or other identifier from the user's query (as the shadow line's `sql` field already does), never file content: the engine keeps file paths and anything read from files out of it.
 - The table is not exported in Prometheus format yet, like the other arcx counters.
 - The router still treats every decline the same way: DuckDB answers. Nothing depends on the class except the counter and the log.
 

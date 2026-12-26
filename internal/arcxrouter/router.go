@@ -158,7 +158,7 @@ type Metrics interface {
 	// ArcxDecline: the engine declined a query it was handed, in `mode`
 	// (metrics.DeclineMode{Shadow,Serve}), under `class` (ErrUnsupported.Class).
 	// The ONLY way a decline is counted: it moves arcx_decline[mode][class] and that
-	// mode's `declined` bucket together, so each arcx_decline row sums to it.
+	// mode's `declined` bucket together, so each arcx_decline row equals it at rest.
 	ArcxDecline(shape, mode, class string)
 	ArcxLatency(engine, shape string, micros int64)
 }

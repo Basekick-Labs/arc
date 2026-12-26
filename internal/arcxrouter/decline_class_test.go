@@ -16,11 +16,31 @@ import (
 
 // Every class the parser can return is a cell of the closed arcx_decline set, and
 // every cell has a producer: a class missing from metrics would count as `invalid`
-// silently (the counting call sites sit behind the arcx_engine tag).
+// silently (the counting call sites sit behind the arcx_engine tag). Compared as
+// SETS: a class the engine adds later is appended after Arc's own cells there (the
+// index is the slot), so the two orders legitimately differ.
 func TestDeclineClassesMatchTheMetricsSet(t *testing.T) {
-	produced := append(arcxengine.DeclineClasses(), arcxengine.ClassUnknown, arcxengine.ClassUnrecognized)
-	if got, want := strings.Join(produced, ","), strings.Join(metrics.ArcxDeclineClasses(), ","); got != want {
-		t.Fatalf("parser classes %s\nmetrics classes %s", got, want)
+	produced := map[string]bool{arcxengine.ClassUnknown: true, arcxengine.ClassUnrecognized: true}
+	for _, c := range arcxengine.DeclineClasses() {
+		if produced[c] {
+			t.Fatalf("engine class %q repeats or collides with an Arc label", c)
+		}
+		produced[c] = true
+	}
+	cells := map[string]bool{}
+	for _, c := range metrics.ArcxDeclineClasses() {
+		if cells[c] {
+			t.Fatalf("metrics class %q repeats", c)
+		}
+		cells[c] = true
+		if !produced[c] {
+			t.Errorf("metrics cell %q has no producer", c)
+		}
+	}
+	for c := range produced {
+		if !cells[c] {
+			t.Errorf("class %q is not a metrics cell: it would count as invalid", c)
+		}
 	}
 }
 
@@ -112,12 +132,16 @@ func TestEngineDeclineWiring(t *testing.T) {
 			t.Fatalf("router.go: %s must hold the one %s", c.fn, c.want)
 		}
 	}
+	for _, bad := range []string{"metrics.ServeDeclined", "metrics.ShadowDeclined"} {
+		if strings.Contains(router, bad) {
+			t.Fatalf("router.go names %s: declines are counted only through ArcxDecline", bad)
+		}
+	}
+	// The hook names ServeDeclined only to refuse it (TestArcxServeOutcomeRefusesDeclined).
 	hook := src("../api/arcx_hook.go")
-	for _, f := range []struct{ name, body string }{{"router.go", router}, {"arcx_hook.go", hook}} {
-		for _, bad := range []string{"metrics.ServeDeclined", "metrics.ShadowDeclined"} {
-			if strings.Contains(f.body, bad) {
-				t.Fatalf("%s names %s: declines are counted only through IncArcxDecline", f.name, bad)
-			}
+	for _, bad := range []string{"IncArcxServeOutcome(metrics.ServeDeclined)", "IncArcxShadowOutcome(metrics.ShadowDeclined)", "metrics.ShadowDeclined"} {
+		if strings.Contains(hook, bad) {
+			t.Fatalf("arcx_hook.go names %s: declines are counted only through IncArcxDecline", bad)
 		}
 	}
 	if !strings.Contains(hook, "metrics.Get().IncArcxDecline(mode, class)") {

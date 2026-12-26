@@ -9,8 +9,10 @@
 // buckets sum to engine calls, and a second dimension there would break that.
 //
 // INVARIANT: for each mode, the sum of its row (invalid cell included) equals that
-// mode's `declined` bucket. IncArcxDecline is the only producer of either, and it
-// bumps both. Both label sets are CLOSED and APPEND-ONLY: the index is the slot.
+// mode's `declined` bucket AT REST. IncArcxDecline is the only producer of either and
+// bumps both, but as two atomics, cell first: a snapshot taken under load may show
+// the row ahead by the declines in flight. Alert on drift that persists, never on
+// exact equality. Both label sets are CLOSED and APPEND-ONLY: the index is the slot.
 
 package metrics
 
@@ -23,8 +25,10 @@ const (
 )
 
 // Decline classes: the engine's closed set (arcx.h, ur-1), then Arc's own labels.
-// The arcxrouter package cross-checks these against arcxengine's parser (the
-// counting call sites sit behind the arcx_engine tag, which Arc's CI never compiles).
+// A class the engine adds later is APPENDED after the existing cells (after
+// `unrecognized`), never inserted: the index is the slot. The arcxrouter package
+// cross-checks these, as a set, against arcxengine's parser (the counting call sites
+// sit behind the arcx_engine tag, which Arc's CI never compiles).
 const (
 	DeclineClassOracle       = "oracle"
 	DeclineClassBudget       = "budget"

@@ -418,6 +418,13 @@ func (m arcxMetrics) ArcxServeOutcome(shape, outcome string) {
 	// Kept out of the shadow counters so a serve-mode dashboard does not report
 	// "shadow errors" while no shadow run exists. Only the alarm bucket logs: the
 	// router already logged the cause, and `served` fires on every served query.
+	if outcome == metrics.ServeDeclined {
+		// A decline counts only through ArcxDecline, which moves arcx_decline with
+		// it; one counted here would leave the serve row behind `declined` for good.
+		m.logger.Error().Str("shape", shape).
+			Msg("arcx serve: a decline reached ArcxServeOutcome; not counted (declines count through ArcxDecline)")
+		return
+	}
 	metrics.Get().IncArcxServeOutcome(outcome)
 	if outcome == metrics.ServeError {
 		m.logger.Warn().Str("shape", shape).Msg("arcx serve: error metric")
@@ -446,7 +453,7 @@ func (m arcxMetrics) ArcxShadowSkipped(shape, reason string) {
 }
 func (m arcxMetrics) ArcxDecline(shape, mode, class string) {
 	// One call moves arcx_decline[mode][class] and the mode's `declined` bucket, so
-	// the row and the bucket cannot drift. The router already logged the decline.
+	// the row equals the bucket at rest. The router already logged the decline.
 	metrics.Get().IncArcxDecline(mode, class)
 }
 func (m arcxMetrics) ArcxLatency(engine, shape string, micros int64) {
