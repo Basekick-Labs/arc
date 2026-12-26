@@ -57,7 +57,9 @@ func namesRec(t *testing.T, names ...string) arrow.Record {
 	return array.NewRecord(arrow.NewSchema(fields, nil), cols, 1)
 }
 
-// Review H1/B1: the shadow name check and its name-based exemption.
+// Review H1/B1: the shadow name check. bn-1a removed its exemption for Arc's
+// date_trunc rewrite: no routed shape has such a column now, and one that did would
+// change the name a user sees.
 func TestColumnNameDiff(t *testing.T) {
 	rewritten := `make_timestamptz((946857600000000 + ((((epoch_us("time") - 946857600000000) // 3600000000)) * 3600000000)))`
 	cases := []struct {
@@ -69,11 +71,11 @@ func TestColumnNameDiff(t *testing.T) {
 		{"identical", []string{"avg(v)", "n"}, []string{"avg(v)", "n"}, false},
 		{"alias honoured", []string{"value"}, []string{"value"}, false},
 		{"alias lost", []string{"value"}, []string{"avg(v)"}, true},
-		{"grouped unaliased bucket (rewrite)", []string{rewritten, "avg(v)"}, []string{`date_trunc('hour', "time")`, "avg(v)"}, false},
-		{"date_trunc_count unaliased (rewrite)", []string{rewritten, "count_star()"}, []string{`date_trunc('hour', "time")`, "count_star()"}, false},
+		{"grouped unaliased bucket (rewrite)", []string{rewritten, "avg(v)"}, []string{`date_trunc('hour', "time")`, "avg(v)"}, true},
+		{"date_trunc_count unaliased (rewrite)", []string{rewritten, "count_star()"}, []string{`date_trunc('hour', "time")`, "count_star()"}, true},
 		{"month bucket (not rewritten)", []string{`date_trunc('month', "time")`, "count_star()"}, []string{`date_trunc('month', "time")`, "count_star()"}, false},
 		{"aliased bucket", []string{"time", "n"}, []string{"time", "n"}, false},
-		{"rewrite exemption does not cover an aggregate", []string{"make_timestamptz(x)", "a"}, []string{"date_trunc(y)", "b"}, true},
+		{"an aggregate name differs", []string{"make_timestamptz(x)", "a"}, []string{"make_timestamptz(x)", "b"}, true},
 		{"epoch-math bucket alias", []string{"t", "c"}, []string{"t", "c"}, false},
 	}
 	for _, c := range cases {
