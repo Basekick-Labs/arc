@@ -3822,11 +3822,15 @@ func (b *ArrowBuffer) writeColumnarInternalWithWALCopy(ctx context.Context, data
 	// is the backstop, before any WAL work, so a path that misses the check
 	// fails the write instead of storing a column nothing can read back, or
 	// a database or measurement its buffer key cannot tell apart from another.
+	// skipWAL is replay (WriteColumnarDirectReplay; WriteColumnarDirectNoWAL
+	// has no production caller), held to the narrower stored rule that
+	// dropUnstorableColumns has already applied: a NUL-named column an older
+	// binary acknowledged is written as it was.
 	if err := unstorableKeyError(database, record.Measurement); err != nil {
 		return err
 	}
 	for name := range record.Columns {
-		if err := unstorableColumnError(record.Measurement, name); err != nil {
+		if err := unstorableColumnError(record.Measurement, name, skipWAL); err != nil {
 			return err
 		}
 	}
@@ -4205,7 +4209,7 @@ func (b *ArrowBuffer) writeTypedColumnarRaw(ctx context.Context, database, measu
 		return err
 	}
 	for name := range typedColumns.Data {
-		if err := unstorableColumnError(measurement, name); err != nil {
+		if err := unstorableColumnError(measurement, name, skipWAL); err != nil {
 			return err
 		}
 	}

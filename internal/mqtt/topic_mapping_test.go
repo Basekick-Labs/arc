@@ -114,6 +114,8 @@ func TestCompileTopicMappingValidatesFiltersAndRuleValues(t *testing.T) {
 		{name: "bad measurement", mapping: TopicMapping{"factory/+": {Measurement: "1metrics"}}, wantErr: true},
 		{name: "negative position", mapping: TopicMapping{"factory/+": {TagsFromTopic: []TopicTagExtraction{{Position: -1, TagName: "line"}}}}, wantErr: true},
 		{name: "time tag", mapping: TopicMapping{"factory/+": {TagsFromTopic: []TopicTagExtraction{{Position: 1, TagName: "TIME"}}}}, wantErr: true},
+		{name: "NUL in tag name", mapping: TopicMapping{"factory/+": {TagsFromTopic: []TopicTagExtraction{{Position: 1, TagName: "line\x00x"}}}}, wantErr: true},
+		{name: "tab in tag name is accepted", mapping: TopicMapping{"factory/+": {TagsFromTopic: []TopicTagExtraction{{Position: 1, TagName: "line\tx"}}}}},
 		{name: "duplicate tags", mapping: TopicMapping{"factory/+": {TagsFromTopic: []TopicTagExtraction{{Position: 1, TagName: "line"}, {Position: 2, TagName: "LINE"}}}}, wantErr: true},
 		{name: "empty rule", mapping: TopicMapping{"factory/+": {}}, wantErr: true},
 		// Without a trailing # a topic has exactly the filter's levels, so a

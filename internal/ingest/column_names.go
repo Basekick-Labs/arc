@@ -27,6 +27,16 @@ import (
 //     "temp"): in one file DuckDB renames the second (temp_1); across files
 //     union_by_name merges them into whichever comes first.
 //
+// A fourth kind, a name containing a NUL byte, is refused at live ingest
+// only. Every name DuckDB hands out crosses a C string, so a result column
+// "a\x00b" comes back as "a" and "time\x00x" as a second "time"; SQL cannot
+// name it, since Arc refuses NUL in query text. SELECT * and compaction still
+// read it, so replay of an entry an older binary acknowledged keeps the column
+// (storedColumnNameProblem): dropping acknowledged data a query can still
+// return would buy nothing, and every replica replays the entry the same way
+// whatever its version. Other control bytes cross C strings intact and are
+// accepted.
+//
 // The folding is ASCII only, as DuckDB's identifier folding and compaction's
 // column keys are: "TİME" or "ｔｉｍｅ" are names of their own to both.
 
@@ -57,11 +67,26 @@ const (
 	ColumnNameNotUTF8   = "a tag or field name that is not valid UTF-8"
 	ColumnNameTimeAlike = "a tag or field named \"time\" in any letter case (time is the timestamp)"
 	ColumnNameCaseTwin  = "a tag or field name that differs only in letter case from another of the measurement"
+	ColumnNameNUL       = "a tag or field name containing a NUL byte (query results cut a name at it)"
 )
 
-// ColumnNameProblem is why name cannot be a tag or field column, or "".
-// The timestamp column itself is not a tag or field and never asked about.
+// ColumnNameProblem is why a live write cannot add name as a tag or field
+// column, or "". The timestamp column itself is not a tag or field and never
+// asked about.
 func ColumnNameProblem(name string) string {
+	if p := storedColumnNameProblem(name); p != "" {
+		return p
+	}
+	if strings.IndexByte(name, 0) >= 0 {
+		return ColumnNameNUL
+	}
+	return ""
+}
+
+// storedColumnNameProblem is why name can never be stored, or "": the rule
+// replay applies to columns an older binary accepted. Narrower than
+// ColumnNameProblem; see the NUL note at the top of this file.
+func storedColumnNameProblem(name string) string {
 	if !utf8.ValidString(name) {
 		return ColumnNameNotUTF8
 	}
@@ -106,18 +131,19 @@ func ColumnCaseTwin(name string, batch, known map[string]string) (string, bool) 
 
 // dropUnstorableColumns removes from replayed columns (a WAL entry, a claimed
 // or republished stream record, written by a binary from before #1342) every
-// column ColumnNameProblem refuses, and returns their names, sorted. The rows
-// and their other columns are kept: the data was accepted once, and only the
-// column could never be read back. Names differing only in letter case are
-// left alone here: which of two to drop is a choice the write that sent them
-// made, and replay must write what every replica of the entry writes.
+// column storedColumnNameProblem refuses, and returns their names, sorted. The
+// rows and their other columns are kept: the data was accepted once, and only
+// the column could never be read back. Names differing only in letter case,
+// and names with a NUL byte, are left alone here: the one is a choice the
+// write that sent them made, the other a column queries still return, and
+// replay must write what every replica of the entry writes, on any version.
 func dropUnstorableColumns(columns map[string][]interface{}) []string {
 	var dropped []string
 	for name := range columns {
 		if name == "time" {
 			continue
 		}
-		if ColumnNameProblem(name) != "" {
+		if storedColumnNameProblem(name) != "" {
 			dropped = append(dropped, name)
 		}
 	}
@@ -138,8 +164,10 @@ func quoteColumnNames(names []string) []string {
 }
 
 // ErrUnstorableColumnName is returned by the buffer for a column whose name
-// ColumnNameProblem refuses that reached it (#1342): every ingest path drops
-// or refuses such names first, so it means a path that does not.
+// ColumnNameProblem refuses that reached it on a live write (#1342): every
+// ingest path drops or refuses such names first, so it means a path that does
+// not. A replayed write is held to storedColumnNameProblem only, the rule
+// dropUnstorableColumns has already applied to it.
 var ErrUnstorableColumnName = errors.New("column name cannot be stored")
 
 // ErrUnstorableMeasurementName and ErrUnstorableDatabaseName are returned by
@@ -171,11 +199,15 @@ func unstorableKeyError(database, measurement string) error {
 	return nil
 }
 
-func unstorableColumnError(measurement, name string) error {
+func unstorableColumnError(measurement, name string, replay bool) error {
 	if name == "time" {
 		return nil
 	}
-	if p := ColumnNameProblem(name); p != "" {
+	problem := ColumnNameProblem
+	if replay {
+		problem = storedColumnNameProblem
+	}
+	if p := problem(name); p != "" {
 		return fmt.Errorf("%w: measurement %q column %s: %s", ErrUnstorableColumnName, measurement, strconv.Quote(name), p)
 	}
 	return nil
