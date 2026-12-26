@@ -363,7 +363,7 @@ func (p *LineProtocolParser) ParseLPTyped(data []byte, precision, filter string,
 type LPDrop struct {
 	Measurement string
 	Column      string // the offending tag or field name or column ("" for a key named exactly "time")
-	Reason      string // LPDropTime, LPDropName, LPDropCase, LPDropSameColumn, LPDropKind
+	Reason      string // LPDropTime, LPDropName, LPDropNUL, LPDropCase, LPDropSameColumn, LPDropKind
 	Kind        LPKind // the column's kind (LPDropKind)
 	ValueType   string // the dropped value's Go type (LPDropKind)
 	Points      int
@@ -373,6 +373,7 @@ type LPDrop struct {
 const (
 	LPDropTime       = ColumnNameTimeAlike
 	LPDropName       = ColumnNameNotUTF8
+	LPDropNUL        = ColumnNameNUL
 	LPDropCase       = ColumnNameCaseTwin
 	LPDropSameColumn = "two keys of one point write one column (a field named like a tag is stored as \"<name>_value\")"
 	LPDropKind       = "a value that does not fit its column's type (the column's first value decides it)"
@@ -725,11 +726,10 @@ func (b *lpBuilder) fits(p *lpPoint, m *lpMeasurement) bool {
 }
 
 // newColumnName checks the name of a column the measurement does not have
-// yet (key is the tag or field key it comes from): not valid UTF-8, or "time"
-// in any letter case, drops the point. An acceptable one is queued for
-// newColumnsFit.
+// yet (key is the tag or field key it comes from): any ColumnNameProblem
+// drops the point. An acceptable one is queued for newColumnsFit.
 func (b *lpBuilder) newColumnName(p *lpPoint, key, column string) bool {
-	switch ColumnNameProblem(key) {
+	switch problem := ColumnNameProblem(key); problem {
 	case "":
 		b.newCols = append(b.newCols, column)
 		return true
@@ -740,7 +740,8 @@ func (b *lpBuilder) newColumnName(p *lpPoint, key, column string) bool {
 		}
 		b.drop(p.measurement, col, LPDropTime, LPKindNone, nil)
 	default:
-		b.drop(p.measurement, key, LPDropName, LPKindNone, nil)
+		// The problem itself, not LPDropName: that is only the not-UTF-8 text.
+		b.drop(p.measurement, key, problem, LPKindNone, nil)
 	}
 	return false
 }
