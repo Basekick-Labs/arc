@@ -12,6 +12,8 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/basekick-labs/arc/internal/arcxengine"
+	"github.com/basekick-labs/arc/internal/metrics"
+	"github.com/basekick-labs/arc/internal/storage"
 )
 
 // naiveBucketFixture is one hourly file of cpu whose time column is a NAIVE
@@ -19,6 +21,7 @@ import (
 type naiveBucketFixture struct {
 	deps Deps
 	file string
+	glob string
 	db   *sql.DB
 }
 
@@ -46,13 +49,17 @@ func newNaiveBucketFixture(t *testing.T) naiveBucketFixture {
 	deps := newLocalDeps(t, base)
 	deps.DB = db
 	deps.AllowedDirs = []string{base + "/"}
-	return naiveBucketFixture{deps: deps, file: file, db: db}
+	glob, err := storage.GetStoragePath(deps.Storage, "prod", "cpu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return naiveBucketFixture{deps: deps, file: file, glob: glob, db: db}
 }
 
 // read is the user's query over the fixture file, as DuckDB runs it: Arc's rewrite
 // leaves a quoted column's date_trunc alone, so this is the DuckDB path's SQL.
 func (f naiveBucketFixture) read(q string) string {
-	return replaceFrom(q, "FROM read_parquet("+quotePath(f.file)+", hive_partitioning=false)")
+	return replaceFrom(q, "FROM read_parquet("+quotePath(f.glob)+", hive_partitioning=false)")
 }
 
 func replaceFrom(q, read string) string {
@@ -144,5 +151,68 @@ func TestQuotedFixedUnitBucketTypeMismatchExisted(t *testing.T) {
 	}
 	if ts, ok := f.engineType(t, esql).(*arrow.TimestampType); !ok || ts.TimeZone != "" {
 		t.Errorf("%s: the engine's bucket is %v, want a naive timestamp", q, f.engineType(t, esql))
+	}
+}
+
+// bn-1b (c): the shadow sees finding 4. Each Decision is the one Decide built for the
+// quoted form before (a) declined it: the grouped builder emits the de-quoted column,
+// so the bare spelling's Decision is the quoted one's, and the footer Decision differs
+// from a routed month one only in its unit. Over the naive fixture the engine's zoned
+// bucket meets DuckDB's naive one, which the value comparators read as the same
+// instants: before (c) these matched.
+func TestShadowAlarmsOnAQuotedBucketTypeDifference(t *testing.T) {
+	f := newNaiveBucketFixture(t)
+	ctx := context.Background()
+	decide := func(q string) Decision {
+		t.Helper()
+		deps := f.deps
+		deps.ConvertedSQL = f.read(q)
+		d := Decide(q, "prod", deps)
+		if !d.Eligible {
+			t.Fatalf("%s: not routed", q)
+		}
+		return d
+	}
+	footer := decide(`SELECT date_trunc('month', "time"), count(*) FROM cpu GROUP BY 1`)
+	footer.Unit = "hour"
+	for _, c := range []struct {
+		d      Decision
+		quoted string
+	}{
+		{decide(`SELECT date_trunc('hour', time) AS b, count(*) FROM cpu GROUP BY 1`),
+			`SELECT date_trunc('hour', "time") AS b, count(*) FROM cpu GROUP BY 1`},
+		{decide(`SELECT date_trunc('minute', time) AS "time", "host", avg("v") AS "mean" FROM "cpu" GROUP BY 1, 2`),
+			`SELECT date_trunc('minute', "time") AS "time", "host", avg("v") AS "mean" FROM "cpu" GROUP BY 1, 2`},
+		{footer, `SELECT date_trunc('hour', "time"), count(*) FROM cpu GROUP BY 1`},
+	} {
+		if c.d.Shape == ShapeScanAggGrouped && c.d.BucketCol != "time" {
+			t.Fatalf("%s: bucket column %q; the quoted form's is the de-quoted time", c.quoted, c.d.BucketCol)
+		}
+		deps := f.deps
+		deps.ConvertedSQL = f.read(c.quoted)
+		rec := &shadowRecorder{}
+		deps.Metrics = rec
+		plan, ok := deps.planEngine(ctx, c.d)
+		if !ok {
+			t.Fatalf("%s: planEngine declined", c.quoted)
+		}
+		deps.runShadow(ctx, c.d, plan.sql)
+		if len(rec.got) != 1 || rec.got[0] != metrics.ShadowMismatch {
+			t.Errorf("%s: shadow outcome %q, want a mismatch", c.quoted, rec.got)
+		}
+		reader, err := arcxengine.QueryStream(plan.sql, c.d.Ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := drainReaderToRecord(reader, ShadowMaxRows)
+		reader.Release()
+		if err != nil {
+			t.Fatal(err)
+		}
+		diff, err := deps.compareToOracle(ctx, c.d, r)
+		r.Release()
+		if err != nil || !strings.Contains(diff, "type differs") {
+			t.Errorf("%s: diff %q (%v), want the type difference", c.quoted, diff, err)
+		}
 	}
 }

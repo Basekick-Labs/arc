@@ -1838,6 +1838,17 @@ func (h Deps) compareToOracle(ctx context.Context, d Decision, rec arrow.Record)
 			return diff, nil
 		}
 	}
+	// bn-1b (c): and their types, which the positional cell comparators below
+	// normalize away (resultTypeDiff).
+	if cts, err := rows.ColumnTypes(); err == nil {
+		duckTypes := make([]string, len(cts))
+		for i, ct := range cts {
+			duckTypes[i] = ct.DatabaseTypeName()
+		}
+		if diff := resultTypeDiff(duckTypes, rec.Schema()); diff != "" {
+			return diff, nil
+		}
+	}
 
 	if d.Shape == ShapeScan {
 		// A `*` (sel-1) can differ in WIDTH, which columnNameDiff leaves to the cell
