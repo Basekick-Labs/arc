@@ -66,10 +66,11 @@ Some rarer types (nested types, durations, intervals, naive non-microsecond time
   - grouped queries with an unaliased `date_trunc(…)` at `second` to `day` over an unquoted column, any case, at any position;
   - the plain `date_trunc(…), count(*)` form answered from Parquet footers over `time` spelled any way (`time`, `TIME`, `Time`), and over a quoted `"TIME"` or `"Time"` at `month` or `year`.
 - **Still on DuckDB:** `week` and `time_bucket`, and, in this release, a `date_trunc` bucket over a double-quoted column at `second` to `day` (`date_trunc('hour', "time")`, aliased or not), because its type differs over a naive time column (see the type fix below).
-- **Identical responses:** against the router turned off, JSON and msgpack bodies are identical apart from the elapsed time and the response timestamp, and Arrow IPC bodies are byte-identical.
+- **Identical responses:** against the router turned off, JSON and msgpack bodies are identical apart from the elapsed time and the response timestamp. Arrow IPC bodies have the same schema and the same values; the padding bits under `NULL` slots, which Arrow leaves undefined, may differ.
 - **Every served column is declared nullable, on every arcx-served query:** arcx marked a count column (`count(*)`, `count(col)`, `regr_count`) non-nullable in the Arrow schema, where DuckDB declares every column nullable, so `/api/v1/query/arrow` bodies differed from DuckDB's in that flag for any served count. The values never differed; the schema now matches.
 - **A name mismatch is an error, never a wrong name:** if arcx's result does not have the column the router planned to rename, the query falls back to DuckDB and the `arcx_serve` `error` counter counts it (in shadow mode, the `error` outcome).
 - **Shadow mode** now also compares the `NULL` bucket that an unfiltered `date_trunc(…), count(*)` query has for rows without a time. Until now it skipped the comparison (counted as an oracle error), so a wrong count for that bucket went unnoticed. With `ORDER BY 1`, shadow mode also checks the row order, with `NULL` last as in DuckDB.
+- **`ORDER BY 1`** on the plain `date_trunc(…), count(*)` form is now passed to arcx, which still answers it from Parquet footers, so the order is requested rather than following from how arcx builds the result.
 - **Arc's DuckDB version:** the router carries DuckDB 1.5.6's keyword list. A plain `go test` fails if Arc's embedded DuckDB changes the list or the name of any bucket form.
 
 **Metrics:** the census (`arcx_shape_census`) counts these queries as `eligible` again.
@@ -82,7 +83,7 @@ Shadow mode compared values, which hides some type differences: a timestamp with
 
 - **The change:** shadow mode compares each result column's delivered Arrow type, the type the client receives, with the type Arc's DuckDB path delivers: a timestamp's unit and zone (`TIMESTAMP WITH TIME ZONE` arrives in UTC, which Arc sets for DuckDB), integer width and sign, and float width. A difference is reported as a mismatch. The log names the column's position and both types, never the column name.
 - **Not reported:**
-  - Integer sums (`HUGEINT` in DuckDB) and decimals follow Arc's decimal rule on both paths: `int64`, or `float64` for a decimal with a fractional part. With `x-arc-decimals: exact`, the DuckDB Arrow path keeps a decimal wider than 18 digits as a decimal, while arcx sends `int64`. Shadow mode cannot see a request's decimal mode, so this difference is not reported.
+  - Integer sums (`HUGEINT` in DuckDB) and decimals follow Arc's decimal rule on both paths: `int64`, or `float64` for a decimal with a fractional part. A request with `x-arc-decimals: exact` never reaches arcx: the Arrow endpoint answers it on DuckDB, and JSON and msgpack refuse it.
   - Nullability: every served column is declared nullable, as on DuckDB (above).
   - Types the comparison does not map (nested types, `INTERVAL`, `UUID`, `ENUM` and a few others) are not compared.
 - On the router's whole test corpus, served over time columns with a zone, without one, and in nanoseconds, the only difference found was the one the fix below removes.

@@ -516,8 +516,9 @@ type matchResult struct {
 	nowLits []string
 	// bn-1b: an unaliased date_trunc bucket's relabel, from the engine's name for it
 	// to Arc's DuckDB path's (zero = none).
-	relabel columnRelabel // date_trunc_count only: the query ends ORDER BY 1, so the shadow compares the
-	// rows in order (bn-1b).
+	relabel columnRelabel
+	// date_trunc_count only: the query ends ORDER BY 1, which the footer builder
+	// sends to the engine and the shadow compares in order (bn-1b).
 	orderByBucket bool
 }
 

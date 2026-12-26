@@ -249,10 +249,9 @@ type Decision struct {
 	// the recognizer from the query's text; engineStream applies it to every engine
 	// result, served or shadowed.
 	Relabel columnRelabel
-	// date_trunc_count only: the query ends ORDER BY 1. The footer builder does not
-	// send it: the serve path relies on the engine answering in bucket order. The
-	// shadow compares the rows in order, DuckDB's NULL bucket last, so it alarms
-	// where that does not hold (it held on every fixture bn-1b probed).
+	// date_trunc_count only: the query ends ORDER BY 1. The footer builder sends it
+	// to the engine, and the shadow compares the rows in order, DuckDB's NULL bucket
+	// last.
 	OrderByBucket bool
 }
 
@@ -632,6 +631,11 @@ func shapeSQLFor(d Decision, pathArray string) (string, bool) {
 			b.WriteString(d.WhereText)
 		}
 		b.WriteString(" GROUP BY 1")
+		// The user's ORDER BY 1 goes to the engine (its footer matcher takes it), so
+		// the served order is asked for rather than read off the engine's bucket map.
+		if d.OrderByBucket {
+			b.WriteString(" ORDER BY 1")
+		}
 		return b.String(), true
 	case ShapeMinCol, ShapeMaxCol, ShapeCountCol:
 		// The engine's parser expects the column as a BARE identifier. d.Col came

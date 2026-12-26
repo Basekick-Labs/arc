@@ -21,9 +21,9 @@ import (
 //     (database.New: SET GLOBAL TimeZone='UTC').
 //   - A decimal is sent as int64 (scale 0) or float64 (api.normalizeDecimalSchema),
 //     and HUGEINT, which DuckDB exports as decimal(38,0), is one of them: an integer
-//     sum is int64 on both paths. Under `x-arc-decimals: exact` the DuckDB Arrow path
-//     keeps a decimal wider than 18 digits, and arcx still sends int64. The oracle
-//     cannot see the request's decimal mode, so that difference is accepted here.
+//     sum is int64 on both paths. A request for `x-arc-decimals: exact` never reaches
+//     the router (the Arrow endpoint runs it on DuckDB, JSON and msgpack refuse it),
+//     so the default rule is the only one a routed query is delivered under.
 func clientArrowType(duck string) (arrow.DataType, bool) {
 	switch duck {
 	case "BOOLEAN":

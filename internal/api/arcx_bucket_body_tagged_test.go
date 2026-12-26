@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Basekick-Labs/msgpack/v6"
+	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/basekick-labs/arc/internal/arcxrouter"
 	"github.com/basekick-labs/arc/internal/fieldschema"
@@ -384,4 +385,109 @@ func TestArcxShadowMatchesRelabelledBucketsOverANaiveColumn(t *testing.T) {
 			t.Errorf("%s: shadow outcome %q, want a match", q, got)
 		}
 	}
+}
+
+// bn-1b deep review LOW-1: with a NULL in the result the two Arrow IPC bodies are
+// not byte-identical: the validity bitmap's padding bits and the value bytes under a
+// NULL slot, which Arrow leaves undefined, differ (DuckDB writes 0xfd where the
+// engine writes 0x01). Schema and values are identical, so such a body is compared
+// decoded: the schema (names, types, nullability, metadata), the batch boundaries
+// and every array. JSON and msgpack stay byte-for-byte as above.
+func TestArcxBodiesWithANullBucketEqualTheDuckDBPathLogically(t *testing.T) {
+	e := newFieldSchemaEnv(t, fieldschema.Options{}, true)
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, h := range []int{2, 0, 1} {
+		dir := filepath.Join(e.dataDir, "mydb", "cpu", "2024", "01", "01", fmt.Sprintf("%02d", h))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		q := fmt.Sprintf(`COPY (SELECT CASE WHEN g %% 4 = 3 THEN NULL ELSE TIMESTAMPTZ '2024-01-01 %02d:00:00+00' + INTERVAL ((7-g)*7) MINUTE END AS time,
+ (g*1.0)::DOUBLE AS v FROM range(8) r(g)) TO '%s' (FORMAT parquet)`, h, filepath.Join(dir, "f.parquet"))
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.h.InvalidateCaches()
+	for _, q := range []string{
+		`SELECT date_trunc('hour', time), count(*) FROM cpu GROUP BY 1 ORDER BY 1`,
+		`SELECT date_trunc('day', time), count(*) FROM cpu GROUP BY 1 ORDER BY 1`,
+		`SELECT date_trunc('month', TIME), count(*) FROM cpu GROUP BY 1 ORDER BY 1`,
+		`SELECT date_trunc('hour', time), avg(v) FROM cpu GROUP BY 1 ORDER BY 1`,
+	} {
+		bodies := map[arcxrouter.Mode][3][]byte{}
+		for _, mode := range []arcxrouter.Mode{arcxrouter.ModeOff, arcxrouter.ModeServe} {
+			setArcxModeForTest(t, mode)
+			before := arcxServedCount()
+			js, jb := e.postBody("/api/v1/query", q, "mydb")
+			as, ab := e.postBody("/api/v1/query/arrow", q, "mydb")
+			ms, mb := e.postBody("/api/v1/query/msgpack", q, "mydb")
+			if js != 200 || as != 200 || ms != 200 {
+				t.Fatalf("%s (%v): status json %d arrow %d msgpack %d: %s", q, mode, js, as, ms, jb)
+			}
+			served := arcxServedCount() - before
+			if want := map[arcxrouter.Mode]int64{arcxrouter.ModeOff: 0, arcxrouter.ModeServe: 3}[mode]; served != want {
+				t.Fatalf("%s (%v): arcx served %d of the three requests, want %d", q, mode, served, want)
+			}
+			bodies[mode] = [3][]byte{volatileJSON.ReplaceAll(jb, nil), ab, stableMsgPack(t, mb)}
+		}
+		off, on := bodies[arcxrouter.ModeOff], bodies[arcxrouter.ModeServe]
+		if !bytes.Contains(off[0], []byte("null")) {
+			t.Fatalf("%s: no NULL bucket in the result; the fixture is vacuous: %s", q, off[0])
+		}
+		if !bytes.Equal(off[0], on[0]) {
+			t.Errorf("%s: JSON bodies differ\n off   %s\n serve %s", q, off[0], on[0])
+		}
+		if !bytes.Equal(off[2], on[2]) {
+			t.Errorf("%s: msgpack bodies differ\n off   %s\n serve %s", q, off[2], on[2])
+		}
+		if diff := ipcLogicalDiff(off[1], on[1]); diff != "" {
+			t.Errorf("%s: Arrow IPC bodies differ logically (%s)\n off   %s\n serve %s", q, diff, ipcSummary(t, off[1]), ipcSummary(t, on[1]))
+		}
+	}
+}
+
+// ipcLogicalDiff compares two Arrow IPC bodies decoded ("" = equal): the schema
+// exactly, the batch boundaries and every array (array.Equal ignores the bytes Arrow
+// leaves undefined under NULL slots and in bitmap padding).
+func ipcLogicalDiff(a, b []byte) string {
+	ra, err := ipc.NewReader(bytes.NewReader(a))
+	if err != nil {
+		return "off unreadable: " + err.Error()
+	}
+	defer ra.Release()
+	rb, err := ipc.NewReader(bytes.NewReader(b))
+	if err != nil {
+		return "serve unreadable: " + err.Error()
+	}
+	defer rb.Release()
+	if !ra.Schema().Equal(rb.Schema()) {
+		return "schema"
+	}
+	n := 0
+	for ra.Next() {
+		if !rb.Next() {
+			return "fewer batches"
+		}
+		ba, bb := ra.RecordBatch(), rb.RecordBatch()
+		if ba.NumRows() != bb.NumRows() {
+			return fmt.Sprintf("batch %d rows", n)
+		}
+		for i := 0; i < int(ba.NumCols()); i++ {
+			if !array.Equal(ba.Column(i), bb.Column(i)) {
+				return fmt.Sprintf("batch %d column %d", n, i)
+			}
+		}
+		n++
+	}
+	if rb.Next() {
+		return "more batches"
+	}
+	if ra.Err() != nil || rb.Err() != nil {
+		return "read error"
+	}
+	return ""
 }
