@@ -124,9 +124,10 @@ type Metrics interface {
 	ArcxShadowTieDivergence(shape string)
 	ArcxShadowError(shape string)
 	// ArcxServeOutcome: one serve-mode engine call's outcome, `outcome` one of
-	// metrics.Serve{Served,Declined,Error,FileRemoved,NoStreamer,Canceled}. Every
-	// engine call on a serve path lands in exactly one, so the counts sum to
-	// calls; RunArrow's caller records served/canceled (see RunArrow). Kept
+	// metrics.Serve{Served,Error,FileRemoved,NoStreamer,Canceled}; a decline is
+	// ArcxDecline's, which moves arcx_serve.declined itself. Every engine call on
+	// a serve path lands in exactly one, so the counts sum to calls; RunArrow's
+	// caller records served/canceled (see RunArrow). Kept
 	// apart from the shadow outcomes: feeding a serve error into the shadow
 	// counter made a serve-mode dashboard read "shadow errors > 0" while no shadow
 	// comparison ran.

@@ -14,9 +14,9 @@ import (
 // option (arcx/src/parse.rs, expect_read_parquet_paths; pinned on that side by
 // rejects_union_by_name_option). Adding hive_partitioning=false — or
 // union_by_name, or anything else — here would make every arcx query decline:
-// silently in serve mode, and with a per-query warning plus ArcxShadowDeclined
-// in shadow mode, which is the default. The result would be a licensed engine
-// turning itself off with no signal.
+// silently in serve mode, and with a per-query warning plus a counted shadow
+// decline (ArcxDecline) in shadow mode, which is the default. The result would
+// be a licensed engine turning itself off with no signal.
 //
 // arcx needs no flag: it reads Parquet itself via arrow-rs and performs no Hive
 // partition inference. The DuckDB shadow oracle is built from the normal query
@@ -57,7 +57,7 @@ func TestArcxGeneratedSQLCarriesNoReadParquetOptions(t *testing.T) {
 		// from an option (`:=` inside the span would mean the call is split
 		// across statements, which these are not).
 		if strings.Contains(inner, "=") {
-			t.Errorf("read_parquet near offset %d carries an option argument (%q) — arcx rejects ANY option, so this makes every arcx query decline: silently in serve mode (router.go ModeServe), with a per-query warning and ArcxShadowDeclined in shadow, which is the default. arcx reads Parquet via arrow-rs and performs no Hive inference, so it needs no flag; the DuckDB shadow oracle gets it through the normal query path (#1005)", start, inner)
+			t.Errorf("read_parquet near offset %d carries an option argument (%q) — arcx rejects ANY option, so this makes every arcx query decline: silently in serve mode (router.go ModeServe), with a per-query warning and a counted decline (ArcxDecline) in shadow, which is the default. arcx reads Parquet via arrow-rs and performs no Hive inference, so it needs no flag; the DuckDB shadow oracle gets it through the normal query path (#1005)", start, inner)
 		}
 		i = k
 	}

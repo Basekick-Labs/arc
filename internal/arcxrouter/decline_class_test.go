@@ -92,12 +92,24 @@ func TestEngineDeclineWiring(t *testing.T) {
 	if n := strings.Count(router, "arcxengine.QueryStream("); n != 2 {
 		t.Fatalf("router.go has %d engine call sites; each must count its declines", n)
 	}
-	for _, want := range []string{
-		"countEngineDecline(h.Metrics, d.Shape, metrics.DeclineModeShadow, err)",
-		"countEngineDecline(h.Metrics, d.Shape, metrics.DeclineModeServe, err)",
+	// Each mode inside its own function, so a swap between the sites fails here.
+	body := func(sig string) string {
+		i := strings.Index(router, sig)
+		if i < 0 {
+			t.Fatalf("router.go has no %s", sig)
+		}
+		rest := router[i+len(sig):]
+		if j := strings.Index(rest, "\nfunc "); j >= 0 {
+			rest = rest[:j]
+		}
+		return rest
+	}
+	for _, c := range []struct{ fn, want string }{
+		{"func (h Deps) runShadow(", "countEngineDecline(h.Metrics, d.Shape, metrics.DeclineModeShadow, err)"},
+		{"func (h Deps) serveQuery(", "countEngineDecline(h.Metrics, d.Shape, metrics.DeclineModeServe, err)"},
 	} {
-		if strings.Count(router, want) != 1 {
-			t.Fatalf("router.go lacks exactly one %s", want)
+		if strings.Count(router, c.want) != 1 || !strings.Contains(body(c.fn), c.want) {
+			t.Fatalf("router.go: %s must hold the one %s", c.fn, c.want)
 		}
 	}
 	hook := src("../api/arcx_hook.go")
