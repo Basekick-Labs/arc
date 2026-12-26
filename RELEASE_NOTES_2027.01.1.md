@@ -55,7 +55,7 @@ If such a field ever reaches the schema, `GET /api/v1/databases/:database/measur
 
 Some rarer types (nested types, durations, intervals, naive non-microsecond timestamps) still show non-DuckDB names.
 
-## Fix: an unaliased `date_trunc` column keeps its name when arcx could serve it ([#ARC_PR])
+## Fix: an unaliased `date_trunc` column keeps its name when arcx could serve it ([#2133](https://github.com/Basekick-Labs/arc/pull/2133))
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
 
