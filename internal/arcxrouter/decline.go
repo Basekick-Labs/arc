@@ -161,6 +161,14 @@ func classifyDecline(toks []token) declineReason {
 			}
 			continue
 		}
+		if t.kind == tokQuoted {
+			// A quoted name is never a keyword. Called, it is a function the router
+			// never serves (DuckDB calls `"count"(*)` as count).
+			if i+1 < len(toks) && toks[i+1].kind == tokPunct && toks[i+1].punct == '(' {
+				hasFnOther = true
+			}
+			continue
+		}
 		if t.kind != tokIdent {
 			continue
 		}

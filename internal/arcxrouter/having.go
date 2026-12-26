@@ -925,7 +925,7 @@ func havingArgItem(item string) bool {
 // kind of literal it may be compared against.
 func havingRef(c *cursor, hc havingCtx, st *havingState) (string, havingRefInfo, bool) {
 	t, tok := c.next()
-	if !tok || t.kind != tokIdent {
+	if !tok || !isNameTok(t) || quotedCall(c, t) {
 		return "", havingRefInfo{}, false
 	}
 	// An aggregate call: re-serialize it with the SAME item parsers the select list
@@ -979,7 +979,7 @@ func havingRef(c *cursor, hc havingCtx, st *havingState) (string, havingRefInfo,
 				itemText = t.lower + "(" + text + ")"
 			} else {
 				arg, tok := c.next()
-				if !tok || arg.kind != tokIdent || isScanKeyword(arg.lower) || duckdbNonColumnKeywords[arg.lower] {
+				if !tok || !isNameTok(arg) || isScanKeyword(arg.lower) || duckdbNonColumnKeywords[arg.lower] {
 					return "", havingRefInfo{}, false
 				}
 				if !c.punct(')') {

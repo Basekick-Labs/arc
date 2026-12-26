@@ -18,10 +18,13 @@ import (
 // disagree about which database is being read — a permission check against one name and
 // a read against another.
 //
-// That is unreachable today (the tokenizer rejects `-` inside an identifier), so this is
-// defense in depth: the router must never be the component that widens what RBAC believes
-// it authorized. Decline instead — the shape falls back to DuckDB, which does its own
-// checks.
+// The one exception is a QUOTED bare measurement (qi-1: Grafana's builder writes
+// `FROM "rocket-01"`). RBAC masks a quoted name before those patterns run and checks
+// it under its real name (extractTableReferences' identNames), bare, so against the
+// x-arc-database header, and Arc's rewrite reads the same <header>/rocket-01 — what
+// this function resolves. The tokenizer makes a hyphenated token only from a quoted
+// name right after FROM that passed Arc's validateIdentifier (quotedToken), never a
+// dotted one, so a hyphen here always means that form; the database part stays strict.
 var validIdent = regexp.MustCompile(`^[a-zA-Z0-9_]+$`)
 
 // resolveMeasurementToken splits a FROM token (as written) into (database,
@@ -32,6 +35,7 @@ var validIdent = regexp.MustCompile(`^[a-zA-Z0-9_]+$`)
 // identifier (system tables, >2 parts, invalid chars → decline).
 func resolveMeasurementToken(token, headerDB string) (database, measurement string, ok bool) {
 	parts := strings.Split(token, ".")
+	hyphenOK := false
 	switch len(parts) {
 	case 1:
 		measurement = parts[0]
@@ -39,16 +43,26 @@ func resolveMeasurementToken(token, headerDB string) (database, measurement stri
 		if database == "" {
 			database = "default"
 		}
+		hyphenOK = true
 	case 2:
 		database = parts[0]
 		measurement = parts[1]
 	default:
 		return "", "", false
 	}
-	if !validIdent.MatchString(database) || !validIdent.MatchString(measurement) {
+	if !validIdent.MatchString(database) {
+		return "", "", false
+	}
+	if !validIdent.MatchString(measurement) && !(hyphenOK && isQuotedMeasurementName(measurement)) {
 		return "", "", false
 	}
 	return database, measurement, true
+}
+
+// isQuotedMeasurementName: a hyphenated name Arc's validateIdentifier accepts.
+func isQuotedMeasurementName(m string) bool {
+	return strings.Contains(m, "-") && len(m) <= maxArcMeasurementName &&
+		arcMeasurementName.MatchString(m) && !arcsql.ContainsReservedPlaceholder(m)
 }
 
 // bareIdent matches a plain SQL column identifier (optionally dotted). The scalar

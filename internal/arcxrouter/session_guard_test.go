@@ -55,8 +55,9 @@ func TestSessionSettingGuardCatchesEveryRealForm(t *testing.T) {
 		{"SELECT count(*) FROM cpu WHERE time AT TIME -- c\n ZONE 'UTC' > 1", guardTZ},
 		{"SELECT count(*) FROM cpu WHERE time AT TIME\u00a0ZONE 'UTC' > 1", guardTZ},
 		{"SELECT count(*) FROM cpu WHERE time AT TIME\u3000ZONE 'UTC' > 1", guardTZ},
-		// The fallbacks: unlexable (quoted identifier, `--`), and any block comment.
-		{`SELECT "TimeZone" FROM cpu`, guardTZ},
+		// The fallbacks: unlexable (a quoted name that is no plain identifier, `--`),
+		// and any block comment. A plain quoted `"TimeZone"` lexes since qi-1: a column.
+		{`SELECT "Time Zone" FROM cpu`, guardTZ},
 		{"SELECT count(*) FROM cpu -- timezone", guardTZ},
 		{"SELECT timezone/**/('UTC', time) FROM cpu", guardTZ},
 		{"SELECT count(*) FROM cpu WHERE time AT TIME/**/ZONE 'UTC' > 1", guardTZ},

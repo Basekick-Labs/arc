@@ -174,7 +174,8 @@ func rangeOrEqOp(op string) bool {
 	return false
 }
 
-func isTimeIdent(t token) bool { return t.kind == tokIdent && t.lower == timeColumn }
+// isTimeIdent: the time column, a name, so `"time"` is it too.
+func isTimeIdent(t token) bool { return isNameTok(t) && t.lower == timeColumn }
 
 func isIdentTok(t token, lower string) bool { return t.kind == tokIdent && t.lower == lower }
 

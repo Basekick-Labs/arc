@@ -119,8 +119,8 @@ func TestParenColumnDeclines(t *testing.T) {
 		"SELECT host, count(*) FROM cpu WHERE time >= '2024-01-01T00:00:00Z' GROUP BY (host)",
 		"SELECT time, v FROM cpu WHERE time >= '2024-01-01T00:00:00Z' ORDER BY (time)",
 		"SELECT host, count(*) FROM cpu GROUP BY host HAVING count(*) > 1 AND (host) = 'a'",
-		// The plugin's builder quotes identifiers: unlexable (qi-1).
-		`SELECT time, "host", "usage_idle" FROM "cpu" WHERE (time) >= '2024-01-01T00:00:00Z' AND (time) < '2024-01-02T00:00:00Z' ORDER BY time ASC`,
+		// A quoted name that is no plain identifier stays unlexable (qi-2).
+		`SELECT time, "disk free" FROM "cpu" WHERE (time) >= '2024-01-01T00:00:00Z' AND (time) < '2024-01-02T00:00:00Z' ORDER BY time ASC`,
 		// A non-UTC dashboard's calendar bucket: the tz guard, on the raw SQL.
 		"SELECT timezone('Europe/Madrid', date_trunc('day', timezone('Europe/Madrid', time))) AS time, avg(usage_idle) AS mean FROM cpu WHERE " + gfWhere + " GROUP BY 1 ORDER BY 1",
 	} {

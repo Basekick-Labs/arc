@@ -17,6 +17,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	arcsql "github.com/basekick-labs/arc/internal/sql"
 )
 
 type tokKind int
@@ -34,6 +36,13 @@ const (
 	// every other shape refuses it as an unexpected token, as `1e3` was refused before
 	// (tokNum then the identifier `e3`).
 	tokSci
+	// tokQuoted is a double-quoted identifier (qi-1, Grafana's visual query builder
+	// quotes every name it emits), de-quoted. DuckDB reads a quoted word as an
+	// identifier, never as grammar: `DESC "nulls" "last"` and `"count"(*)`'s callee
+	// are not the keyword and the function. A kind of its own, so every keyword and
+	// function-name match (they all test tokIdent) refuses it without being touched;
+	// only the name positions opt in, through isNameTok and isMeasTok.
+	tokQuoted
 )
 
 type token struct {
@@ -45,7 +54,27 @@ type token struct {
 	str   string // unescaped content for tokStr
 	punct byte   // the char for tokPunct
 	op    string // normalized comparison operator for tokOp: = != < <= > >=
+	// measOnly marks a tokQuoted that is a measurement name only: hyphenated, which
+	// Arc's measurement names may be and the engine's identifiers may not. The lexer
+	// makes one only right after FROM, and only isMeasTok accepts it.
+	measOnly bool
 }
+
+// isNameTok: a token that may stand where the grammar wants a NAME (a column, an
+// alias, a GROUP BY / ORDER BY reference, an aggregate argument), never a keyword
+// or a function name. Callers apply the same exclusions to both kinds, on the
+// lowercased name, so a quoted name matches exactly where its bare spelling does.
+func isNameTok(t token) bool {
+	return t.kind == tokIdent || (t.kind == tokQuoted && !t.measOnly)
+}
+
+// isMeasTok: a token that may name the measurement after FROM.
+func isMeasTok(t token) bool { return t.kind == tokIdent || t.kind == tokQuoted }
+
+// quotedCall: the quoted token t, just consumed, is called. A quoted name is never
+// a function the router knows (DuckDB would call `"count"(*)` as count), so the
+// caller declines.
+func quotedCall(c *cursor, t token) bool { return t.kind == tokQuoted && c.peekPunct('(') }
 
 // tokenize lexes sql into the narrow vocabulary. Returns ok=false on any
 // character or construct outside it (which means "not our shape" → decline).
@@ -167,8 +196,22 @@ func tokenize(sql string) ([]token, bool) {
 			}
 			toks = append(toks, token{kind: tokStr, str: lit})
 			i = next
+		case c == '"':
+			// A quoted name is never skipped: it becomes a token or the whole query
+			// is unlexable, so rt-2's guard falls back to its substring scan.
+			name, next, ok := lexQuotedIdent(sql, i)
+			if !ok {
+				return nil, false
+			}
+			afterFrom := len(toks) > 0 && toks[len(toks)-1].kind == tokIdent && toks[len(toks)-1].lower == "from"
+			tok, ok := quotedToken(name, afterFrom)
+			if !ok {
+				return nil, false
+			}
+			toks = append(toks, tok)
+			i = next
 		default:
-			// Anything else (operators, quotes, unicode, braces) is outside the
+			// Anything else (operators, unicode, braces) is outside the
 			// vocabulary — decline rather than guess.
 			return nil, false
 		}
@@ -255,6 +298,58 @@ func lexString(sql string, start int) (string, int, bool) {
 		}
 	}
 	return "", 0, false
+}
+
+// lexQuotedIdent reads a double-quoted identifier starting at start (a "). `""` is
+// an escaped quote (DuckDB semantics). Returns the unescaped name and the index past
+// the closing quote, or ok=false if unterminated.
+func lexQuotedIdent(sql string, start int) (string, int, bool) {
+	var out strings.Builder
+	for i := start + 1; i < len(sql); i++ {
+		if sql[i] != '"' {
+			out.WriteByte(sql[i])
+			continue
+		}
+		if i+1 < len(sql) && sql[i+1] == '"' {
+			out.WriteByte('"')
+			i++
+			continue
+		}
+		return out.String(), i + 1, true
+	}
+	return "", 0, false
+}
+
+// engineName is what the engine's lexer reads as ONE identifier, so a quoted name
+// of this form is emitted unquoted, as the very bytes the bare spelling would give.
+var engineName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// arcMeasurementName and maxArcMeasurementName are Arc's validateIdentifier
+// (api/query.go): a quoted FROM name Arc's rewrite cannot resolve becomes a path to
+// nothing there, so the router must not read a real directory for it.
+var arcMeasurementName = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_-]*$`)
+
+const maxArcMeasurementName = 128
+
+// quotedToken classifies a de-quoted name. A name the engine reads unquoted, and
+// that is not one of the 105 DuckDB keywords that are no column (quoted, those are
+// columns to DuckDB and grammar to the engine), is a tokQuoted. Right after FROM it
+// must also be a name Arc's rewrite resolves, and it may then carry a hyphen
+// (measOnly). Anything else (spaces, dots, escaped quotes, Unicode, NUL, the empty
+// name, a keyword) is no token: the query is unlexable.
+func quotedToken(name string, afterFrom bool) (token, bool) {
+	lower := strings.ToLower(name)
+	if afterFrom && (len(name) > maxArcMeasurementName || !arcMeasurementName.MatchString(name) ||
+		arcsql.ContainsReservedPlaceholder(name)) {
+		return token{}, false
+	}
+	if engineName.MatchString(name) && !duckdbNonColumnKeywords[lower] {
+		return token{kind: tokQuoted, lower: lower, orig: name}, true
+	}
+	if afterFrom && strings.Contains(name, "-") {
+		return token{kind: tokQuoted, lower: lower, orig: name, measOnly: true}, true
+	}
+	return token{}, false
 }
 
 func isAlpha(c byte) bool { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
@@ -375,7 +470,7 @@ func readCountDistinct(c *cursor, subscript bool) (string, bool) {
 		return "", false
 	}
 	arg, ok := c.next()
-	if !ok || arg.kind != tokIdent || isScanKeyword(arg.lower) || arg.lower == "distinct" ||
+	if !ok || !isNameTok(arg) || isScanKeyword(arg.lower) || arg.lower == "distinct" ||
 		duckdbNonColumnKeywords[arg.lower] || !isBareIdent(arg.orig) {
 		return "", false
 	}
@@ -542,7 +637,7 @@ func orderKeyRef(c *cursor, items []string, orderRef func(token) int, aliases []
 				text = txt
 			} else {
 				a, aok := c.next()
-				if !aok || a.kind != tokIdent || !isBareIdent(a.orig) || !c.punct(')') {
+				if !aok || !isNameTok(a) || !isBareIdent(a.orig) || !c.punct(')') {
 					return -1, false // predicate arguments / expressions: not matched
 				}
 				text = t.lower + "(" + a.orig + ")"
@@ -556,7 +651,10 @@ func orderKeyRef(c *cursor, items []string, orderRef func(token) int, aliases []
 				break
 			}
 		}
-	case t.kind == tokIdent:
+	case isNameTok(t):
+		if quotedCall(c, t) {
+			return -1, false
+		}
 		if t.lower == "asc" || t.lower == "desc" {
 			// `max(x) AS desc … ORDER BY desc` is a DuckDB parser error (review
 			// M2); an alias of that spelling never resolves here.
@@ -589,14 +687,15 @@ func orderKeyRef(c *cursor, items []string, orderRef func(token) int, aliases []
 // dot that is neither one of the router's clause keywords nor the engine's
 // (between, like) — the union, so a shape the router accepts is one the engine
 // parses. Returns ("", true) when there is no alias, ok=false on a malformed one.
-// Quoted aliases do not lex (the engine has no quoted identifiers either).
+// A quoted alias (`AS "mean"`) is the same name, emitted bare: the engine has no
+// quoted identifiers, and DuckDB keeps an alias's spelling either way.
 func readAggAlias(c *cursor) (string, bool) {
 	if c.peekIdentLower() != "as" {
 		return "", true
 	}
 	c.next()
 	a, ok := c.next()
-	if !ok || a.kind != tokIdent || !isBareIdent(a.orig) || strings.Contains(a.orig, ".") ||
+	if !ok || !isNameTok(a) || !isBareIdent(a.orig) || strings.Contains(a.orig, ".") ||
 		isScanKeyword(a.lower) || a.lower == "between" || a.lower == "like" {
 		return "", false
 	}
@@ -626,7 +725,7 @@ func matchCountStar(toks []token) (meas, alias string, ok bool) {
 		return "", "", false
 	}
 	t, ok := c.next()
-	if !ok || t.kind != tokIdent {
+	if !ok || !isMeasTok(t) {
 		return "", "", false
 	}
 	meas = t.orig
@@ -670,7 +769,7 @@ func matchScalarAgg(toks []token) (fn, col, meas, alias string, ok bool) {
 	arg, ok := c.next()
 	// A bare keyword is not a column (`count(DISTINCT)` is a DuckDB parser error;
 	// the engine's footer matcher declines it) — never a footer count of `DISTINCT`.
-	if !ok || arg.kind != tokIdent || duckdbNonColumnKeywords[arg.lower] {
+	if !ok || !isNameTok(arg) || duckdbNonColumnKeywords[arg.lower] {
 		return "", "", "", "", false
 	}
 	col = arg.orig
@@ -682,7 +781,7 @@ func matchScalarAgg(toks []token) (fn, col, meas, alias string, ok bool) {
 		return "", "", "", "", false
 	}
 	m, ok := c.next()
-	if !ok || m.kind != tokIdent {
+	if !ok || !isMeasTok(m) {
 		return "", "", "", "", false
 	}
 	meas = m.orig
@@ -720,14 +819,14 @@ func matchDateTruncCount(toks []token) (unit, meas, whereText string, ok bool) {
 	}
 	// Bucket column — must be the bare identifier "time".
 	col, ok := c.next()
-	if !ok || col.kind != tokIdent || col.lower != timeColumn {
+	if !ok || !isNameTok(col) || col.lower != timeColumn {
 		return "", "", "", false
 	}
 	if !c.punct(')') || !c.punct(',') || !c.ident("count") || !c.punct('(') || !c.punct('*') || !c.punct(')') || !c.ident("from") {
 		return "", "", "", false
 	}
 	mt, ok := c.next()
-	if !ok || mt.kind != tokIdent {
+	if !ok || !isMeasTok(mt) {
 		return "", "", "", false
 	}
 	meas = mt.orig
@@ -788,7 +887,7 @@ func reserializeTimeWhere(c *cursor) (string, bool) {
 		}
 		// LHS: the bare `time` column (same convention as the bucket column).
 		colT, ok := c.next()
-		if !ok || colT.kind != tokIdent || colT.lower != timeColumn {
+		if !ok || !isNameTok(colT) || colT.lower != timeColumn {
 			return "", false
 		}
 		// Operator: only range ops. `=`/`!=` decline (not a range).
@@ -902,7 +1001,7 @@ func matchProjFunc(c *cursor, fnLower string) (string, bool) {
 	}
 	// First arg: a bare column (never a nested function / literal / keyword).
 	arg, ok := c.next()
-	if !ok || arg.kind != tokIdent || isScanKeyword(arg.lower) || !isBareIdent(arg.orig) {
+	if !ok || !isNameTok(arg) || isScanKeyword(arg.lower) || !isBareIdent(arg.orig) {
 		return "", false
 	}
 	if c.i < len(c.toks) && c.toks[c.i].kind == tokPunct && c.toks[c.i].punct == '(' {
@@ -1035,7 +1134,7 @@ func matchScanAgg(toks []token) (items, aliases []string, whereText string, meas
 				arg, ok := c.next()
 				// A bare reserved keyword is not a column in DuckDB (`count_if(true)`,
 				// `sum(end)`); the engine declines it (agg-6b2 adversarial M3).
-				if !ok || arg.kind != tokIdent || isScanKeyword(arg.lower) || arg.lower == "distinct" ||
+				if !ok || !isNameTok(arg) || isScanKeyword(arg.lower) || arg.lower == "distinct" ||
 					duckdbNonColumnKeywords[arg.lower] {
 					return fail()
 				}
@@ -1101,7 +1200,7 @@ func matchScanAgg(toks []token) (items, aliases []string, whereText string, meas
 		return fail()
 	}
 	mt, ok := c.next()
-	if !ok || mt.kind != tokIdent {
+	if !ok || !isMeasTok(mt) {
 		return fail()
 	}
 	meas = mt.orig
@@ -1220,7 +1319,7 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 			break
 		}
 		t, tok := c.next()
-		if !tok || t.kind != tokIdent || isScanKeyword(t.lower) {
+		if !tok || !isNameTok(t) || isScanKeyword(t.lower) || quotedCall(c, t) {
 			return fail()
 		}
 		isCall := c.i < len(c.toks) && c.toks[c.i].kind == tokPunct && c.toks[c.i].punct == '('
@@ -1240,7 +1339,7 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 				return fail()
 			}
 			bc, tok := c.next()
-			if !tok || bc.kind != tokIdent || isScanKeyword(bc.lower) || !isBareIdent(bc.orig) || duckdbNonColumnKeywords[bc.lower] {
+			if !tok || !isNameTok(bc) || isScanKeyword(bc.lower) || !isBareIdent(bc.orig) || duckdbNonColumnKeywords[bc.lower] {
 				return fail()
 			}
 			if !c.punct(')') {
@@ -1281,7 +1380,7 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 				return fail()
 			}
 			al, tok := c.next()
-			if !tok || al.kind != tokIdent || isScanKeyword(al.lower) || !isBareIdent(al.orig) {
+			if !tok || !isNameTok(al) || isScanKeyword(al.lower) || !isBareIdent(al.orig) {
 				return fail()
 			}
 			m.epochWidthSecs = secs
@@ -1305,7 +1404,7 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 				return fail()
 			}
 			bc, tok := c.next()
-			if !tok || bc.kind != tokIdent || isScanKeyword(bc.lower) || !isBareIdent(bc.orig) || duckdbNonColumnKeywords[bc.lower] {
+			if !tok || !isNameTok(bc) || isScanKeyword(bc.lower) || !isBareIdent(bc.orig) || duckdbNonColumnKeywords[bc.lower] {
 				return fail()
 			}
 			if !c.punct(')') {
@@ -1330,7 +1429,7 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 			save := c.i
 			if c.ident("as") {
 				al, tok := c.next()
-				if !tok || al.kind != tokIdent || isScanKeyword(al.lower) || !isBareIdent(al.orig) {
+				if !tok || !isNameTok(al) || isScanKeyword(al.lower) || !isBareIdent(al.orig) {
 					return fail()
 				}
 				alias = al.orig
@@ -1405,7 +1504,7 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 				items = append(items, item)
 			} else {
 				arg, tok := c.next()
-				if !tok || arg.kind != tokIdent || isScanKeyword(arg.lower) || duckdbNonColumnKeywords[arg.lower] {
+				if !tok || !isNameTok(arg) || isScanKeyword(arg.lower) || duckdbNonColumnKeywords[arg.lower] {
 					return fail()
 				}
 				if !c.punct(')') {
@@ -1499,7 +1598,7 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 		return fail()
 	}
 	mt, tok := c.next()
-	if !tok || mt.kind != tokIdent {
+	if !tok || !isMeasTok(mt) {
 		return fail()
 	}
 	meas = mt.orig
@@ -1542,8 +1641,8 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 	// one DuckDB would bind as the column: the engine declines it at bind, where the
 	// columns are known.
 	groupRef := func(kt token) int {
-		switch kt.kind {
-		case tokIdent:
+		switch {
+		case isNameTok(kt):
 			for j, k := range tagKeys {
 				if strings.EqualFold(kt.orig, k) {
 					return tagItems[j]
@@ -1565,7 +1664,7 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 					return i
 				}
 			}
-		case tokNum:
+		case kt.kind == tokNum:
 			if bucketItem >= 0 && kt.orig == strconv.Itoa(bucketItem+1) {
 				return bucketItem
 			}
@@ -1601,7 +1700,7 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 		return c.i < len(c.toks) && c.toks[c.i].kind != tokNum && atScalarExpr(c)
 	}
 	orderRef := func(kt token) int {
-		if kt.kind == tokIdent && m.bucketAlias != "" && strings.EqualFold(kt.orig, m.bucketAlias) {
+		if isNameTok(kt) && m.bucketAlias != "" && strings.EqualFold(kt.orig, m.bucketAlias) {
 			return bucketItem
 		}
 		return groupRef(kt)
@@ -1985,7 +2084,7 @@ func parseQuantileAggItem(c *cursor, fnLower string) (string, bool) {
 		return "", false
 	}
 	a, ok := c.next()
-	if !ok || a.kind != tokIdent || isScanKeyword(a.lower) || !isBareIdent(a.orig) ||
+	if !ok || !isNameTok(a) || isScanKeyword(a.lower) || !isBareIdent(a.orig) ||
 		strings.Contains(a.orig, ".") || duckdbNonColumnKeywords[a.lower] {
 		return "", false
 	}
@@ -2020,14 +2119,14 @@ func parseTwoArgAggItem(c *cursor, fnLower string) (string, bool) {
 		return "", false
 	}
 	a1, ok := c.next()
-	if !ok || a1.kind != tokIdent || isScanKeyword(a1.lower) || !isBareIdent(a1.orig) || duckdbNonColumnKeywords[a1.lower] {
+	if !ok || !isNameTok(a1) || isScanKeyword(a1.lower) || !isBareIdent(a1.orig) || duckdbNonColumnKeywords[a1.lower] {
 		return "", false
 	}
 	if !c.punct(',') {
 		return "", false
 	}
 	a2, ok := c.next()
-	if !ok || a2.kind != tokIdent || isScanKeyword(a2.lower) || !isBareIdent(a2.orig) || duckdbNonColumnKeywords[a2.lower] {
+	if !ok || !isNameTok(a2) || isScanKeyword(a2.lower) || !isBareIdent(a2.orig) || duckdbNonColumnKeywords[a2.lower] {
 		return "", false
 	}
 	if !c.punct(')') {
@@ -2073,7 +2172,7 @@ func matchScan(toks []token) (cols []string, preds []scanPred, whereText string,
 	}
 	for {
 		t, ok := c.next()
-		if !ok || t.kind != tokIdent || isScanKeyword(t.lower) {
+		if !ok || !isNameTok(t) || isScanKeyword(t.lower) || quotedCall(c, t) {
 			return fail()
 		}
 		// A `(` immediately after is a function call. Only `length(<bare-col>)` (2f-0)
@@ -2105,7 +2204,7 @@ projected:
 		return fail()
 	}
 	mt, ok := c.next()
-	if !ok || mt.kind != tokIdent {
+	if !ok || !isMeasTok(mt) {
 		return fail()
 	}
 	meas = mt.orig
@@ -2127,7 +2226,7 @@ projected:
 		}
 		for {
 			colT, ok := c.next()
-			if !ok || colT.kind != tokIdent || isScanKeyword(colT.lower) || duckdbNonColumnKeywords[colT.lower] {
+			if !ok || !isNameTok(colT) || isScanKeyword(colT.lower) || duckdbNonColumnKeywords[colT.lower] {
 				return fail()
 			}
 			// A map subscript `col['key']` is a column reference here too (map-1); the
@@ -2237,7 +2336,7 @@ afterWhere:
 		}
 		for {
 			colT, ok := c.next()
-			if !ok || colT.kind != tokIdent || isScanKeyword(colT.lower) || duckdbNonColumnKeywords[colT.lower] {
+			if !ok || !isNameTok(colT) || isScanKeyword(colT.lower) || duckdbNonColumnKeywords[colT.lower] {
 				return fail()
 			}
 			desc := false
@@ -2554,7 +2653,7 @@ func arithPrimary(c *cursor, ap *arithParse) (bool, bool) {
 		}
 		ap.litCount++
 		return true, true // a literal leaf is constant
-	case t.kind == tokIdent && !isScanKeyword(t.lower) && isBareIdent(t.orig) && !duckdbNonColumnKeywords[t.lower]:
+	case isNameTok(t) && !isScanKeyword(t.lower) && isBareIdent(t.orig) && !duckdbNonColumnKeywords[t.lower]:
 		// A `(` right after the ident is a function call — no functions in arith.
 		if c.i+1 < len(c.toks) && c.toks[c.i+1].kind == tokPunct && c.toks[c.i+1].punct == '(' {
 			return false, false
@@ -2613,7 +2712,7 @@ func reserializeAtom(c *cursor, b *strings.Builder, atoms *int) bool {
 		return false
 	}
 	colT, ok := c.next()
-	if !ok || colT.kind != tokIdent || isScanKeyword(colT.lower) || !isBareIdent(colT.orig) ||
+	if !ok || !isNameTok(colT) || isScanKeyword(colT.lower) || !isBareIdent(colT.orig) ||
 		duckdbNonColumnKeywords[colT.lower] {
 		return false
 	}
