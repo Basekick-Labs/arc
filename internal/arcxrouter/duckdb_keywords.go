@@ -6,7 +6,7 @@ package arcxrouter
 // lowercased name is one of these (KeywordHelper), so Arc's DuckDB path names
 // `date_trunc('hour', "time")` with quotes and `date_trunc('hour', ts)` without. It is
 // embedded, not queried, so the router computes a name with no DuckDB at hand;
-// api.TestBucketNameFormatterMatchesEmbeddedDuckDB fails when Arc's DuckDB moves.
+// api.TestEmbeddedDuckDBKeywordsMatchArcsDuckDB fails when Arc's DuckDB moves it.
 var duckdbKeywords = []string{
 	"abort", "absolute", "access", "action", "add", "admin", "after", "aggregate", "all", "also",
 	"alter", "always", "analyse", "analyze", "and", "anti", "any", "array", "as", "asc", "asof",
