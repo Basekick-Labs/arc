@@ -340,6 +340,31 @@ func TestDeleteWindowKeeps(t *testing.T) {
 	}
 }
 
+// An offset literal's window covers both instants DuckDB may compare it as
+// (rt-1b): the applied hour (a TIMESTAMPTZ column) and the wall hour (a naive
+// one). Before, such a WHERE had no window and read every file.
+func TestDeleteWindowKeepsBothReadingsOfAnOffsetLiteral(t *testing.T) {
+	h := &DeleteHandler{config: &config.DeleteConfig{TimePruning: true}}
+	where := `time >= '2026-03-10T12:40:00+05:00' AND time < '2026-03-10T12:50:00+05:00'`
+	w := h.windowFor("db", "cpu", where, time.Now())
+	if w == nil {
+		t.Fatal("no window")
+	}
+	for p, want := range map[string]bool{
+		"db/cpu/2026/03/10/07/f.parquet": true, // applied 07:40-07:50
+		"db/cpu/2026/03/10/12/f.parquet": true, // wall 12:40-12:50
+		"db/cpu/2026/03/10/09/f.parquet": true, // between the two
+		"db/cpu/2026/03/10/06/f.parquet": true, // inside the pad
+		"db/cpu/2026/03/10/13/f.parquet": true, // inside the pad
+		"db/cpu/2026/03/10/05/f.parquet": false,
+		"db/cpu/2026/03/10/14/f.parquet": false,
+	} {
+		if got := w.keeps(p); got != want {
+			t.Errorf("keeps(%s) = %v, want %v", p, got, want)
+		}
+	}
+}
+
 // The trade delete.time_pruning makes: a file Arc 25.12 or earlier placed by
 // the hour it was flushed holds rows of other hours, which a pruned DELETE of
 // those hours does not read. Off, every file is read again.

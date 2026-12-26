@@ -31,12 +31,19 @@ import (
 // range (each term of an AND narrows the result), so ignoring is always
 // safe. A top-level OR, or a query shape where the WHERE does not belong to
 // exactly one table, yields no range at all.
+//
+// A bound need not be the predicate's exact instant, only one no row the
+// predicate keeps lies beyond: a literal with a UTC offset bounds by both
+// instants DuckDB may compare it as (literalSpan).
 
 // timeBounds is what the scanner found.
 type timeBounds struct {
 	start, end *time.Time
 	// exact: every top-level AND term that mentions the time column was read
-	// as a bound, so the bounds are the query's whole time predicate.
+	// as a bound, so the range holds a superset of the rows the query's time
+	// predicate keeps, and nothing else constrains time. Not the predicate's
+	// exact instants: an offset literal's bound covers both readings
+	// (literalSpan).
 	exact bool
 	// proofSafe: every bound is a literal or now() plus or minus an
 	// interval, and no end is inclusive: the shapes the empty-range proof
@@ -241,8 +248,8 @@ func inBoundYears(t *time.Time) bool {
 
 func readBoundTermUnchecked(term string, literals map[string]string, now time.Time) (lo, hi *time.Time, ok, proofSafe bool) {
 	if m := betweenRHS.FindStringSubmatch(term); m != nil {
-		a, okA := operandTime(m[1:6], literals, now)
-		z, okZ := operandTime(m[6:11], literals, now)
+		a, _, okA := operandTime(m[1:6], literals, now)
+		_, z, okZ := operandTime(m[6:11], literals, now)
 		if !okA || !okZ {
 			return nil, nil, false, false
 		}
@@ -264,9 +271,14 @@ func readBoundTermUnchecked(term string, literals map[string]string, now time.Ti
 	} else {
 		return nil, nil, false, false
 	}
-	t, okT := operandTime(opnd, literals, now)
+	earliest, latest, okT := operandTime(opnd, literals, now)
 	if !okT {
 		return nil, nil, false, false
+	}
+	// After flipOp: a start takes the earliest reading, an end the latest.
+	t := latest
+	if op == ">=" || op == ">" {
+		t = earliest
 	}
 	safe := operandProofSafe(opnd)
 	if isToTimestampCall(opnd[0]) {
@@ -311,45 +323,101 @@ func flipOp(op string) string {
 }
 
 // operandTime evaluates one operand capture: [whole, sign, quotedInterval,
-// amount, unit].
-func operandTime(m []string, literals map[string]string, now time.Time) (time.Time, bool) {
+// amount, unit], to the earliest and the latest instant DuckDB may compare
+// the time column with. They differ only for an offset literal
+// (literalSpan).
+func operandTime(m []string, literals map[string]string, now time.Time) (lo, hi time.Time, ok bool) {
 	whole := strings.TrimSpace(m[0])
 	if strings.HasPrefix(whole, "__STR_") || strings.HasPrefix(strings.ToLower(whole), "timestamp") {
-		ph := placeholderIn(whole)
-		lit, ok := literals[ph]
-		if !ok || utcOffsetSuffix.MatchString(lit) {
-			// An explicit offset: DuckDB's TIMESTAMP cast drops it where this
-			// parser applies it, so the two would disagree by the offset.
-			return time.Time{}, false
+		lit, ok := literals[placeholderIn(whole)]
+		if !ok {
+			return time.Time{}, time.Time{}, false
 		}
-		t, err := parseDateTime(lit)
-		return t, err == nil
+		return literalSpan(lit)
 	}
 	if strings.HasSuffix(whole, ")") && epochCallParts.MatchString(whole) {
-		return epochCallTime(whole)
+		t, ok := epochCallTime(whole)
+		return t, t, ok
 	}
 	// now(), with at most one interval. Anything else is not a bound:
 	// reading an unknown operand as now() narrows the range.
 	if lw := strings.ToLower(whole); !strings.HasPrefix(lw, "now") {
-		return time.Time{}, false
+		return time.Time{}, time.Time{}, false
 	}
 	if m[1] == "" {
-		return now, true
+		return now, now, true
 	}
 	amount, unit := m[3], m[4]
 	if m[2] != "" {
 		lit, ok := literals[m[2]]
 		if !ok {
-			return time.Time{}, false
+			return time.Time{}, time.Time{}, false
 		}
 		q := quotedInterval.FindStringSubmatch(lit)
 		if q == nil {
-			return time.Time{}, false
+			return time.Time{}, time.Time{}, false
 		}
 		amount, unit = q[1], q[2]
 	}
 	t, err := evaluateRelativeTimeAt(now, amount, unit, m[1] == "+")
-	return t, err == nil
+	return t, t, err == nil
+}
+
+// rfc3339Literal is the arcx engine's timestamp-literal grammar, a strict
+// subset of what DuckDB accepts: seconds required, at most six fraction
+// digits, and Z or a ±HH, ±HHMM or ±HH:MM offset right after the clock.
+var rfc3339Literal = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?)(?:Z|([+-])(\d{2})(?::?(\d{2}))?)$`)
+
+// literalSpan reads a time literal as the earliest and the latest instant
+// DuckDB may compare the time column with. The pruner has no schema, and an
+// offset's meaning depends on the column (probed on both pins, rt-1b): a
+// TIMESTAMPTZ column applies it, a naive TIMESTAMP column drops it, and an
+// explicit ::timestamp or ::timestamptz cast reverses that. So an offset
+// literal spans both instants; a caller takes the earliest for a start and
+// the latest for an end, which keeps every row any of those readings keeps.
+//
+// An offset outside the subset is never a bound: parseDateTime would apply
+// it, and the wall instant a naive column compares with can lie outside
+// that bound. So is a literal either instant of which lies outside years
+// 0001-9999 (DuckDB answers there, but a consumer that compares the range
+// as text reads year 10000 as earlier than every partition).
+func literalSpan(lit string) (lo, hi time.Time, ok bool) {
+	g := rfc3339Literal.FindStringSubmatch(lit)
+	if g == nil {
+		if utcOffsetSuffix.MatchString(lit) {
+			return time.Time{}, time.Time{}, false
+		}
+		t, err := parseDateTime(lit)
+		return t, t, err == nil
+	}
+	wall, err := time.Parse("2006-01-02 15:04:05", g[1]+" "+g[2])
+	if err != nil {
+		return time.Time{}, time.Time{}, false
+	}
+	applied := wall
+	if g[3] != "" {
+		hh, _ := strconv.Atoi(g[4])
+		mm := 0
+		if g[5] != "" {
+			mm, _ = strconv.Atoi(g[5])
+		}
+		if hh > 23 || mm > 59 {
+			return time.Time{}, time.Time{}, false
+		}
+		off := time.Duration(hh)*time.Hour + time.Duration(mm)*time.Minute
+		if g[3] == "-" {
+			off = -off
+		}
+		applied = wall.Add(-off)
+	}
+	lo, hi = wall, applied
+	if applied.Before(wall) {
+		lo, hi = applied, wall
+	}
+	if !inBoundYears(&lo) || !inBoundYears(&hi) {
+		return time.Time{}, time.Time{}, false
+	}
+	return lo, hi, true
 }
 
 // epochCallTime evaluates an epochCall operand (#1491) to the instant DuckDB
@@ -444,7 +512,8 @@ func separateTokens(s string) string {
 }
 
 // utcOffsetSuffix is a +hh, +hhmm or +hh:mm (or minus) offset after a clock
-// time (never the day of a date-only literal).
+// time (never the day of a date-only literal), in any spelling: literalSpan
+// refuses those outside rfc3339Literal.
 var utcOffsetSuffix = regexp.MustCompile(`\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?\s*[+-]\d{2}(?::?\d{2})?$`)
 
 func placeholderIn(s string) string { return placeholderPattern.FindString(s) }
