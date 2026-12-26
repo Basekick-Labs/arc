@@ -75,6 +75,9 @@ func TestBucketNameEndToEnd(t *testing.T) {
 			t.Errorf("%s: not routed relabelled (%v, %+v)", q, d.Eligible, d.Relabel)
 			continue
 		}
+		if got, _ := CensusClassify(q, "prod"); got != "eligible" {
+			t.Errorf("%s: census %q, want eligible", q, got)
+		}
 		plan, ok := deps.planEngine(ctx, d)
 		if !ok {
 			t.Errorf("%s: planEngine declined", q)
