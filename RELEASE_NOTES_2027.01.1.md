@@ -502,6 +502,17 @@ How the check works:
   - A timeout or query error is never counted as a match. It is an oracle error, or a skip if it happens while Arc is still listing the files.
   - The DuckDB latency recorded for shadow comparisons includes these verification queries. That was already the case for the existing tie check.
 
+## Feature: native OTLP/HTTP metrics ingestion ([#1382](https://github.com/Basekick-Labs/arc/issues/1382))
+
+Arc accepts OpenTelemetry metrics at `POST /v1/metrics` in protobuf or JSON,
+with optional gzip compression. Gauges, sums, histograms, exponential
+histograms and summaries use the same measurements and `value`, `time` and
+attribute columns as arc-opentelemetry-exporter. Resource, scope and
+data-point attributes are retained; points Arc cannot store are reported via
+OTLP partial success. See the [Collector integration guide](docs/integrations/opentelemetry-metrics.md).
+
+Contributed by [@efegokdemir](https://github.com/efegokdemir) in [#2040](https://github.com/Basekick-Labs/arc/pull/2040).
+
 ## Fix: many clients sharing one token no longer stall for seconds after a start, or each time the token's cache entry expires ([#2104](https://github.com/Basekick-Labs/arc/issues/2104))
 
 **Who is affected:** deployments with authentication on (the default) where many concurrent connections present the same token. Examples are a pool of writers, Telegraf with many outputs, and an application's connection pool. The effect is largest on small nodes.

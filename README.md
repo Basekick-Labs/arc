@@ -373,7 +373,7 @@ CMVP-certified; Arc itself is not a CMVP-listed module. See the
 - **Iceberg tables**: every measurement published as an Apache Iceberg table over the same files, with Arc-managed compaction and snapshot expiry; read-only REST catalog and AWS Glue registration (27.01.1)
 - **Workloads**: Industrial IoT, manufacturing, energy, fleet telemetry, aerospace, observability, and event analytics
 
-- **Ingestion**: MessagePack columnar (fastest), [Prometheus Remote Write 1.0](docs/integrations/prometheus-remote-write.md), InfluxDB Line Protocol, MQTT, TLE (satellite telemetry)
+- **Ingestion**: MessagePack columnar (fastest), [Prometheus Remote Write 1.0](docs/integrations/prometheus-remote-write.md), [OpenTelemetry metrics](docs/integrations/opentelemetry-metrics.md), InfluxDB Line Protocol, MQTT, TLE (satellite telemetry)
 - **Query**: Full analytical SQL; JSON, columnar MessagePack, and Apache Arrow IPC responses
 - **Compaction**: Tiered (hourly/daily) automatic Parquet file merging —
   10x storage reduction; see [hourly compaction tuning](docs/operations/compaction.md)
