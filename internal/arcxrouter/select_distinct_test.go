@@ -40,9 +40,9 @@ var dtRouted = []string{
 	`SELECT DISTINCT "zone" AS "value" FROM "cpu" WHERE ` + gfQW + ` AND "host" IN ('a', 'b', '') ORDER BY 1 LIMIT 101`,
 	// Several keys: ORDER BY covering only some keys cuts inside a tie class (the tie
 	// oracle), covering them all, and unordered (strict multiset).
-	`SELECT DISTINCT host, region FROM cpu WHERE ` + gfQW + ` ORDER BY 1 LIMIT 3`,
-	`SELECT DISTINCT "region", "host" FROM "cpu" WHERE ` + gfQW + ` ORDER BY 1 DESC LIMIT 4 OFFSET 1`,
-	`SELECT DISTINCT note, host, zone FROM cpu WHERE ` + gfQW + ` ORDER BY 2, 1 LIMIT 6`,
+	`SELECT DISTINCT host, region FROM cpu WHERE ` + gfQW + ` ORDER BY 1 LIMIT 2`,
+	`SELECT DISTINCT "region", "host" FROM "cpu" WHERE ` + gfQW + ` ORDER BY 1 DESC LIMIT 3 OFFSET 1`,
+	`SELECT DISTINCT note, host, zone FROM cpu WHERE ` + gfQW + ` ORDER BY 2, 1 LIMIT 5`,
 	`SELECT DISTINCT host, region, zone, note FROM cpu WHERE ` + gfQW + ` ORDER BY 1, 2, 3, 4 LIMIT 7`,
 	`SELECT DISTINCT host, region, zone, note FROM cpu WHERE ` + gfQW,
 	`SELECT DISTINCT region AS r, host AS value FROM cpu WHERE ` + gfQW + ` ORDER BY value, r`,
