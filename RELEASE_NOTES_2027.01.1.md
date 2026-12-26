@@ -205,6 +205,38 @@ The router now reads the query's tokens instead of searching its text:
 - **Unchanged by this release:** statements that change a setting (`SET`, `RESET`, `PRAGMA`) and multi-statement SQL never reach the router. Arc rejects them as before.
 
 **Metrics:** the census (`arcx_shape_census`) now counts such queries under the shape they actually are (`eligible`, `group_by`, …) instead of `tz_setting`, `collation` or `null_order`.
+
+
+## Fix: the arcx engine refuses a Parquet file whose pages or row counts contradict its footer (arcX hd-1a, hd-1b)
+
+**Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
+
+A Parquet file describes itself: the footer says how many rows each row group holds, and each page's header says how large the page is once decompressed and how many values it holds. arcx used to trust these claims when it allocated memory to decode a file. A damaged or deliberately crafted file of a few kilobytes could make it allocate gigabytes, or end the Arc process outright with an allocator abort that nothing can catch, taking down every tenant's queries. (A panic was already caught at the engine boundary and returned as an error.) A column chunk whose footer size cuts off pages could also make arcx return fewer rows than the file holds, with no error.
+
+arcx now checks the claims. A file whose claims are false gets an error, logged by Arc, that names the file and the row group (for a page, also the column and page number). It ends in "corrupt file", or "corrupt footer" when the footer contradicts itself. Checked:
+
+- **Page headers and their data, before parquet allocates for the page:** the stated decompressed size against what each codec can produce from the stored bytes (and, for GZIP, BROTLI and LZ4 other than LZ4_RAW, the size the stream actually decompresses to); dictionary sizes; value counts against the row group's rows (for non-repeated columns); page layout (one dictionary page at most, first; no index pages; pages that end exactly where the column chunk ends).
+- **Row counts:** the rows actually decoded from each row group must equal the footer's count, on every read path; a count answered from footer metadata is refused if the footer contradicts itself.
+
+**Why it errors instead of answering:**
+- No file written by Arc, DuckDB, pyarrow, arrow-go, parquet-mr or parquet-rs that arcx could read before is refused, across 34,214 real files (about 488,000 pages) and 188 freshly generated ones. The large pages real writers produce are accepted: a 286 MiB DuckDB page and a 1 GiB pyarrow page both read normally.
+- On such a file arcx could not give a trustworthy answer, and before this change it could take Arc down while trying.
+
+**One deliberate difference from DuckDB:** a delta-encoded string page (DELTA_LENGTH_BYTE_ARRAY or DELTA_BYTE_ARRAY) that claims more than 16,777,216 values is refused, with a message naming that limit and saying DuckDB may serve the file. DuckDB may read such a page, using many gigabytes of memory. The largest such page found in real files holds 75,728 values; the largest any tested writer produced holds about 1 million.
+
+**Change visible in `serve` mode:** arcx no longer exhausts memory or stops Arc on such a file. What the client sees depends on the query:
+- Aggregates, `ORDER BY … LIMIT` scans and the footer shapes: arcx's error falls back to DuckDB, as every arcx error does in `serve` mode. Arc logs `arcx serve: engine ERROR; falling back to DuckDB` and counts it in `arcx_serve.error`. DuckDB then reads the file itself, and may use many gigabytes of memory on it or return rows from it.
+- Scans without `ORDER BY` stream their result, so the error arrives after the response has started. A msgpack request gets an error (HTTP 500). A JSON response ends early with `"truncated":true` and the reason in `truncation_reason`.
+
+In `shadow` mode the pair counts in `arcx_shadow.error` and logs `arcx shadow: engine ERROR`. Arc re-runs the query on DuckDB to compare errors, so DuckDB reads the file too.
+
+**Also fixed:**
+- An `ORDER BY … LIMIT n` query could return wrong rows from a file whose footer claims a row group holds 0 rows while its columns hold values. Such a row group is now read, and the file refused. Arc's own empty schema row group, whose columns hold nothing, is still skipped without reading.
+- arcx now reads and checks a row group's Bloom filter itself before using it to skip that row group: at most 16 MiB, a well-formed header, whole blocks. A filter that fails is ignored: the row group is read and the answer stays right. Before, a truncated filter could skip row groups that held matching rows, and a malformed one could panic or reserve 2 GiB.
+- A file whose footer records a total of 0 rows while its row groups hold rows, as an old parquet-rs (0.3.0) wrote, is now read the way DuckDB reads it. Before, arcx returned no rows from it.
+- `count(column)` over a file written without column statistics is now answered by arcx instead of being sent back to DuckDB.
+
+
 ## Fix: the arcx engine refuses a Parquet file whose footer describes impossible column chunks (arcX pg-1)
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
@@ -221,7 +253,7 @@ A Parquet footer says where each column's bytes are. arcx now checks those claim
 - On such a file, both engines could return wrong rows without any warning. For example, a column whose footer points at another column's bytes reads that column's values.
 - A crafted footer could also make arcx allocate memory far beyond the file's size.
 
-**Change visible in `serve` mode:** a query on such a file now fails. DuckDB may return rows from the same file, often wrong ones. In `shadow` mode the pair is logged as an arcx error.
+**Change visible in `serve` mode:** arcx's error falls back to DuckDB, as every arcx error does in `serve` mode (logged as `arcx serve: engine ERROR; falling back to DuckDB`, counted in `arcx_serve.error`), and DuckDB may return rows from the same file, often wrong ones. In `shadow` mode the pair is logged as an arcx error.
 
 **Also fixed:** old parquet-cpp files (before 1.5.0) that record a dictionary page offset of 0 to mean "no dictionary" are now read the way DuckDB reads them. Before, arcx returned an error on some queries over them.
 
