@@ -64,13 +64,14 @@ func TestBuildMultiTagEngineSQL(t *testing.T) {
 func TestBuildMultiTagRejects(t *testing.T) {
 	paths := "['/p.parquet']"
 	for _, d := range []Decision{
-		{AggItems: []string{"a", "A", "count(*)"}, TagKeys: []string{"a", "A"}},                                                                    // repeated key
-		{AggItems: []string{"a", "a", "count(*)"}, TagKeys: []string{"a", "a"}},                                                                    // repeated key and item
-		{AggItems: []string{"a", "b", "count(*)"}, TagKeys: []string{"a", "b; DROP"}},                                                              // unsafe key
-		{AggItems: []string{"a", "count(*)"}, TagKeys: []string{"a", "b"}},                                                                         // key not projected
-		{AggItems: []string{"a", "b", "count(*)"}, TagKeys: []string{"a"}},                                                                         // projected item not a key
-		{AggItems: []string{"a", "b", "c", "d", "e", "count(*)"}, TagKeys: []string{"a", "b", "c", "d", "e"}},                                      // over maxTagKeys
-		{AggItems: []string{"date_trunc('hour', time)", "a", "b", "count(*)"}, TagKeys: []string{"a", "b"}, BucketUnit: "hour", BucketCol: "time"}, // bucket + 2 tags
+		{AggItems: []string{"a", "A", "count(*)"}, TagKeys: []string{"a", "A"}},                                                                                                       // repeated key
+		{AggItems: []string{"a", "a", "count(*)"}, TagKeys: []string{"a", "a"}},                                                                                                       // repeated key and item
+		{AggItems: []string{"a", "b", "count(*)"}, TagKeys: []string{"a", "b; DROP"}},                                                                                                 // unsafe key
+		{AggItems: []string{"a", "count(*)"}, TagKeys: []string{"a", "b"}},                                                                                                            // key not projected
+		{AggItems: []string{"a", "b", "count(*)"}, TagKeys: []string{"a"}},                                                                                                            // projected item not a key
+		{AggItems: []string{"a", "b", "c", "d", "e", "count(*)"}, TagKeys: []string{"a", "b", "c", "d", "e"}},                                                                         // over maxTagKeys
+		{AggItems: []string{"date_trunc('hour', time)", "a", "b", "c", "d", "e", "count(*)"}, TagKeys: []string{"a", "b", "c", "d", "e"}, BucketUnit: "hour", BucketCol: "time"},      // bucket + a fifth tag
+		{AggItems: []string{"date_trunc('hour', time)", "a", "b", "count(*)"}, AggAliases: []string{"", "", "bb", ""}, TagKeys: []string{"a"}, BucketUnit: "hour", BucketCol: "time"}, // bucket beside an expression key (mt-1 keeps it gated)
 	} {
 		if got, ok := buildGroupedSQL(d, paths); ok {
 			t.Errorf("must reject %+v, built %q", d, got)

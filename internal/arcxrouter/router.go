@@ -183,7 +183,7 @@ type Decision struct {
 	// res-1: alias of the single aggregate of a footer shape (count(*), min/max/count).
 	AggAlias string
 	// scan_agg_grouped only: the bare tag keys, select order (mk-1: up to
-	// maxTagKeys; with a bucket, at most one). The builder re-validates each.
+	// maxTagKeys, with or without a bucket since mt-1). The builder re-validates each.
 	TagKeys []string
 	// agg-3 bucket key parts (empty = no bucket) — the builder re-emits from
 	// these validated parts, never from an item's text.
@@ -736,7 +736,7 @@ func buildScanAggSQL(d Decision, pathArray string) (string, bool) {
 func buildGroupedSQL(d Decision, pathArray string) (string, bool) {
 	// Key set: at most one BUCKET (rebuilt here from validated parts —
 	// unit/width allow-set, bare-ident col/alias — never from source text) and
-	// up to maxTagKeys bare TAG keys (mk-1), one at most beside a bucket; at
+	// up to maxTagKeys bare TAG keys (mk-1; beside a bucket too since mt-1); at
 	// least one key. Per-key matched flags (a single flag breaks at two keys —
 	// agg-3c adversarial #7).
 	var bucketText string
@@ -763,7 +763,7 @@ func buildGroupedSQL(d Decision, pathArray string) (string, bool) {
 			bucketText += " AS " + d.BucketAlias
 		}
 	}
-	if len(d.TagKeys) > maxTagKeys || (bucketText != "" && len(d.TagKeys) > 1) {
+	if len(d.TagKeys) > maxTagKeys {
 		return "", false
 	}
 	for i, k := range d.TagKeys {

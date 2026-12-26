@@ -16,9 +16,11 @@ func TestCensusClassifySeparatesShapes(t *testing.T) {
 	cases := []struct {
 		sql, want string
 	}{
-		// Tag-only multi-key grouping became ELIGIBLE at mk-1; a bucket beside
-		// two tags remains the census representative.
-		{"SELECT date_trunc('hour', time) AS bucket, host, core, avg(usage_idle) FROM cpu WHERE usage_idle > 1.0 GROUP BY 1, 2, 3", "group_by"},
+		// Tag-only multi-key grouping became ELIGIBLE at mk-1, a bucket beside two to
+		// four tags at mt-1; a bucket beside an ex-1 expression key (an aliased tag)
+		// remains the census representative.
+		{"SELECT date_trunc('hour', time) AS bucket, host, core, avg(usage_idle) FROM cpu WHERE usage_idle > 1.0 GROUP BY 1, 2, 3", "eligible"},
+		{"SELECT date_trunc('hour', time) AS bucket, host AS h, core, avg(usage_idle) FROM cpu WHERE usage_idle > 1.0 GROUP BY 1, 2, 3", "group_by"},
 		{"SELECT a.host FROM cpu a JOIN meta b ON a.host = b.host", "join"},
 		{"WITH t AS (SELECT host FROM cpu) SELECT host FROM t", "cte"},
 		{"SELECT host FROM cpu UNION SELECT host FROM mem", "set_op"},
