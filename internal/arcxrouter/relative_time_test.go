@@ -330,3 +330,28 @@ func pathsOf(v interface{}) []string {
 	}
 	return nil
 }
+
+// A pin carried in a non-UTC zone gives the same literal as the same instant in
+// UTC, including across a day and a month step (DST in the zone included).
+func TestSubstituteNowIsZoneIndependent(t *testing.T) {
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Skip("no tzdata")
+	}
+	utc := time.Date(2026, 3, 9, 3, 30, 0, 0, time.UTC) // 23:30 Mar 8 EDT (just past the DST change)
+	for _, q := range []string{
+		"SELECT time FROM cpu WHERE time > now() - INTERVAL '1 hour'",
+		"SELECT time FROM cpu WHERE time > now() - INTERVAL '1 day'",
+		"SELECT time FROM cpu WHERE time > now() - INTERVAL '1 month'",
+	} {
+		toks, ok := tokenize(q)
+		if !ok {
+			t.Fatalf("lex: %s", q)
+		}
+		_, a, okA := substituteNow(toks, utc)
+		_, b, okB := substituteNow(toks, utc.In(loc))
+		if !okA || !okB || len(a) != 1 || len(b) != 1 || a[0] != b[0] {
+			t.Errorf("%s: UTC pin %v, zoned pin %v", q, a, b)
+		}
+	}
+}
