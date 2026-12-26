@@ -62,10 +62,16 @@ type Context struct {
 }
 
 // ErrUnsupported signals the engine declined the query shape — the caller should
-// fall back to DuckDB. It is NOT a failure.
+// fall back to DuckDB. It is NOT a failure. msg is the engine's decline reason,
+// "<class>: <message>" (ur-1), or empty from an engine that predates it.
 type ErrUnsupported struct{ msg string }
 
 func (e ErrUnsupported) Error() string { return "arcx: unsupported: " + e.msg }
+
+// Class is the decline's class: one of DeclineClasses, ClassUnknown for an empty
+// reason, or ClassUnrecognized. Safe to count and log; the reason itself is not a
+// label (it can name query identifiers).
+func (e ErrUnsupported) Class() string { return declineClass(e.msg) }
 
 // Query runs sql through the arcx engine. On success it returns a single
 // arrow.Record (Phase 0/1 results are one batch); the caller owns it and must
@@ -90,7 +96,8 @@ func Query(sql string, ctx Context) (arrow.Record, error) {
 	case C.ARCX_OK:
 		return importRecord(&cSchema, &cArray)
 	case C.ARCX_UNSUPPORTED:
-		// No Arrow output produced, no error string per the contract.
+		// No Arrow output produced. *out_err is the decline reason, or NULL from an
+		// engine before ur-1; takeErr frees the one and reads the other as "".
 		return nil, ErrUnsupported{msg: takeErr(cErr)}
 	default: // C.ARCX_ERROR
 		return nil, fmt.Errorf("arcx: %s", takeErr(cErr))
