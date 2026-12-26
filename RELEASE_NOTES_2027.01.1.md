@@ -55,7 +55,7 @@ If such a field ever reaches the schema, `GET /api/v1/databases/:database/measur
 
 Some rarer types (nested types, durations, intervals, naive non-microsecond timestamps) still show non-DuckDB names.
 
-## Improved: unaliased `date_trunc` buckets reach arcx again, under the exact column name DuckDB gives them ([#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR))
+## Improved: unaliased `date_trunc` buckets reach arcx again, under the exact column name DuckDB gives them ([#2135](https://github.com/Basekick-Labs/arc/pull/2135))
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
 
@@ -74,7 +74,7 @@ Some rarer types (nested types, durations, intervals, naive non-microsecond time
 
 **Metrics:** the census (`arcx_shape_census`) counts these queries as `eligible` again.
 
-## Improved: shadow mode compares result column types ([#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR))
+## Improved: shadow mode compares result column types ([#2135](https://github.com/Basekick-Labs/arc/pull/2135))
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` mode. Stock builds have no arcx engine and are unchanged.
 
@@ -87,7 +87,7 @@ Shadow mode compared values, which hides some type differences: a timestamp with
   - Types the comparison does not map (nested types, `INTERVAL`, `UUID`, `ENUM` and a few others) are not compared.
 - On the router's whole test corpus, served over time columns with a zone, without one, and in nanoseconds, the only difference found was the one the fix below removes.
 
-## Fix: a `date_trunc` bucket over a double-quoted column keeps DuckDB's type ([#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR))
+## Fix: a `date_trunc` bucket over a double-quoted column keeps DuckDB's type ([#2135](https://github.com/Basekick-Labs/arc/pull/2135))
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `serve` mode, and only measurements whose bucketed column is a naive `TIMESTAMP` (Parquet written outside Arc without a UTC flag). Arc's own ingest writes `TIMESTAMP WITH TIME ZONE`, where both paths agree. Stock builds have no arcx engine and are unchanged.
 
@@ -104,8 +104,8 @@ Arc rewrites `date_trunc('hour', time)` into epoch arithmetic, whose result is `
 
 Arc rewrites `date_trunc('hour', time)` (and `time_bucket`) into epoch arithmetic before DuckDB runs it, so an unaliased bucket column is named after that expression (`make_timestamptz((946857600000000 + …))`). arcx named the same column `date_trunc('hour', "time")`. So a hand-written panel such as `SELECT date_trunc('hour', time), count(*) FROM cpu … GROUP BY 1` returned a different field name when arcx served it. That breaks Grafana overrides, transformations and alerts keyed by the field name.
 
-- **The change:** an unaliased `date_trunc` column whose name would differ now stays on DuckDB, so its name does not change. That is a `second`, `minute`, `hour` or `day` unit (any case) over an unquoted column, and `date_trunc('month' or 'year', …), count(*)` over a column spelled other than `time` (`TIME`, `"Time"`), which arcx named `time`. (Since [#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR), above, these reach arcx again under the same name.)
-- **Served differently:** `date_trunc(…), count(*)` over a double-quoted `"TIME"` or `"Time"` at `second` to `day` still reaches arcx, but as a grouped scan instead of the footer count, so the column keeps DuckDB's name. (Since [#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR), above, these stay on DuckDB: a quoted column at these units is typed differently over a naive column.)
+- **The change:** an unaliased `date_trunc` column whose name would differ now stays on DuckDB, so its name does not change. That is a `second`, `minute`, `hour` or `day` unit (any case) over an unquoted column, and `date_trunc('month' or 'year', …), count(*)` over a column spelled other than `time` (`TIME`, `"Time"`), which arcx named `time`. (Since [#2135](https://github.com/Basekick-Labs/arc/pull/2135), above, these reach arcx again under the same name.)
+- **Served differently:** `date_trunc(…), count(*)` over a double-quoted `"TIME"` or `"Time"` at `second` to `day` still reaches arcx, but as a grouped scan instead of the footer count, so the column keeps DuckDB's name. (Since [#2135](https://github.com/Basekick-Labs/arc/pull/2135), above, these stay on DuckDB: a quoted column at these units is typed differently over a naive column.)
 - **Unaffected:** an aliased bucket (`AS "time"`, `AS bucket`), which is what Grafana's visual builder writes, and its `$__timeGroup` epoch bucket, which always carries an alias. Also unaffected: unaliased forms Arc does not rewrite, which keep the same name on both paths: a `month` or `year` unit, or a double-quoted column (`date_trunc('hour', "time")`). `time_bucket` never reached arcx and still doesn't.
 - **Shadow mode** no longer excuses a difference in column names: any served column named differently than on the DuckDB path is reported as a mismatch.
 
