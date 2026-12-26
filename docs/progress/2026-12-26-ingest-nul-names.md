@@ -1,7 +1,8 @@
 # Ingest: refuse NUL in tag and field names: plan (measurements first)
 
-> **Status:** PLAN, written before any code, for the plan-stage adversarial review.
-> Branch `fix/ingest-nul-names`, based on `origin/main` @ `337885cd`. Nothing is implemented yet.
+> **Status:** PLAN, adversarially reviewed: **BUILD WITH CHANGES** (verdict and resolutions in §11).
+> Sections below are revised to the resolved design. Branch `fix/ingest-nul-names`, based on
+> `origin/main` @ `337885cd`.
 > `docs/progress/` is gitignored. This file is force-added (`git add -f`) because the tech lead
 > asked for the plan to be committed, following the precedent of `2026-09-12-duckdb-sandbox-scoping.md`.
 
@@ -18,6 +19,12 @@
   back as `a`, and `time\0x` comes back as a **second `time` column**. Measured below.
 - A review found that `ingest.ColumnNameProblem` and the line-protocol lexer accept NUL. The probes
   below confirm it, and show that every live ingest path accepts it, not only line protocol.
+- **Framing (adversarial M3): this slice is ingest hygiene, not arcx's safety boundary.** NUL names
+  still reach engines after it ships, from four sources: existing files, replay of entries
+  acknowledged before the upgrade (§4E), the file-borne paths (§4C), and writes accepted by a
+  not-yet-upgraded writer. A reader forwards the raw request before any filter runs
+  (`msgpack.go:211` forwards; the filter is at `:430`), so the refusal takes effect only once every
+  writer runs this release. **arcX nul-1 is required before arcx ships, regardless of this slice.**
 
 ## 1. Method
 
@@ -80,10 +87,12 @@ so does the field-schema anchor `_schema/{db}/{m}.parquet`.
 | MQTT payload key (*by code*) | | | | ✔ | accepted: `StripRecordNames` → `ColumnNameProblem` does not refuse NUL (`subscriber.go:659`) | same | same | same | same | same |
 | MQTT topic-mapping `tag_name` (*by code*) | | | ✔ | | accepted at subscription create (`topic_mapping.go:263`) | same | same | same | same | same |
 | MQTT db / measurement (*by code*) | ✔ | ✔ | | | refused: `isValidStorageSegment` / `isValidMeasurementSegment` | refused | refused | refused | refused | refused |
-| Continuous query output (*by code*) | | | | ✔ | `FilterRecordNames` (`continuous_query.go:1720`) passes it. A NUL alias cannot be written: Arc refuses NUL in SQL text. A NUL column can still pass through from `SELECT *` over a NUL source | – | – | – | – | – |
+| Continuous query output (*adversarial probe*) | | | | ✔ | **Never reaches the filter as NUL.** DuckDB cuts result names at the NUL before Go sees them. A CQ over a source with fields `time\0x` and `a\0b`, and tag `host\0x` next to `host`, "completed" and wrote 3 records with output columns `[a, v, time, host]`. `time` held `time\0x`'s values, and `host` held `host\0x`'s value: **the real host values were lost** (the later duplicate overwrote the earlier one in `scanCQRecords`' map) | – | – | – | – | – |
 | TLE `/api/v1/write/tle`, `/api/v1/import/tle` (*by code*) | – | regex | fixed schema | fixed schema | n/a | | | | | |
 | Edge-sync `/api/v1/sync/file` (*by code*) | write token **plus** a registered spoke's HMAC secret | | file | file | **accepted**: `receiveFile` → `Receiver.Receive` checks path, size, offset and sha256, then streams the bytes to storage. I found no read of the Parquet schema in either function | same | same | same | same | same |
 | Backup restore, bundle import (admin; *grep only*) | | | file | file | files restored or copied; no name check found by grep | | | | | |
+| Edge-sync relay hub poll (`RelayPoller.Runner`, `relay_layout.go:91-104`; *by code*, scheduled) | | | file | file | imports relayed spoke files on a schedule; no name check | | | | | |
+| Cluster file replication from an older writer (*by code*) | | | file | file | a reader pulls the writer's Parquet as is; an old writer still accepts NUL (M3) | | | | | |
 | JSON ingest | – | – | – | – | **No such route.** The write routes are LP ×3, Prometheus, msgpack, TLE, the four imports, edge sync and bundle import (route grep over `internal/api`) | | | | | |
 | Flight SQL DoPut | – | – | – | – | **Not an ingest path.** `DoPutPreparedStatementQuery` / `…Update` refuse every call (`flight_sql_prepared.go:260-264`) | | | | | |
 | Schema rebuild `POST …/schema/rebuild` | | | | | Not an entry: it re-derives the anchor from footers. Over `time\0x` and NUL-tag measurements it answered `202 queued`, and the anchor was intact afterwards. No log line showed the rebuild finishing | | | | | |
@@ -186,8 +195,8 @@ for an unreadable name:
 | LP import | `import_lp_chunked.go:112` | **400** before any row is written |
 | MQTT payload | `subscriber.go:659` → `StripRecordNames` | Key dropped, reading kept. Rate-limited warning |
 | MQTT topic-mapping `tag_name` | `topic_mapping.go:263` | **400** on subscription create / update |
-| Continuous query output | `continuous_query.go:1720` | Run fails, naming the column |
-| Buffer backstop | `arrow_writer.go:3829`, `4208` → `unstorableColumnError` | **Not widened** (§4E) |
+| Continuous query output | **not this predicate** (see §4F) | A NUL source column reaches the CQ already truncated; §4F makes a run with duplicate result column names fail |
+| Buffer backstop, live writes | `arrow_writer.go:3829` (skipWAL=false), `4208` (always live) → `unstorableColumnError` | **Widened**: `ErrUnstorableColumnName` for a live path that skipped the filter (§4E) |
 | WAL / stream replay | `arrow_writer.go:2954`, `replay_claimed.go:216` → `dropUnstorableColumns` | **Not widened** (§4E): a NUL column an older binary acknowledged is written as it was |
 
 ### B. Fixes that the wider predicate needs
@@ -201,7 +210,18 @@ for an unreadable name:
 3. The doc comment at the top of `column_names.go` ("Three kinds cannot") gains a fourth kind, naming
    the C-string reason.
 
-### C. Edge-sync receive: a live entry that bypasses the predicate (open, separable)
+### C. File-borne paths bypass the predicate (deferred)
+
+Five paths put a Parquet file into storage without passing the ingest predicate:
+1. edge-sync push, `POST /api/v1/sync/file`;
+2. the scheduled relay hub poll, `RelayPoller.Runner` (`relay_layout.go:91-104`);
+3. bundle import;
+4. backup restore;
+5. cluster file replication from a writer still on an older release.
+
+All five are **deferred**. A spoke that is refused retries up to its cap, then marks the file failed
+(adversarial M2), so a refusal would strand nothing silently. The rest of this subsection is the
+analysis for path 1.
 
 `POST /api/v1/sync/file` stores a pushed Parquet file without reading its schema. The caller needs a
 write token **and** a registered spoke's HMAC secret. That is narrower than "any tenant", but it is
@@ -219,12 +239,9 @@ non-UTF-8 files on a hub would widen #1342 retroactively and needs its own decis
 
 **Recommendation:** ship A, B and E first. Treat C as a follow-up with its own plan, and record the gap
 in the release note. A spoke running this release produces no NUL names through its own ingest, so the
-gap is a spoke on an older version, or a party holding a spoke secret. **Caveat for the finder (§7):**
-spoke namespaces are pseudo-databases whose name contains `/`, which the per-measurement schema URL
-cannot carry, and I have not verified that synced files update anchors. On a hub, use the `DESCRIBE`
-fallback for spoke namespaces.
+gap is a spoke on an older version, or a party holding a spoke secret. See §7's limits for spoke namespaces in the finder.
 
-### E. Replay and the buffer backstop keep the narrower rule (decision)
+### E. Replay keeps the narrower rule; the live backstop is wide (decision, revised by M1)
 
 Widening the single predicate would make WAL and stream replay drop a NUL column that an older binary
 had already acknowledged with `204`. #1342 accepted that drop because its names broke the whole
@@ -234,13 +251,32 @@ argues against dropping acknowledged data on replay. A shared predicate would al
 rolling upgrade, the invariant "replay must write what every replica writes" (`column_names.go:112`):
 old replicas keep the column and upgraded ones drop it.
 
-**Choice:** `dropUnstorableColumns` and `unstorableColumnError` use `storedColumnNameProblem`, the
-#1342 rule unchanged. Replay reaches the backstop (`WriteColumnarDirect…Replay` →
-`writeColumnarInternalWithWALCopy`, `arrow_writer.go:2969` → `3829`), so both must stay narrow
-together.
+**Choice:**
+- `dropUnstorableColumns` (WAL and claimed-stream replay) uses `storedColumnNameProblem`, the #1342
+  rule unchanged.
+- The **backstop** stays **wide for live writes and narrow only for replay**:
+  - The typed backstop (`writeTypedColumnarRaw`, `arrow_writer.go:4208`) is reached only with
+    `skipWAL=false` (callers `:2790`, `:3013`), so it is always wide.
+  - The columnar backstop (`writeColumnarInternalWithWALCopy`, `:3829`) uses the narrow rule only
+    when `skipWAL=true`. Its only `skipWAL=true` caller is `writeColumnarDirectWithHashes` (`:2969`),
+    reached from WAL replay (`WriteColumnarDirectReplay*`) and from `WriteColumnarDirectNoWAL`, which
+    has no production caller.
+- Claimed-stream replay flushes directly (`replay_claimed.go:397-408`) and never reaches either
+  backstop.
 
-**Cost:** the backstop no longer catches a NUL name from a future live path that forgets the filter.
-The defense is the per-path tests in §6, and a reviewer trace that every live path calls a filter.
+So a live path that forgets the filter still fails the write. Only replay writes an acknowledged NUL
+column.
+
+### F. Continuous queries: fail a run whose result has duplicate column names (adversarial H1)
+
+A NUL name never reaches the CQ's name filter as NUL. `scanCQRecords` (`continuous_query.go:2100`)
+reads `rows.Columns()`, which DuckDB has already cut at the NUL, and builds a `map[string]any` per row,
+so a later duplicate silently overwrites the earlier one. That is how the probe lost the real `host`
+values.
+
+**Fix:** after `rows.Columns()`, fail the run when two result columns share a name. The error names the
+duplicate, and says that names are cut at a NUL byte and must be selected and aliased explicitly. This
+also turns a genuine `SELECT a AS x, b AS x` from silent data loss into a failed run; release-noted.
 
 ### D. Deliberately unchanged
 
@@ -270,12 +306,12 @@ Unit tests:
 | Prometheus series with a NUL label name → partial-write 400 with the reason; another series in the request is written | `api` | Prom |
 | CSV header `"a\x00b"`, Parquet column `a\x00b`, LP-import NUL key → 400, nothing written | `api` | Imports |
 | `StripRecordNames` removes a NUL key and keeps the reading; `validateTopicRule` refuses a NUL `tag_name`; a stored subscription with one fails to start with "invalid topic mapping" | `mqtt` / `ingest` | MQTT, including the upgrade behaviour |
-| CQ: a `ColumnarRecord` with a NUL column → `FilterRecordNames` drop, run error names it | `api` | CQ |
-| `WriteColumnarDirect` with a NUL column → **accepted** (backstop stays on `storedColumnNameProblem`); with `Time` → still `ErrUnstorableColumnName` | `ingest` | Decision E, backstop |
+| CQ over exactly the adversarial source (fields `time\0x`, `a\0b`; tag `host\0x` beside `host`) → the run fails naming the duplicate, and nothing is written; a clean CQ still runs | `api` | §4F |
+| Live `WriteColumnarRecord` and `WriteTypedColumnarDirect` with a NUL column → `ErrUnstorableColumnName` | `ingest` | Decision E, live backstop wide |
 | WAL replay of an entry with a NUL column → **column kept**, rows written; an entry with `Time` → still dropped | `ingest` | Decision E, replay |
-| Every live write path in §4A refuses NUL (table-driven over the handlers) | `api` | The backstop no longer covers NUL, so this test replaces it |
+| Every live write path in §4A refuses NUL | `api` | Per-path pins |
 | `colname.Quote("a\x00b") == "\"a\\x00b\""`, `\x01` quoted, `"plain"` unchanged | `colname` | B2 |
-| (C, follow-up only) `Receiver.Receive` of a Parquet whose column is `a\x00b` → refused, nothing committed; a clean file → accepted | `edgesync` | Edge sync |
+| Finder script against a NUL fixture (live binary): prints the NUL names; prints `ERROR` rows for a failed query instead of reporting clean | script | §7 |
 
 **Binary run:** rebuild, rerun `probe_ingest.py` (scratchpad) against the new binary. Expect NUL rows
 → 400 and every other control byte unchanged at 204.
@@ -288,39 +324,31 @@ path in §2a. The data is in three places:
 - the field-schema anchor `_schema/{db}/{m}.parquet`, which ingest updates additively;
 - WAL entries not yet flushed. Those are written on replay after the upgrade, as acknowledged (§4E).
 
-**Finder: chosen, a documented read-only script over existing APIs (no new code).**
-`GET /api/v1/measurements` lists every database and measurement. `GET
-/api/v1/databases/{db}/measurements/{m}/schema` returns the registered names, with NUL escaped.
-Validation:
-- On the probe instance, an earlier variant of this loop that flagged every control byte found
-  all 24 NUL names, and 75 other control-character names.
-- The NUL-only jq filter shown here was then checked against a captured schema response: it printed
-  `time\u0000x` and skipped `a\u0001b`.
+**Finder (revised by adversarial H2): `scripts/find-nul-column-names.sh`, a read-only script over
+existing APIs, based on the reviewer's tested `finder2.sh`.**
+- It lists through `GET /api/v1/databases` and `GET /api/v1/databases/{db}/measurements`, which read
+  the storage backend, so S3, Azure and GCS work too.
+- For each measurement it runs
+  `SELECT column_name FROM (DESCRIBE SELECT * FROM "<m>") WHERE contains(column_name, chr(0))`. The
+  predicate is verified on both DuckDB pins (1.5.6 and 2.0.0). DESCRIBE reads every footer the query
+  reads, so names that exist only in data files are found.
+- **Every failure is printed** as an `ERROR` row. No `-f`, no `[]?`: a 404 or 503 is never "clean".
+- Needs an **admin token** when auth is on, because the listing routes are admin.
+- Costs one LIST plus one footer GET per file on object storage.
 
-```sh
-ARC=http://localhost:8000   # with auth on, add -H "Authorization: Bearer $TOKEN" to both curls
-curl -sf "$ARC/api/v1/measurements" | jq -r '.measurements[] | [.database, .measurement] | @tsv' |
-while IFS="$(printf '\t')" read -r db m; do
-  curl -sf "$ARC/api/v1/databases/$db/measurements/$m/schema" |
-    jq -r --arg db "$db" --arg m "$m" '.fields[]? | (.name | explode) as $cp
-      | select($cp | index([0]) != null)
-      | [$db, $m, (.name | tojson)] | @tsv'
-done
-```
+Why the first draft's finder was wrong (adversarial H2, each reproduced by the reviewer):
+- `GET /api/v1/measurements` reads a local base path, which is `""` on S3, Azure and GCS, so it
+  returned an empty success there.
+- `curl -sf` plus `.fields[]?` turned a 404 or 503 into "clean".
+- The schema route lists only registered names, and missed a data-file-only `side\0car`.
+- A bare `FROM m` broke on hyphenated measurement names.
 
-(Use `explode`, not a jq regex. A regex `[\u0000-…]` matched every column in testing.)
+The field-schema route is kept only as a quick partial check, not as the finder.
 
-**Limits, and the authoritative fallback.**
-- With `query.stable_schema=false` the schema route answers 404.
-- Edge-sync spoke namespaces are pseudo-databases containing `/`, which the schema URL cannot carry.
-  It is also unverified that synced files update anchors.
-- The registry is **additive**: it still lists a name whose files were all deleted (`lp_timenul`).
-- Measurements created before 26.09.2 were bootstrapped from at most `stable_schema_bootstrap_max_files`
-  (500) footers, so older names can be missing.
-- For any of those, run the same loop with the query route:
-  `SELECT column_name FROM (DESCRIBE SELECT * FROM m) WHERE contains(column_name, chr(0))`. Validated:
-  it returns `time\u0000x` and `t\u0000g`. It reads every footer Arc's query reads, which costs LIST
-  plus footer GETs on object storage.
+**Limits.**
+- Edge-sync spoke namespaces are pseudo-databases whose name contains `/`. Whether the database
+  listing returns them in a form the query header accepts is untested.
+- Cold-tier files are covered only as far as Arc's own query of the measurement covers them.
 
 **Why not an admin endpoint or a startup scan.**
 - An admin endpoint is new auth surface and new code for a one-time audit that two existing read
@@ -348,38 +376,17 @@ done
 
 ## 8. Release note (draft)
 
-> ## Upgrade note: tag and field names containing a NUL byte are refused
->
-> **Who is affected:** clients that send a tag key, field key, Prometheus label name, CSV or Parquet
-> column name, or MQTT payload key containing a NUL byte (U+0000). Every build, standalone and cluster.
-> Database and measurement names were already restricted and are unchanged.
->
-> Arc accepted such names until now, on every write path. They could not be read back under their own
-> name:
-> - Query results cut a column name at the NUL (`a\0b` came back as `a`, `time\0x` as a second
->   `time`).
-> - SQL cannot name the column, because Arc refuses NUL in query text.
-> - The DELETE API failed on hourly files with such a tag (`Parser Error: unterminated quoted string`).
->
-> Now they are refused the way names Arc cannot read back are refused since #1342:
->
-> | Path | What happens |
-> |---|---|
-> | Line protocol, msgpack | The point (msgpack columnar: the item) is dropped and the rest are written. Partial-write `400` naming the measurement, the name (escaped, `"a\x00b"`) and the reason. |
-> | Prometheus remote write | The series is dropped with that reason. |
-> | CSV, Parquet and LP imports | The file is refused with a `400` before anything is written. |
-> | MQTT | The key is dropped and the rest of the reading is kept, with a rate-limited warning. A subscription whose topic mapping has such a `tag_name` is refused on create, and **an existing one fails to start** until the mapping is fixed. |
-> | Continuous queries | A run whose output has such a column (for example `SELECT *` over a measurement that has one) fails with an error naming it. |
-> | WAL replay and standby or stream replay | Unchanged. A column an older binary accepted and acknowledged under such a name is still written, so every node, old or new, writes the same replayed data. |
-> | Edge sync (hub receiving files from spokes) | Not checked in this release. A spoke on this release cannot create such names. A spoke on an older version can still push files that hold them. |
->
-> Other control characters (`\x01`–`\x1f`, `\x7f`) are still accepted. Arc reads them back correctly.
->
-> **Existing data is not changed.** To find such names, loop over `GET /api/v1/measurements` and each
-> measurement's `GET …/schema`, and look for names containing U+0000 (script in the docs). Where the
-> field schema is off or incomplete, use `DESCRIBE SELECT * FROM m` instead. `SELECT *` still returns
-> such columns. `SELECT COLUMNS(c -> NOT contains(c, chr(0))) FROM m` leaves them out. A DELETE that
-> fails on such a measurement's hourly files succeeds once compaction has run.
+The final text is in `RELEASE_NOTES_2027.01.1.md` (the entry "Upgrade note: tag and field names
+containing a NUL byte are refused"). It covers:
+- every live path's answer; the 400 body starts with `partial write:`, consistent with #1342;
+- MQTT, stated plainly: NUL-padded keys used to be visible under the truncated name, and are now
+  dropped with a rate-limited warning;
+- the CQ duplicate-name failure;
+- replay unchanged;
+- the five file-borne paths not checked;
+- the mixed-version caveat (writers first);
+- the finder script and its admin and cost note;
+- the query and DELETE workarounds.
 
 ## 9. Configuration matrix and invariant delta
 
@@ -398,24 +405,38 @@ No config key is added or newly read.
 | Change | What the old form guaranteed | Who relied on it (file:line) | Still true? |
 |---|---|---|---|
 | 1. **Condition widened:** `ColumnNameProblem` refuses NUL | Replay drops exactly the names live ingest refuses. "replay must write what every replica of the entry writes" | `column_names.go:107-114` (`dropUnstorableColumns`), `arrow_writer.go:2954`, `replay_claimed.go:216` | **Deliberately split** (§4E): replay keeps `storedColumnNameProblem`, so every version replays an entry identically. New invariant: live refusals ⊇ replay drops. That is no longer equality. Reviewer: confirm no code assumes equality (for example, a test that feeds live-refused names into replay) |
-| 2. Backstop **not** widened | The backstop refused everything live ingest refuses ("every ingest path drops or refuses such names first, so it means a path that does not", `column_names.go:140-142`) | `arrow_writer.go:3829`, `4208` | **No longer true for NUL.** That comment must be rewritten to say the backstop covers only the stored rule. Reviewer: trace that every live path calls a filter (§4A table; TLE has fixed names) |
+| 2. Backstop split by `skipWAL` | The backstop refused everything live ingest refuses ("every ingest path drops or refuses such names first, so it means a path that does not", `column_names.go:140-142`), and the same set on replay | `arrow_writer.go:3829`, `4208` | **True for live writes** (wide). On replay (`skipWAL=true`, columnar only) it applies the stored rule, as `dropUnstorableColumns` does just before it (`:2954`). The comment is rewritten to say so |
 | 3. Condition widened: topic-mapping compile | A stored subscription that was valid at create stays startable | `topic_mapping.go:168` via `subscriber.go:85` | **No**: a stored NUL `tag_name` now fails start. Documented upgrade behaviour (#1342 did the same for `Time`) |
-| 4. Condition widened: CQ output filter | A CQ that ran yesterday runs today | `continuous_query.go:1720` | **No** for a CQ whose output carries a NUL column. Documented |
+| 4. **New refusal:** a CQ result with duplicate column names fails the run (§4F) | `scanCQRecords` built a map per row; a duplicate name silently overwrote the earlier column | `continuous_query.go:2100-2131` | **No** for such a CQ (NUL-truncated names, or a literal duplicate alias). Data loss turned into a failed run. Documented |
 | 5. **Implicit invariant:** `newColumnName`'s `default:` meant "not UTF-8" | Only two non-empty problems existed besides time | `lp_typed.go:742-744` | No. Fixed by B1, pinned by a test |
 | 6. Display: `colname.Quote` escapes more | Raw output for valid UTF-8 | `column_names.go:135` (log fields), `prometheus_remote_write.go:905`. No equality comparison on the output (grepped) | Display only. No control flow reads it |
 | 7. Comment rewritten (`column_names.go` header) | Lists the kinds Arc refuses | Readers of #1342 reasoning | Kept, extended by one kind with the C-string reason |
-| 8. Precedent cited: "as #1342" | The #1342 refusal table | `RELEASE_NOTES_2027.01.1.md:6472` | Grepped: the call sites in §4A are the ones #1342 lists. Edge sync was **not** in #1342 either (C is a deferred follow-up) |
+| 8. Precedent cited: "as #1342" | The #1342 refusal table | `RELEASE_NOTES_2027.01.1.md:6472` | Grepped: the call sites in §4A are the ones #1342 lists, except continuous queries. #1342's CQ check is unchanged, but NUL never reaches it (§4F). The file-borne paths were **not** in #1342 either (§4C, deferred) |
 
 ## 10. Out of scope, follow-ups
 
-- **Edge-sync receive NUL check** (§4C): its own plan once the spoke's 4xx handling and staged-footer
-  reads are traced.
+- **File-borne NUL checks** (§4C): sync push, relay poll, bundle import, backup restore, cluster
+  replication. Each needs its own plan.
+- **`writableTagColumns`** (`ingest/tag_columns.go:23`) could leave NUL tag names out of `arc:tags`.
+  Files written by replay (§4E) would then stay DELETE-able. Small, not in this slice.
 - **DELETE `KV_METADATA` on legacy NUL-tag files** (`delete_rewrite_wide.go:216`). Rewrite without the
   `arc:tags` entry when it holds a NUL, or refuse up front with a clear message. Follow-up.
 - **Compaction dedup skip** for tag names outside `[A-Za-z0-9_-]` (spaces, dots, control bytes).
   Pre-existing and silent apart from a warning. Separate issue.
-- **`arc:tags` is comma-joined**, so a tag name containing `,` (possible through msgpack) splits
-  wrongly. Pre-existing. Separate issue.
 - `Fingerprint` / `cq_policies` NUL-delimited keys. Moot once ingest is closed. Note only.
 - Unmeasured: daily compaction, `stable_schema=false` column order, the cold tier, arcx with
   `\x01`–`\x1f`.
+
+## 11. Plan-stage adversarial verdict (2026-12-26): BUILD WITH CHANGES
+
+The reviewer could not break choice 1: NUL-only in `ColumnNameProblem`, with the other control bytes
+left accepted. Its findings and how each was resolved:
+
+| # | Finding | Resolution |
+|---|---|---|
+| H1 | The CQ row was false. DuckDB cuts result names before Go sees them: a CQ over `time\0x`, `a\0b` and `host\0x` beside `host` "completed", writing `[a, v, time, host]` with the real host values lost | CQs removed from the refusal table. §4F fails a run whose result has duplicate column names, naming the duplicate. Tested with exactly that source |
+| H2 | The finder gave false "clean" answers. `/api/v1/measurements` is empty on object storage; `-sf` plus `[]?` swallow 404 and 503; the schema route misses data-file-only names; a bare `FROM m` breaks on hyphens | §7 rewritten: database and measurement listing routes, `DESCRIBE … "<m>"` with `contains(…, chr(0))`, every failure printed, admin token and cost stated. Committed as `scripts/find-nul-column-names.sh` |
+| M1 | Keep the backstop wide for live writes; narrow only for replay | §4E revised. The typed backstop is always live and wide; the columnar backstop is narrow only at `skipWAL=true`. The "Cost" paragraph is gone |
+| M2 | List every file-borne path | §2a, §4C and the release note list sync push, the relay hub poll, bundle import, backup restore and cluster replication. All deferred (a spoke retries to its cap, then marks the file failed) |
+| M3 | This is hygiene, not arcx's safety boundary; readers forward before the filter | §0 framing; release note says the refusal is effective once every writer is upgraded, and that arcX nul-1 is required regardless |
+| LOW | `arc:tags` comma follow-up already fixed (#1258, `writableTagColumns`); state the MQTT change plainly; note the `partial write:` 400 body | Follow-up dropped; both notes are in the release note |
