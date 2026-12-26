@@ -2001,9 +2001,10 @@ func (h Deps) serveQuery(d Decision, plan enginePlan, path string) (array.Record
 	return nil, false
 }
 
-// engineStream runs sql on the engine and serves its result under d's relabel: the
-// one place an engine result enters the router, for serveQuery and runShadow alike,
-// so the names served and the names the shadow compares are the same. A relabel the
+// engineStream runs sql on the engine and serves its result under its delivered
+// schema (every field nullable, as on Arc's DuckDB path, and d's relabel): the one
+// place an engine result enters the router, for serveQuery and runShadow alike, so
+// the schema served and the schema the shadow compares are the same. A relabel the
 // engine's schema does not fit releases the reader and returns the *RelabelError,
 // which both callers file as an engine error (serve: the ERROR log, the error
 // outcome and DuckDB's answer, before any byte is written; shadow: the error alarm).

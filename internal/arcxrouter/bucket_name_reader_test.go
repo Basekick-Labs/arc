@@ -77,8 +77,8 @@ func engineReader(t *testing.T, s *arrow.Schema, batches []arrow.RecordBatch) *c
 
 // bn-1b: the relabelled reader serves Schema() and every batch, through both
 // RecordBatch and Record, under one schema that differs from the engine's only in
-// the bucket column's name: type, nullability and metadata kept, the arrays the
-// engine's own.
+// the bucket column's name and in every column being nullable (count_star() was
+// not): types and metadata kept, the arrays the engine's own.
 func TestRelabelReaderRelabelsTheSchemaAndEveryBatch(t *testing.T) {
 	s := engineSchema()
 	inner := engineReader(t, s, bucketBatches(t, s, 3, 1, 4))
@@ -88,7 +88,7 @@ func TestRelabelReaderRelabelsTheSchemaAndEveryBatch(t *testing.T) {
 	}
 	want := arrow.NewSchema([]arrow.Field{
 		{Name: t1Hour, Type: bucketTS, Nullable: true},
-		{Name: "count_star()", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
+		{Name: "count_star()", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
 	}, func() *arrow.Metadata { md := s.Metadata(); return &md }())
 	if !r.Schema().Equal(want) {
 		t.Fatalf("schema\n %v\nwant\n %v", r.Schema(), want)
@@ -117,15 +117,50 @@ func TestRelabelReaderRelabelsTheSchemaAndEveryBatch(t *testing.T) {
 	}
 }
 
-// The zero relabel hands the engine's reader back untouched.
+// Without a relabel, an engine schema whose columns are all nullable is served as
+// is: the engine's reader, untouched.
 func TestRelabelStreamWithoutRelabelIsTheEngineReader(t *testing.T) {
-	s := engineSchema()
+	s := arrow.NewSchema([]arrow.Field{
+		{Name: "b", Type: bucketTS, Nullable: true},
+		{Name: "count_star()", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+	}, nil)
 	inner := engineReader(t, s, bucketBatches(t, s, 2))
 	r, err := relabelStream(inner, columnRelabel{})
 	if err != nil || r != array.RecordReader(inner) {
 		t.Fatalf("got %T, %v", r, err)
 	}
 	r.Release()
+}
+
+// Without a relabel, a non-nullable engine column (a count) is still served
+// nullable, as Arc's DuckDB path declares every column, in the schema and in every
+// batch; names and arrays unchanged.
+func TestDeliveredSchemaIsNullableWithoutARelabel(t *testing.T) {
+	s := engineSchema()
+	inner := engineReader(t, s, bucketBatches(t, s, 2, 3))
+	r, err := relabelStream(inner, columnRelabel{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Release()
+	for i, f := range r.Schema().Fields() {
+		if !f.Nullable || f.Name != s.Field(i).Name || !arrow.TypeEqual(f.Type, s.Field(i).Type) {
+			t.Fatalf("field %d served as %v, engine %v", i, f, s.Field(i))
+		}
+	}
+	if !r.Schema().Metadata().Equal(s.Metadata()) {
+		t.Fatal("schema metadata not kept")
+	}
+	n := 0
+	for r.Next() {
+		if r.RecordBatch().Schema() != r.Schema() {
+			t.Fatalf("batch %d not served under the delivered schema", n)
+		}
+		n++
+	}
+	if n != 2 || r.Err() != nil {
+		t.Fatalf("%d batches, %v", n, r.Err())
+	}
 }
 
 // A schema the relabel was not planned for is a typed error, never a panic: the

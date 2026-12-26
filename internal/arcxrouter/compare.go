@@ -1,14 +1,14 @@
 // Value comparison between arcx's Arrow result and DuckDB's rows, normalized to a
 // common canonical form and compared as a multiset (GROUP BY order isn't
-// guaranteed; Phase 1 declines ORDER BY so multiset is correct). Tagged: it reads
-// the arcx arrow.Record.
+// guaranteed), or in order when the footer query ends ORDER BY 1 (bn-1b). Tagged:
+// it reads the arcx arrow.Record.
 //
 // arcx result shapes (from arcx/src/lib.rs):
 //   - count(*): one Int64 column "count_star()", one row.
 //   - agg:      Timestamp(µs, "UTC") bucket + Int64 "count_star()".
-// DuckDB via *sql.Rows scans the bucket as time.Time and the count as int64. The
-// canonical form reduces both to (bucketMicros int64, count int64); count(*) uses
-// a sentinel bucket so the two shapes share one comparator.
+// DuckDB via *sql.Rows scans the bucket as sql.NullTime and the count as int64. The
+// canonical form reduces both to (bucket µs or NULL, count); count(*) uses a
+// sentinel bucket so the two shapes share one comparator.
 
 //go:build cgo && arcx_engine
 

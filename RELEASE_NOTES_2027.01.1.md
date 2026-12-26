@@ -65,8 +65,9 @@ Some rarer types (nested types, durations, intervals, naive non-microsecond time
 - **Reaches arcx again:**
   - grouped queries with an unaliased `date_trunc(…)` at `second` to `day` over an unquoted column, any case, at any position;
   - the plain `date_trunc(…), count(*)` form answered from Parquet footers over `time` spelled any way (`time`, `TIME`, `Time`), and over a quoted `"TIME"` or `"Time"` at `month` or `year`.
-- **Still on DuckDB:** a quoted column at `second` to `day` (see the type fix below), `week`, and `time_bucket`.
-- **Identical responses:** against the router turned off, JSON bodies are byte-identical apart from the elapsed time and the response timestamp, and Arrow IPC bodies are byte-identical apart from one flag. When the result has a `count(*)` column, arcx marks that column non-nullable where DuckDB marks every column nullable. That difference predates this change.
+- **Still on DuckDB:** `week` and `time_bucket`, and, in this release, a `date_trunc` bucket over a double-quoted column at `second` to `day` (`date_trunc('hour', "time")`, aliased or not), because its type differs over a naive time column (see the type fix below).
+- **Identical responses:** against the router turned off, JSON and msgpack bodies are identical apart from the elapsed time and the response timestamp, and Arrow IPC bodies are byte-identical.
+- **Every served column is declared nullable, on every arcx-served query:** arcx marked a count column (`count(*)`, `count(col)`, `regr_count`) non-nullable in the Arrow schema, where DuckDB declares every column nullable, so `/api/v1/query/arrow` bodies differed from DuckDB's in that flag for any served count. The values never differed; the schema now matches.
 - **A name mismatch is an error, never a wrong name:** if arcx's result does not have the column the router planned to rename, the query falls back to DuckDB and the `arcx_serve` `error` counter counts it (in shadow mode, the `error` outcome).
 - **Shadow mode** now also compares the `NULL` bucket that an unfiltered `date_trunc(…), count(*)` query has for rows without a time. Until now it skipped the comparison (counted as an oracle error), so a wrong count for that bucket went unnoticed. With `ORDER BY 1`, shadow mode also checks the row order, with `NULL` last as in DuckDB.
 - **Arc's DuckDB version:** the router carries DuckDB 1.5.6's keyword list. A plain `go test` fails if Arc's embedded DuckDB changes the list or the name of any bucket form.
@@ -79,10 +80,10 @@ Some rarer types (nested types, durations, intervals, naive non-microsecond time
 
 Shadow mode compared values, which hides some type differences: a timestamp with a zone and one without read as the same instant, and an `INTEGER` and a `BIGINT` as the same number. That is how the type difference in the fix below went unnoticed.
 
-- **The change:** shadow mode compares each result column's Arrow type with the type Arc's DuckDB path sends: a timestamp's unit and zone (`TIMESTAMP WITH TIME ZONE` arrives in UTC, which Arc sets for DuckDB), integer width and sign, and float width. A difference is reported as a mismatch. The log names the column's position and both types, never the column name.
+- **The change:** shadow mode compares each result column's delivered Arrow type, the type the client receives, with the type Arc's DuckDB path delivers: a timestamp's unit and zone (`TIMESTAMP WITH TIME ZONE` arrives in UTC, which Arc sets for DuckDB), integer width and sign, and float width. A difference is reported as a mismatch. The log names the column's position and both types, never the column name.
 - **Not reported:**
   - Integer sums (`HUGEINT` in DuckDB) and decimals follow Arc's decimal rule on both paths: `int64`, or `float64` for a decimal with a fractional part. With `x-arc-decimals: exact`, the DuckDB Arrow path keeps a decimal wider than 18 digits as a decimal, while arcx sends `int64`. Shadow mode cannot see a request's decimal mode, so this difference is not reported.
-  - Nullability (see the `count(*)` flag above).
+  - Nullability: every served column is declared nullable, as on DuckDB (above).
   - Types the comparison does not map (nested types, `INTERVAL`, `UUID`, `ENUM` and a few others) are not compared.
 - On the router's whole test corpus, served over time columns with a zone, without one, and in nanoseconds, the only difference found was the one the fix below removes.
 
@@ -92,7 +93,7 @@ Shadow mode compared values, which hides some type differences: a timestamp with
 
 Arc rewrites `date_trunc('hour', time)` into epoch arithmetic, whose result is `TIMESTAMP WITH TIME ZONE`, but it leaves a call over a double-quoted column alone, so `date_trunc('hour', "time")` runs as DuckDB's own `date_trunc`, which keeps the column's type: `TIMESTAMP` over a naive column. arcx's bucket at `second`, `minute`, `hour` and `day` is always `TIMESTAMP WITH TIME ZONE`. So over a naive column, a served query such as `SELECT date_trunc('minute', "time") AS "time", … GROUP BY 1` returned a zoned timestamp where DuckDB returns a naive one. The values were the same instants; the difference showed as a different Arrow column type on `/api/v1/query/arrow` (JSON and msgpack write both alike).
 
-- **The change:** a `date_trunc` bucket at `second`, `minute`, `hour` or `day` (any case) over a double-quoted column stays on DuckDB, aliased or not, in both the grouped shape and the plain `date_trunc(…), count(*)` form.
+- **The change:** in this release, a `date_trunc` bucket at `second`, `minute`, `hour` or `day` (any case) over a double-quoted column goes to DuckDB, aliased or not, in both the grouped shape and the plain `date_trunc(…), count(*)` form, whatever the column's type: the router cannot see it. This includes `date_trunc(…), count(*)` over `"TIME"` or `"Time"` at those units, which [#2133](https://github.com/Basekick-Labs/arc/pull/2133) had served as a grouped scan.
 - **Unaffected:** the same bucket over an unquoted column (`date_trunc('minute', time) AS "time"`), which Arc rewrites, so both paths return `TIMESTAMP WITH TIME ZONE`; and `month` or `year` over a quoted column, whose type follows the column on both paths.
 
 **Metrics:** the census (`arcx_shape_census`) counts these queries as `group_by` (or `having`) instead of `eligible`.

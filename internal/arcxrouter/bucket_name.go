@@ -126,11 +126,23 @@ func (e *RelabelError) Error() string {
 	return "arcx result does not have the schema the router planned: " + e.Reason
 }
 
-// relabeled builds the schema r is served under: s with column r.Pos named r.To,
-// its type, nullability and metadata kept. It checks first that s is the schema the
-// relabel was planned for: the column exists, is a timestamp, and carries the name
-// the router expects the engine to give it.
-func (r columnRelabel) relabeled(s *arrow.Schema) (*arrow.Schema, error) {
+// delivered builds the schema an engine result is served under: s with every field
+// nullable and, for a relabel, column r.Pos named r.To; types and metadata kept.
+// Every field is nullable because Arc's DuckDB path declares every column so
+// (DuckDB's Arrow export), while the engine marks some non-nullable (a count): the
+// flag is in the Arrow IPC schema message, and a non-null array satisfies a nullable
+// field, so the change is metadata only. For a relabel it checks first that s is the
+// schema the relabel was planned for: the column exists, is a timestamp, and carries
+// the name the router expects the engine to give it.
+func (r columnRelabel) delivered(s *arrow.Schema) (*arrow.Schema, error) {
+	fields := s.Fields() // a copy
+	for i := range fields {
+		fields[i].Nullable = true
+	}
+	md := s.Metadata()
+	if r.To == "" {
+		return arrow.NewSchemaWithEndian(fields, &md, s.Endianness()), nil
+	}
 	if r.Pos < 0 || r.Pos >= s.NumFields() {
 		return nil, &RelabelError{Reason: fmt.Sprintf("bucket column %d of %d", r.Pos, s.NumFields())}
 	}
@@ -141,13 +153,11 @@ func (r columnRelabel) relabeled(s *arrow.Schema) (*arrow.Schema, error) {
 	if f.Name != r.From {
 		return nil, &RelabelError{Reason: fmt.Sprintf("bucket column %d is not named as the router expects the engine to name it", r.Pos)}
 	}
-	fields := s.Fields() // a copy
 	fields[r.Pos].Name = r.To
-	md := s.Metadata()
 	return arrow.NewSchemaWithEndian(fields, &md, s.Endianness()), nil
 }
 
-// relabelReader serves an engine reader's batches under the relabelled schema. Each
+// relabelReader serves an engine reader's batches under the delivered schema. Each
 // batch is rebuilt over the same column arrays (no copy) with that schema, so the
 // schema a consumer sees from Schema() and from every batch is the same one: the
 // Arrow IPC writer refuses a batch whose schema differs from the stream's, and the
@@ -162,17 +172,18 @@ type relabelReader struct {
 	err    error
 }
 
-// relabelStream wraps r for the relabel rl, or returns r as is when rl is the zero
-// value. On a schema the relabel was not planned for it returns a *RelabelError and
-// leaves r to the caller.
+// relabelStream wraps r to serve it under its delivered schema (delivered), or
+// returns r as is when that is already r's schema (every field nullable, no
+// relabel). On a schema the relabel was not planned for it returns a *RelabelError
+// and leaves r to the caller.
 func relabelStream(r array.RecordReader, rl columnRelabel) (array.RecordReader, error) {
-	if rl.To == "" {
-		return r, nil
-	}
 	engine := r.Schema()
-	schema, err := rl.relabeled(engine)
+	schema, err := rl.delivered(engine)
 	if err != nil {
 		return nil, err
+	}
+	if schema.Equal(engine) {
+		return r, nil
 	}
 	rr := &relabelReader{inner: r, engine: engine, schema: schema}
 	rr.refs.Store(1)

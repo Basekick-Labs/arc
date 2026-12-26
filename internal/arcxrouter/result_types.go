@@ -100,13 +100,17 @@ func decimalScale(duck string) (int, bool) {
 	return scale, true
 }
 
-// resultTypeDiff compares each result column's Arrow type in arcx's schema with the
-// type Arc's DuckDB path sends for it ("" = same). The values comparators cannot see
+// resultTypeDiff compares each result column's DELIVERED type, the Arrow type the
+// client receives, on both sides ("" = same): arcx's result as served (engineStream)
+// against the type Arc's DuckDB path sends for DuckDB's result type, after Arc's own
+// normalization (clientArrowType). The engine's raw type is not compared: a decimal
+// precision or scale Arc's decimal rule turns into int64 or float64 on both paths is
+// no difference a client sees. The values comparators cannot see
 // a type: a TIMESTAMPTZ and a naive TIMESTAMP bucket scan to the same time.Time, an
 // INTEGER and a BIGINT to the same int64 (bn-1b, finding 4: a zoned bucket served
 // where DuckDB answers a naive one went unseen). Column nullability is not compared:
-// DuckDB's Arrow export marks every column nullable, where the engine marks a count
-// non-nullable. A column whose DuckDB type the map does not know is not checked; a
+// the served schema marks every column nullable, as DuckDB's Arrow export does
+// (columnRelabel.delivered). A column whose DuckDB type the map does not know is not checked; a
 // gap in this map is never the mismatch alarm.
 //
 // The message names the position and the two types, never a column name (an alias

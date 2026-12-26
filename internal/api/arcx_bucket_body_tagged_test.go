@@ -18,8 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/apache/arrow-go/v18/arrow"
-	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/Basekick-Labs/msgpack/v6"
 	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/basekick-labs/arc/internal/arcxrouter"
 	"github.com/basekick-labs/arc/internal/fieldschema"
@@ -67,13 +66,11 @@ var volatileJSON = regexp.MustCompile(`"(execution_time_ms|timestamp)":("[^"]*"|
 
 // bn-1b: an unaliased bucket Arc's rewrite renames is served relabelled, and the
 // response body is the router-off body: JSON byte for byte (but the elapsed time
-// and the response timestamp), Arrow IPC byte for byte. Live panel C-RAW15 first.
-//
-// One pre-existing difference, not a name: the engine marks count_star() non-nullable
-// where DuckDB's Arrow export marks every column nullable, so an IPC body with a
-// count differs in that flag (16 bytes of the schema message) and nothing else. Such
-// a body is compared decoded, every other schema detail and every batch exactly, and
-// the flag must be the only difference; a body without a count is compared as bytes.
+// and the response timestamp), msgpack decoded alike (the same two dropped), Arrow
+// IPC byte for byte. Live panel C-RAW15 first, then served shapes without a bucket:
+// the engine marks a count non-nullable where DuckDB's Arrow export marks every
+// column nullable, and the served schema now declares every column nullable
+// (columnRelabel.delivered), so a count's IPC body is byte-identical too.
 func TestArcxRelabelledBucketBodiesEqualTheDuckDBPath(t *testing.T) {
 	e := newFieldSchemaEnv(t, fieldschema.Options{}, true)
 	day := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -91,85 +88,59 @@ func TestArcxRelabelledBucketBodiesEqualTheDuckDBPath(t *testing.T) {
 		`SELECT host, date_trunc('Hour', TIME), max(v) FROM cpu GROUP BY 1, 2 ORDER BY 1, 2`,
 		`SELECT date_trunc('day', time), min(v), max(v) FROM cpu WHERE ` + w + ` GROUP BY 1 ORDER BY 1`,
 		`SELECT date_trunc('month', TIME), count(*) FROM cpu GROUP BY 1`,
+		`SELECT count(*) FROM cpu`,
+		`SELECT count(*) AS n, max(v) FROM cpu WHERE ` + w,
+		`SELECT host, count(*) FROM cpu GROUP BY host ORDER BY host`,
+		`SELECT count(v) FROM cpu`,
+		`SELECT date_trunc('hour', time) AS time, count(*) FROM cpu GROUP BY 1 ORDER BY 1`,
 	} {
 		if d := arcxrouter.Decide(q, "mydb", arcxrouter.Deps{Mode: arcxrouter.ModeServe}); !d.Eligible {
 			t.Fatalf("%s: not routed", q)
 		}
-		bodies := map[arcxrouter.Mode][2][]byte{}
+		bodies := map[arcxrouter.Mode][3][]byte{}
 		for _, mode := range []arcxrouter.Mode{arcxrouter.ModeOff, arcxrouter.ModeServe} {
 			setArcxModeForTest(t, mode)
 			before := arcxServedCount()
 			js, jb := e.postBody("/api/v1/query", q, "mydb")
 			as, ab := e.postBody("/api/v1/query/arrow", q, "mydb")
-			if js != 200 || as != 200 {
-				t.Fatalf("%s (%v): status json %d arrow %d: %s", q, mode, js, as, jb)
+			ms, mb := e.postBody("/api/v1/query/msgpack", q, "mydb")
+			if js != 200 || as != 200 || ms != 200 {
+				t.Fatalf("%s (%v): status json %d arrow %d msgpack %d: %s", q, mode, js, as, ms, jb)
 			}
 			served := arcxServedCount() - before
-			if want := map[arcxrouter.Mode]int64{arcxrouter.ModeOff: 0, arcxrouter.ModeServe: 2}[mode]; served != want {
-				t.Fatalf("%s (%v): arcx served %d of the two requests, want %d", q, mode, served, want)
+			if want := map[arcxrouter.Mode]int64{arcxrouter.ModeOff: 0, arcxrouter.ModeServe: 3}[mode]; served != want {
+				t.Fatalf("%s (%v): arcx served %d of the three requests, want %d", q, mode, served, want)
 			}
-			bodies[mode] = [2][]byte{volatileJSON.ReplaceAll(jb, nil), ab}
+			bodies[mode] = [3][]byte{volatileJSON.ReplaceAll(jb, nil), ab, stableMsgPack(t, mb)}
 		}
 		off, on := bodies[arcxrouter.ModeOff], bodies[arcxrouter.ModeServe]
 		if !bytes.Equal(off[0], on[0]) {
 			t.Errorf("%s: JSON bodies differ\n off   %s\n serve %s", q, off[0], on[0])
 		}
-		if bytes.Equal(off[1], on[1]) {
-			continue
+		if !bytes.Equal(off[2], on[2]) {
+			t.Errorf("%s: msgpack bodies differ\n off   %s\n serve %s", q, off[2], on[2])
 		}
-		if !strings.Contains(q, "count(*)") || !ipcEqualButCountNullability(t, off[1], on[1]) {
+		if !bytes.Equal(off[1], on[1]) {
 			t.Errorf("%s: Arrow IPC bodies differ (%d and %d bytes)\n off   %s\n serve %s", q, len(off[1]), len(on[1]), ipcSummary(t, off[1]), ipcSummary(t, on[1]))
 		}
 	}
 }
 
-// ipcEqualButCountNullability: the two IPC bodies carry the same schema but for
-// count_star()'s nullable flag (and at least that differs), the same batch
-// boundaries and equal arrays.
-func ipcEqualButCountNullability(t *testing.T, off, on []byte) bool {
+// stableMsgPack is a msgpack response with its elapsed time and timestamp dropped,
+// re-encoded (map keys sorted) for a byte comparison.
+func stableMsgPack(t *testing.T, b []byte) []byte {
 	t.Helper()
-	ro, err := ipc.NewReader(bytes.NewReader(off))
+	var m map[string]any
+	if err := msgpack.Unmarshal(b, &m); err != nil {
+		t.Fatalf("msgpack body: %v", err)
+	}
+	delete(m, "execution_time_ms")
+	delete(m, "timestamp")
+	out, err := json.Marshal(m)
 	if err != nil {
-		return false
+		t.Fatal(err)
 	}
-	defer ro.Release()
-	rs, err := ipc.NewReader(bytes.NewReader(on))
-	if err != nil {
-		return false
-	}
-	defer rs.Release()
-	so, ss := ro.Schema(), rs.Schema()
-	if so.NumFields() != ss.NumFields() || !so.Metadata().Equal(ss.Metadata()) {
-		return false
-	}
-	flagDiffers := false
-	for i := 0; i < so.NumFields(); i++ {
-		fo, fs := so.Field(i), ss.Field(i)
-		if fo.Name != fs.Name || !arrow.TypeEqual(fo.Type, fs.Type) || !fo.Metadata.Equal(fs.Metadata) {
-			return false
-		}
-		if fo.Nullable != fs.Nullable {
-			if fo.Name != "count_star()" || !fo.Nullable {
-				return false
-			}
-			flagDiffers = true
-		}
-	}
-	for ro.Next() {
-		if !rs.Next() {
-			return false
-		}
-		bo, bs := ro.RecordBatch(), rs.RecordBatch()
-		if bo.NumRows() != bs.NumRows() {
-			return false
-		}
-		for i := 0; i < int(bo.NumCols()); i++ {
-			if !array.Equal(bo.Column(i), bs.Column(i)) {
-				return false
-			}
-		}
-	}
-	return flagDiffers && !rs.Next() && ro.Err() == nil && rs.Err() == nil
+	return out
 }
 
 // ipcSummary renders an IPC body's schema and batches for a failure message.
@@ -221,6 +192,7 @@ func (s *shadowOutcomes) ArcxShadowPanic(string)            { s.add(metrics.Shad
 func (s *shadowOutcomes) ArcxShadowSkipped(_, r string)     { s.add(r) }
 func (s *shadowOutcomes) ArcxShadowDeclined(string)         { s.add(metrics.ShadowDeclined) }
 func (s *shadowOutcomes) ArcxLatency(string, string, int64) {}
+func (s *shadowOutcomes) ArcxDecline(_, mode, class string) { s.add("decline:" + mode + ":" + class) }
 
 // bn-1b: shadow mode compares a relabelled bucket's result, names and types
 // included, with DuckDB running Arc's rewritten SQL, and they match: the shadow reads
@@ -328,6 +300,79 @@ func TestArcxShadowComparesTheNullTimeBucket(t *testing.T) {
 		d := arcxrouter.Decide(q, "mydb", deps)
 		if !d.Eligible || d.Shape != arcxrouter.ShapeDateTruncCent {
 			t.Fatalf("%s: not routed as the footer shape (%v, %s)", q, d.Eligible, d.Shape)
+		}
+		arcxrouter.RunArrow(ctx, d, deps, arcxrouter.ModeShadow)
+		var got []string
+		for deadline := time.Now().Add(20 * time.Second); len(got) == 0 && time.Now().Before(deadline); {
+			time.Sleep(5 * time.Millisecond)
+			got = rec.take()
+		}
+		if len(got) != 1 || got[0] != metrics.ShadowMatch {
+			t.Errorf("%s: shadow outcome %q, want a match", q, got)
+		}
+	}
+}
+
+// bn-1b over a NAIVE time column (Parquet written outside Arc without a UTC flag,
+// served since ts-gate), where finding 4 lived: the restored unquoted forms are the
+// rewritten ones, TIMESTAMPTZ on both paths, and a month or year footer follows the
+// column on both; each matches in shadow, names and types included.
+func TestArcxShadowMatchesRelabelledBucketsOverANaiveColumn(t *testing.T) {
+	e := newFieldSchemaEnv(t, fieldschema.Options{}, true)
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for h := 0; h < 3; h++ {
+		dir := filepath.Join(e.dataDir, "mydb", "cpu", "2024", "01", "01", fmt.Sprintf("%02d", h))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		q := fmt.Sprintf(`COPY (SELECT TIMESTAMP '2024-01-01 %02d:00:00' + INTERVAL (g*7) MINUTE AS time,
+ (g*1.0)::DOUBLE AS v, CASE WHEN g %% 2 = 0 THEN 'a' ELSE 'b' END AS host FROM range(8) r(g)) TO '%s' (FORMAT parquet)`, h, filepath.Join(dir, "f.parquet"))
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.h.InvalidateCaches()
+	ctx := context.Background()
+	const w = `(time) >= '2024-01-01T00:00:00Z' AND (time) < '2024-01-01T03:00:00Z'`
+	for q, duckType := range map[string]string{
+		`SELECT date_trunc('hour', time), count(*) FROM cpu WHERE ` + w + ` GROUP BY 1 ORDER BY 1`:   "TIMESTAMPTZ",
+		`SELECT date_trunc('day', time), count(*) FROM cpu GROUP BY 1`:                               "TIMESTAMPTZ",
+		`SELECT date_trunc('minute', TIME), count(*) FROM cpu WHERE ` + w + ` GROUP BY 1 ORDER BY 1`: "TIMESTAMPTZ",
+		`SELECT date_trunc('month', TIME), count(*) FROM cpu GROUP BY 1`:                             "TIMESTAMP",
+		`SELECT date_trunc('Year', "Time"), count(*) FROM cpu GROUP BY 1 ORDER BY 1`:                 "TIMESTAMP",
+		`SELECT date_trunc('hour', time), avg(v) FROM cpu GROUP BY 1`:                                "TIMESTAMPTZ",
+		`SELECT host, date_trunc('minute', Time), count(*) FROM cpu WHERE ` + w + ` GROUP BY 1, 2`:   "TIMESTAMPTZ",
+	} {
+		tr := e.h.convertSQLToStoragePathsWithHeaderDB(ctx, q, "mydb")
+		rows, err := e.duck.QueryContext(ctx, tr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cts, err := rows.ColumnTypes()
+		rows.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		pos, _, ok := arcxrouter.ExpectedBucketColumnName(q)
+		if !ok {
+			t.Fatalf("%s: not routed", q)
+		}
+		if got := cts[pos].DatabaseTypeName(); got != duckType {
+			t.Fatalf("%s: DuckDB's bucket is %s, want %s (the fixture is not naive)", q, got, duckType)
+		}
+		rec := &shadowOutcomes{}
+		deps := arcxrouter.Deps{
+			Storage: e.backend, Pruner: e.h.pruner, DB: e.duck, Logger: zerolog.Nop(), Metrics: rec,
+			Mode: arcxrouter.ModeShadow, ConvertedSQL: tr, IsAnchorFor: e.reg.IsLocalAnchorFor,
+			AllowedDirs: e.duck.AllowedDirectories(),
+		}
+		d := arcxrouter.Decide(q, "mydb", deps)
+		if !d.Eligible {
+			t.Fatalf("%s: not routed", q)
 		}
 		arcxrouter.RunArrow(ctx, d, deps, arcxrouter.ModeShadow)
 		var got []string
