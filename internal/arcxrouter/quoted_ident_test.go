@@ -44,10 +44,11 @@ var gfBuilder = []struct {
 	{"numeric filter", `SELECT ` + gfB + `, avg("v") AS "mean" FROM "cpu" WHERE ` + gfQW + ` AND "v" > 5 GROUP BY 1 ORDER BY 1`, true},
 	{"IN filter", `SELECT ` + gfB + `, avg("v") AS "mean" FROM "cpu" WHERE ` + gfQW + ` AND "host" IN ('a','b') GROUP BY 1 ORDER BY 1`, true},
 	{"two tags, no bucket", `SELECT "host", "region", avg("v") AS "mean" FROM "cpu" WHERE ` + gfQW + ` GROUP BY 1, 2`, true},
+	// mt-1: the builder's multi-series default, a bucket and two tags.
+	{"RAW01 bucket + 2 tags", `SELECT to_timestamp((epoch_ns(time) // 1000000000 // 300) * 300) AS "time", "host", "region", max("usage_idle") AS "max" FROM "cpu" WHERE ` + gfQW + ` GROUP BY 1, 2, 3 ORDER BY 1`, true},
 	{"hyphenated measurement", `SELECT ` + gfB + `, avg("v") AS "mean" FROM "rocket-01" WHERE ` + gfQW + ` GROUP BY 1 ORDER BY 1`, true},
 
 	// Still on DuckDB (the qi-1 ledger).
-	{"RAW01 bucket + 2 tags", `SELECT to_timestamp((epoch_ns(time) // 1000000000 // 300) * 300) AS "time", "host", "region", max("usage_idle") AS "max" FROM "cpu" WHERE ` + gfQW + ` GROUP BY 1, 2, 3 ORDER BY 1`, false},
 	{"RAW08 DISTINCT", `SELECT DISTINCT "host" AS "value" FROM "cpu" WHERE ` + gfQW + ` AND "region" = 'eu' ORDER BY 1 LIMIT 101`, false},
 	{"spread", `SELECT ` + gfB + `, max("v") - min("v") AS "spread" FROM "cpu" WHERE ` + gfQW + ` GROUP BY 1 ORDER BY 1`, false},
 	{"percentile", `SELECT ` + gfB + `, quantile_cont("v", 95 / 100.0) AS "percentile" FROM "cpu" WHERE ` + gfQW + ` GROUP BY 1 ORDER BY 1`, false},

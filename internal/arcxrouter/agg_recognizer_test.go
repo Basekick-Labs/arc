@@ -269,9 +269,11 @@ func TestEpochMathBucketDeclines(t *testing.T) {
 
 func TestCompositeKeyDeclines(t *testing.T) {
 	for _, sql := range []string{
-		// A bucket composes with ONE tag only: bucket + 2 tags is outside mk-1's
-		// evidence (multi_tag_test.go covers tag-only keys).
-		"SELECT date_trunc('hour', time) AS bucket, host, region, count(*) FROM cpu GROUP BY 1, 2, 3",
+		// A bucket composes with up to maxTagKeys tags since mt-1
+		// (bucket_multitag_test.go): a fifth tag, or a bucket beside an ex-1
+		// expression key, still declines.
+		"SELECT date_trunc('hour', time) AS bucket, host, region, zone, note, core, count(*) FROM cpu GROUP BY 1, 2, 3, 4, 5, 6",
+		"SELECT date_trunc('hour', time) AS bucket, host AS h, count(*) FROM cpu GROUP BY 1, 2",
 		// Two buckets.
 		"SELECT date_trunc('hour', time) AS bucket, date_trunc('minute', time) AS bucket2, count(*) FROM cpu GROUP BY 1, 2",
 		// A projected key missing from GROUP BY (closure both ways).

@@ -61,6 +61,26 @@ A Grafana server whose clock is not UTC sends its `$__timeFilter` bounds with a 
 
 **arcx.** The arcx engine now answers offset literals (arcX rt-1b): a `TIMESTAMPTZ` column applies the offset, a naive one drops it, and a text column compares the spelling as text, as DuckDB does on both 1.5.6 and 2.0. The router already sent these queries; until now the engine declined them (class `type` in `arcx_decline`) and DuckDB answered. These were the only Grafana panels the router planned and the engine declined in the live Grafana run. No router change: offset literals go to arcx on every path that takes a `Z` literal. Explicit casts (`'…'::timestamp`, `TIMESTAMP '…'`) and spellings outside the list above stay on DuckDB.
 
+## New: Grafana multi-series panels (a time bucket and two to four tags) reach arcx ([#2139](https://github.com/Basekick-Labs/arc/pull/2139))
+
+**Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
+
+As soon as a Grafana panel groups by two tags, the visual query builder writes `SELECT $__timeGroup(time, '5m') AS "time", "host", "region", max("usage_idle") AS "max" FROM "cpu" WHERE $__timeFilter(time) GROUP BY 1, 2, 3 ORDER BY 1`. The router sent a time bucket to arcx beside one tag only, so every multi-series panel ran on DuckDB (arcX mt-1).
+
+- **The change:** a time bucket now goes to arcx beside two, three or four tags. The bucket can be the builder's `$__timeGroup`, or a `date_trunc` at `second` to `day` over an unquoted time column, with or without an alias. Every clause the router already accepted for grouped queries comes along: `HAVING`, `ORDER BY` a key or an aggregate, a tag ordered first, up to four `ORDER BY` keys, and `LIMIT` and `OFFSET` with or without `ORDER BY`. arcx groups these on its general path; a bucket with one tag keeps its faster path.
+- **Still on DuckDB:**
+  - a fifth tag;
+  - a fifth `ORDER BY` key;
+  - a time bucket beside a renamed or computed key (`"host" AS "h"`, a `CASE`);
+  - a `date_trunc` bucket over a double-quoted column (`date_trunc('hour', "time")`), as with one tag (see the bucket name entries below);
+  - a time bucket beside an aggregate over a computed argument (`sum("v" + 1)`, `sum(strlen("host"))`), with any number of tags. The census now counts these as `group_by` (or `having`) instead of `eligible`; they never reached arcx;
+  - ordering by a floating-point aggregate and then by another key (`ORDER BY "max" DESC, 1`). arcx declines this, as it does for every grouped query, and DuckDB answers; `arcx_serve` counts it as `declined`, not `error`.
+- **Row order within a bucket:** under `ORDER BY 1`, arcx returns one bucket's rows sorted by the tags in select order, ascending, `NULL`s last. DuckDB leaves their order unspecified, and Grafana's series do not depend on it. Shadow mode compares each bucket's rows as a set. When a `LIMIT` cuts inside a bucket, it re-runs DuckDB with arcx's tie order and requires the same rows.
+- **Floating-point results:** `sum`, `avg` and `stddev` may differ from DuckDB in the last bits, as on every arcx grouped query. Counts, integer sums, `min`, `max` and the row order are exact.
+- **Memory:** a bucket times several tags makes many more groups than a bucket alone. arcx's grouping memory estimate runs low on very large results: in the engine's measurements, 2.3 million groups used at least three times the memory it counted. Arc has no process-wide limit on engine memory, so size the host for its largest panels.
+
+**Metrics:** the census (`arcx_shape_census`) counts these panels as `eligible`. Before, they were counted as `group_by`.
+
 ## Fix (every build): DELETE could remove the wrong rows when a measurement has a column named like a SQL time keyword ([#2129](https://github.com/Basekick-Labs/arc/pull/2129))
 
 **Who is affected:** every build, standalone and cluster, local, S3 and Azure storage, hot and cold tiers. Only measurements with a column named `current_timestamp`, `current_date`, `current_time`, `localtimestamp` or `localtime` (in any letter case), and only DELETEs whose WHERE names one of those words without parentheses.
@@ -208,13 +228,13 @@ grafana-arc-datasource's visual query builder, the default for new panels, doubl
   - the builder's default panel: `$__timeGroup` as `"time"`, one tag, an aggregate as `"mean"`;
   - raw scans and the top-N log panel;
   - a time bucket with `sum`, `avg`, `median`, first and last (`arg_min` / `arg_max` by time), `stddev`, `count`, `count(DISTINCT …)`, `max` and `min`;
-  - grouped by one tag, or two tags without a time bucket;
+  - grouped by one tag, or two tags without a time bucket (a time bucket with two to four tags reaches arcx too, with the multi-series entry above);
   - `count(*) AS "count"`;
   - tag filters: `=`, `!=`, `IN`, `IS NULL`, `NOT LIKE … OR IS NULL`, numeric comparisons;
   - measurements with a hyphen in their name.
 - **Still on DuckDB:**
   - **Names that need their quotes:** an alias with a space (`AS "CPU idle"`), and field names with a hyphen, a dot or non-ASCII letters (`"disk-free"`, `"cpu.idle"`). The arcx engine has no quoted names yet (qi-2).
-  - **A time bucket with two or more tags,** `SELECT DISTINCT` (the builder's tag-value lookup), the spread (`max - min`) and percentile aggregates, `regexp_matches` and `coalesce(… NOT IN …)` filters.
+  - `SELECT DISTINCT` (the builder's tag-value lookup), the spread (`max - min`) and percentile aggregates, `regexp_matches` and `coalesce(… NOT IN …)` filters.
   - **A Grafana server in a time zone other than UTC.** Its `timezone(…)` buckets stay on DuckDB. Its offset literals (`'2024-01-01T01:00:00+01:00'`) are routed, but arcx declines them until rt-1b, so DuckDB answers. This counts as a decline, not an error.
   - **Older data whose files spell a column in two cases** (`host` in one, `Host` in another). arcx declines scans, aggregates and time-filtered counts over them and answers unfiltered counts; this is unchanged, and Arc's ingest has refused such names for some time.
 

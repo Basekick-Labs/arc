@@ -1600,11 +1600,22 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 	if len(items) > maxGroupedItems || (bucketItem < 0 && len(tagItems) == 0 && len(exprItems) == 0) {
 		return fail()
 	}
-	// A bucket composes with ONE tag only (agg-3c's composite path). Bucket + 2+
-	// tags is out of mk-1's evidence; it is the named next slice. A bucket beside an
-	// ex-1 key has no evidence either (none of the ClickBench shapes has one).
-	if bucketItem >= 0 && (len(tagItems) > 1 || len(exprItems) > 0) {
+	// A bucket composes with up to maxTagKeys tags (mt-1: one tag takes agg-3c's
+	// composite path, two to four the generic row-encoded one; arcX
+	// tests/bucket_multitag_differential.rs on both pins). A bucket beside an ex-1
+	// key has no evidence (none of the ClickBench or Grafana shapes has one). Nor
+	// does a bucket beside a computed aggregate argument: buildGroupedSQL refuses
+	// both, so routing them would count eligible in the census and then decline
+	// at planning (arcx_plan engine_sql). aggExprItem is the builder's own test.
+	if bucketItem >= 0 && (len(exprItems) > 0 || len(exprAggArgs) > 0) {
 		return fail()
+	}
+	if bucketItem >= 0 {
+		for _, it := range items {
+			if _, computed := aggExprItem(it); computed {
+				return fail()
+			}
+		}
 	}
 	nKeys := len(tagItems) + len(exprItems)
 	if bucketItem >= 0 {
@@ -1985,7 +1996,7 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 
 // groupedMatch is matchGroupedAgg's result: the re-serialized select items, the
 // key set (at most one BUCKET — date_trunc or epoch-math — and up to maxTagKeys
-// bare TAG keys, or one bucket with at most one tag; at least one key), their
+// bare TAG keys beside it or alone; at least one key), their
 // select-list indices, and the
 // validated bucket parts the SQL builder re-emits (never source text).
 type groupedMatch struct {
