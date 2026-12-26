@@ -55,6 +55,32 @@ If such a field ever reaches the schema, `GET /api/v1/databases/:database/measur
 
 Some rarer types (nested types, durations, intervals, naive non-microsecond timestamps) still show non-DuckDB names.
 
+## New: the router sends hand-written Grafana panels to arcx ([#2131](https://github.com/Basekick-Labs/arc/pull/2131))
+
+**Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
+
+grafana-arc-datasource (since v1.4.0) expands `$__timeFilter(time)` to `(time) >= '<from>' AND (time) < '<to>'`. The router declined a parenthesized column in a comparison, so every hand-written (code-mode) Grafana panel ran on DuckDB, even when the same query with a bare `time` went to arcx (arcX rt-1g).
+
+- **The change:** in a WHERE clause, the router now reads a column in one pair of parentheses as the bare column. DuckDB reads them the same way. This applies to any undotted column, not just `time`: `(host) = 'x'` and `(v) > 5` now route like `host = 'x'` and `v > 5`.
+  - The column must start a predicate: it follows `WHERE`, `AND`, `OR`, `NOT` or `(`, and is followed by a comparison, `BETWEEN`, `IS`, `IN`, `LIKE` or `NOT`.
+  - arcx receives the bare column. Its SQL is byte for byte the SQL the bare-column query produces, and shadow mode still compares against DuckDB running the query as written.
+- **Panels that now reach arcx,** in the plugin's code mode on a Grafana server whose clock is UTC:
+  - a raw scan, with or without `ORDER BY time`;
+  - the top-N log panel (`ORDER BY time DESC LIMIT n`);
+  - `count(*)`;
+  - `$__timeGroup(...) AS time`, alone or with one tag;
+  - `date_trunc(...)` with `count(*)`;
+  - `IN` filters and template variables;
+  - `(time) >= now() - INTERVAL …`.
+- **Still on DuckDB:**
+  - **Panels built with the plugin's visual query builder,** the default for new panels. The builder double-quotes identifiers (`"cpu"`, `"host"`, `AS "time"`), which the router does not read yet.
+  - **Two or more pairs of parentheses** (`((time))`), a dotted column (`(t.time)`, `(cpu.time)`), or an expression compared with a timestamp (`(time + 1) >= '…'`, `(epoch_ms(time))`). The partition pruner reads no time range from the first two, so arcx would read every file.
+  - **Parentheses outside the WHERE** (`SELECT (time)`, `GROUP BY (host)`, `ORDER BY (time)`, `HAVING`), and after a function name or `IN`.
+  - **A Grafana server in a time zone other than UTC.** The plugin sends offset literals (`'2024-01-01T01:00:00+01:00'`). The router accepts them, but arcx declines them until rt-1b, so DuckDB answers. This counts as a decline, not an error, and the census counts them as eligible.
+- **Unchanged:** arithmetic on a parenthesized column compared with a number (`(v) * 2 > 5`, `(v) + 1 > 3`, `(v + 1) > 5`) is routed as before, and its SQL is unchanged. The engine declines these forms, so DuckDB answers them.
+
+**Metrics:** the census (`arcx_shape_census`) now counts these panels as `eligible`. Before, they were counted as `fn_other` (scans), `group_by` (`$__timeGroup`, `date_trunc`) or `agg_fn` (`count(*)`).
+
 ## Fix: columns whose names contain "timezone", "collate" or "null_order" no longer keep a query off arcx
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
