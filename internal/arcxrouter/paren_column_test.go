@@ -146,8 +146,8 @@ func TestParenColumnArithmeticUnchanged(t *testing.T) {
 	}
 }
 
-// A non-UTC Grafana host sends offset literals. The router accepts them (the
-// engine declines them until rt-1b, and DuckDB answers).
+// A non-UTC Grafana host sends offset literals. The router accepts them, and
+// the engine serves them since rt-1b (offset_literal_tagged_test.go).
 func TestParenColumnOffsetLiteralsReachTheEngine(t *testing.T) {
 	q := "SELECT time, usage_idle FROM cpu WHERE (time) >= '2024-01-01T01:00:00+01:00' AND (time) < '2024-01-02T01:00:00+01:00'"
 	m, ok := eligibleShape(q)
