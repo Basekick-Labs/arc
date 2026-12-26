@@ -61,7 +61,7 @@ A Grafana server whose clock is not UTC sends its `$__timeFilter` bounds with a 
 
 **arcx.** The arcx engine now answers offset literals (arcX rt-1b): a `TIMESTAMPTZ` column applies the offset, a naive one drops it, and a text column compares the spelling as text, as DuckDB does on both 1.5.6 and 2.0. The router already sent these queries; until now the engine declined them (class `type` in `arcx_decline`) and DuckDB answered. These were the only Grafana panels the router planned and the engine declined in the live Grafana run. No router change: offset literals go to arcx on every path that takes a `Z` literal. Explicit casts (`'…'::timestamp`, `TIMESTAMP '…'`) and spellings outside the list above stay on DuckDB.
 
-## New: Grafana multi-series panels (a time bucket and two to four tags) reach arcx ([#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR))
+## New: Grafana multi-series panels (a time bucket and two to four tags) reach arcx ([#2139](https://github.com/Basekick-Labs/arc/pull/2139))
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
 
