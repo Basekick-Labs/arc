@@ -154,7 +154,11 @@ type Metrics interface {
 	// from a capped result or a host-side failure, and conflating them is what
 	// made a deterministic bug look intermittent.
 	ArcxShadowSkipped(shape, reason string)
-	ArcxShadowDeclined(shape string)
+	// ArcxDecline: the engine declined a query it was handed, in `mode`
+	// (metrics.DeclineMode{Shadow,Serve}), under `class` (ErrUnsupported.Class).
+	// The ONLY way a decline is counted: it moves arcx_decline[mode][class] and that
+	// mode's `declined` bucket together, so each arcx_decline row sums to it.
+	ArcxDecline(shape, mode, class string)
 	ArcxLatency(engine, shape string, micros int64)
 }
 
@@ -1221,12 +1225,11 @@ func (h Deps) runShadow(ctx context.Context, d Decision, engineSQL string) {
 	// reader into ONE record for the existing comparators (which take a single Record).
 	reader, err := arcxengine.QueryStream(engineSQL, d.Ctx)
 	if err != nil {
-		if _, unsupported := err.(arcxengine.ErrUnsupported); unsupported {
+		if class, declined := countEngineDecline(h.Metrics, d.Shape, metrics.DeclineModeShadow, err); declined {
 			// Expected engine decline (e.g. hour-over-daily, F2). Not an alarm —
 			// eligibility over-claimed; a tightening signal.
-			h.Logger.Warn().Str("shape", d.Shape).Str("sql", sqlutil.ForLog(engineSQL)).
+			withDecline(h.Logger.Warn(), class, err).Str("shape", d.Shape).Str("sql", sqlutil.ForLog(engineSQL)).
 				Msg("arcx shadow: engine declined an eligible shape")
-			h.Metrics.ArcxShadowDeclined(d.Shape)
 			return
 		}
 		h.shadowEngineError(ctx, d, engineSQL, err, "arcx shadow: engine ERROR")
@@ -1959,10 +1962,11 @@ func (h Deps) serveQuery(d Decision, plan enginePlan, path string) (array.Record
 	if err == nil {
 		return reader, true
 	}
+	if class, declined := countEngineDecline(h.Metrics, d.Shape, metrics.DeclineModeServe, err); declined {
+		h.logServeDecline(d, time.Since(t0), path, class, err)
+		return nil, false
+	}
 	switch {
-	case isUnsupported(err):
-		h.logServeDecline(d, time.Since(t0), path)
-		h.Metrics.ArcxServeOutcome(d.Shape, metrics.ServeDeclined)
 	case h.logRemovedBeforeRead(d, plan, err):
 		h.Metrics.ArcxServeOutcome(d.Shape, metrics.ServeFileRemoved)
 	default:
@@ -1973,21 +1977,17 @@ func (h Deps) serveQuery(d Decision, plan enginePlan, path string) (array.Record
 	return nil, false
 }
 
-func isUnsupported(err error) bool {
-	_, ok := err.(arcxengine.ErrUnsupported)
-	return ok
-}
-
 // logServeDecline records an engine decline on a serve path. Falling back is the
 // router contract (gotcha #4); the line exists because a shape can route and still
 // decline mid-scan (mk-1: the group ceiling, until gm-3), and serve mode otherwise
-// leaves no trace. arcx_elapsed is the engine work the fallback threw away. The
-// FFI carries no decline reason (by contract), so the line cannot say why; the
-// count is metrics.ServeDeclined (serveQuery). Debug, because it
-// fires on every such query; the message concatenation runs even when debug is
-// off, one small allocation per decline, against an engine run already wasted.
-func (h Deps) logServeDecline(d Decision, elapsed time.Duration, path string) {
-	h.Logger.Debug().Str("shape", d.Shape).Int("tag_keys", len(d.TagKeys)).
+// leaves no trace. arcx_elapsed is the engine work the fallback threw away. Since
+// ur-1 the engine says why: decline_class always, the reason only through Err
+// (withDecline), empty from an older engine. The count is arcx_decline[serve]
+// (serveQuery). Debug, because it fires on every such query; the message
+// concatenation runs even when debug is off, one small allocation per decline,
+// against an engine run already wasted.
+func (h Deps) logServeDecline(d Decision, elapsed time.Duration, path, class string, err error) {
+	withDecline(h.Logger.Debug(), class, err).Str("shape", d.Shape).Int("tag_keys", len(d.TagKeys)).
 		Dur("arcx_elapsed", elapsed).
 		Msg(path + ": engine declined an eligible shape; falling back to DuckDB")
 }

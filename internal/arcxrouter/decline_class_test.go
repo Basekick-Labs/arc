@@ -1,0 +1,114 @@
+package arcxrouter
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/rs/zerolog"
+
+	"github.com/basekick-labs/arc/internal/arcxengine"
+	"github.com/basekick-labs/arc/internal/metrics"
+)
+
+// Every class the parser can return is a cell of the closed arcx_decline set, and
+// every cell has a producer: a class missing from metrics would count as `invalid`
+// silently (the counting call sites sit behind the arcx_engine tag).
+func TestDeclineClassesMatchTheMetricsSet(t *testing.T) {
+	produced := append(arcxengine.DeclineClasses(), arcxengine.ClassUnknown, arcxengine.ClassUnrecognized)
+	if got, want := strings.Join(produced, ","), strings.Join(metrics.ArcxDeclineClasses(), ","); got != want {
+		t.Fatalf("parser classes %s\nmetrics classes %s", got, want)
+	}
+}
+
+type declineRec struct{ got []string }
+
+func (r *declineRec) ArcxDecline(shape, mode, class string) {
+	r.got = append(r.got, shape+"/"+mode+"/"+class)
+}
+
+func TestCountEngineDeclineByTypeOnly(t *testing.T) {
+	r := &declineRec{}
+	// An old engine: no reason, still a decline (gotcha #4: the type decides).
+	class, declined := countEngineDecline(r, "scan", metrics.DeclineModeServe, arcxengine.ErrUnsupported{})
+	if !declined || class != metrics.DeclineClassUnknown {
+		t.Fatalf("empty decline: %q %v", class, declined)
+	}
+	// An engine error whose text looks like a decline reason is not a decline.
+	for _, err := range []error{
+		errors.New("arcx: unsupported: cap: too many keys"),
+		errors.New("cap: too many keys"),
+	} {
+		if class, declined := countEngineDecline(r, "scan", metrics.DeclineModeServe, err); declined || class != "" {
+			t.Fatalf("%v counted as a decline (%q)", err, class)
+		}
+	}
+	if len(r.got) != 1 || r.got[0] != "scan/serve/unknown" {
+		t.Fatalf("recorded %v", r.got)
+	}
+}
+
+// The reason travels only through Err (so the global sanitizer applies); the class
+// is its own field.
+func TestWithDeclineLogsReasonOnlyThroughErr(t *testing.T) {
+	const reason = "schema: column name case differs across files (`Host` vs `host`)"
+	saved := zerolog.ErrorMarshalFunc
+	defer func() { zerolog.ErrorMarshalFunc = saved }()
+	zerolog.ErrorMarshalFunc = func(error) interface{} { return "SANITIZED" }
+
+	var buf bytes.Buffer
+	log := zerolog.New(&buf)
+	withDecline(log.Warn(), metrics.DeclineClassSchema, errors.New("arcx: unsupported: "+reason)).
+		Str("shape", "scan").Msg("arcx shadow: engine declined an eligible shape")
+
+	if strings.Contains(buf.String(), "Host") || strings.Contains(buf.String(), "case differs") {
+		t.Fatalf("the reason escaped Err: %s", buf.String())
+	}
+	var line map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &line); err != nil {
+		t.Fatal(err)
+	}
+	if line["decline_class"] != "schema" || line["error"] != "SANITIZED" || line["level"] != "warn" {
+		t.Fatalf("line %v", line)
+	}
+}
+
+// Both engine call sites count through countEngineDecline with their own mode, and
+// nothing else moves a `declined` bucket: a direct ServeDeclined/ShadowDeclined
+// increment beside IncArcxDecline would double-count and break the row sum. The
+// files are tagged, so this reads their source.
+func TestEngineDeclineWiring(t *testing.T) {
+	src := func(p string) string {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	router := src("router.go")
+	if n := strings.Count(router, "arcxengine.QueryStream("); n != 2 {
+		t.Fatalf("router.go has %d engine call sites; each must count its declines", n)
+	}
+	for _, want := range []string{
+		"countEngineDecline(h.Metrics, d.Shape, metrics.DeclineModeShadow, err)",
+		"countEngineDecline(h.Metrics, d.Shape, metrics.DeclineModeServe, err)",
+	} {
+		if strings.Count(router, want) != 1 {
+			t.Fatalf("router.go lacks exactly one %s", want)
+		}
+	}
+	hook := src("../api/arcx_hook.go")
+	for _, f := range []struct{ name, body string }{{"router.go", router}, {"arcx_hook.go", hook}} {
+		for _, bad := range []string{"metrics.ServeDeclined", "metrics.ShadowDeclined"} {
+			if strings.Contains(f.body, bad) {
+				t.Fatalf("%s names %s: declines are counted only through IncArcxDecline", f.name, bad)
+			}
+		}
+	}
+	if !strings.Contains(hook, "metrics.Get().IncArcxDecline(mode, class)") {
+		t.Fatal("arcx_hook.go's ArcxDecline does not call IncArcxDecline")
+	}
+}

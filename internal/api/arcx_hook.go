@@ -379,8 +379,9 @@ func (h *QueryHandler) serveArcxResult(
 }
 
 // arcxMetrics implements the router's Metrics interface on the closed-label
-// counter tables in internal/metrics (arcx_shadow, arcx_serve — JSON metrics only,
-// no Prometheus exposition yet) plus structured logs.
+// counter tables in internal/metrics (arcx_shadow, arcx_serve, arcx_plan,
+// arcx_decline — JSON metrics only, no Prometheus exposition yet) plus
+// structured logs.
 type arcxMetrics struct {
 	logger zerolog.Logger
 }
@@ -443,9 +444,10 @@ func (m arcxMetrics) ArcxShadowSkipped(shape, reason string) {
 	// and the reason is what makes it actionable.
 	m.logger.Debug().Str("shape", shape).Str("reason", reason).Msg("arcx shadow: sample skipped")
 }
-func (m arcxMetrics) ArcxShadowDeclined(shape string) {
-	metrics.Get().IncArcxShadowOutcome(metrics.ShadowDeclined)
-	m.logger.Debug().Str("shape", shape).Msg("arcx shadow: declined")
+func (m arcxMetrics) ArcxDecline(shape, mode, class string) {
+	// One call moves arcx_decline[mode][class] and the mode's `declined` bucket, so
+	// the row and the bucket cannot drift. The router already logged the decline.
+	metrics.Get().IncArcxDecline(mode, class)
 }
 func (m arcxMetrics) ArcxLatency(engine, shape string, micros int64) {
 	m.logger.Debug().Str("engine", engine).Str("shape", shape).Int64("micros", micros).Msg("arcx latency")

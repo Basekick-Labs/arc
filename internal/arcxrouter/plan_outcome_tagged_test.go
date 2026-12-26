@@ -45,7 +45,7 @@ func (*planRecorder) ArcxShadowOracleError(string)      {}
 func (*planRecorder) ArcxShadowErrorAgree(string)       {}
 func (*planRecorder) ArcxShadowPanic(string)            {}
 func (*planRecorder) ArcxShadowSkipped(string, string)  {}
-func (*planRecorder) ArcxShadowDeclined(string)         {}
+func (*planRecorder) ArcxDecline(_, _, _ string)        {}
 func (*planRecorder) ArcxLatency(string, string, int64) {}
 
 // Run (the JSON/msgpack entry) counts each request's outcome in serve AND shadow mode
