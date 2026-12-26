@@ -21,8 +21,9 @@ import (
 // way the plain pruning verdict is allowed to be wrong because the glob
 // fallback covers for it:
 //
-//   - exactness: the extracted range must be the query's whole time
-//     predicate. The scanner (time_bounds.go) reads bounds only from bare
+//   - exactness: the extracted range must cover the query's whole time
+//     predicate (a superset of the rows it keeps: an offset literal bounds
+//     by both of its readings, time_bounds.go literalSpan). The scanner (time_bounds.go) reads bounds only from bare
 //     top-level AND terms, but it ignores other terms that mention time
 //     (date_trunc(…, time) = …, NOT (…)); those still constrain the rows,
 //     and the proof must not run without knowing how. Only a query whose
@@ -52,7 +53,7 @@ const emptyProofFreshness = 2 * time.Second
 var yearDirPattern = regexp.MustCompile(`^\d{4}$`)
 
 // IsExactTimeRange reports whether the range ExtractTimeRange returns for
-// sqlStr is the query's real time predicate: a single-table query whose
+// sqlStr covers the query's whole time predicate: a single-table query whose
 // WHERE clause is a conjunction containing bare bounds on the column named
 // time, with nothing after each literal. Conservative: any doubt is false.
 func IsExactTimeRange(sqlStr string) bool {
@@ -61,9 +62,9 @@ func IsExactTimeRange(sqlStr string) bool {
 }
 
 // IsStartOnlyTimeRange reports whether sqlStr has the shape IsExactTimeRange
-// requires with a start bound and no end: the extracted start is the query's
-// real predicate for its only table, so a window with no rows is truly
-// empty (open_end.go).
+// requires with a start bound and no end: no row the query's predicate keeps
+// for its only table lies before the extracted start, so a window with no
+// rows is truly empty (open_end.go).
 func IsStartOnlyTimeRange(sqlStr string) bool {
 	hasStart, hasEnd, ok := bareTimeBounds(sqlStr)
 	return ok && hasStart && !hasEnd

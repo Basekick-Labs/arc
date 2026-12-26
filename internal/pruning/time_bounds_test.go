@@ -188,10 +188,6 @@ func TestTimeRangeReviewShapes(t *testing.T) {
 		// DuckDB ends a number or a literal before a keyword glued to it.
 		"number glued to OR":  "SELECT * FROM db.cpu WHERE time >= '2024-06-01' AND v=1OR v=2",
 		"literal glued to OR": "SELECT * FROM db.cpu WHERE time >= '2024-06-01' AND host='x'OR host='y'",
-		// DuckDB's TIMESTAMP cast drops an explicit offset; the parser
-		// applies it.
-		"offset under cast":   "SELECT * FROM db.cpu WHERE time >= '2024-06-01T10:00:00+02:00'::timestamp",
-		"offset bare literal": "SELECT * FROM db.cpu WHERE time >= '2024-06-01T10:00:00-05:00'",
 		// An interval far past any data.
 		"overflowing interval": "SELECT * FROM db.cpu WHERE time > now() - interval '99999999999 hours'",
 	} {
@@ -221,6 +217,17 @@ func TestTimeRangeReviewShapes(t *testing.T) {
 	}
 	if !IsExactTimeRange("SELECT * FROM db.cpu WHERE (time) >= '2024-06-01T00:00:00Z' AND (time) < '2024-06-02T00:00:00Z'") {
 		t.Error("Grafana's $__timeFilter form is not an exact range")
+	}
+	// An offset literal starts at the earlier of its two instants (rt-1b):
+	// DuckDB's ::timestamp cast and a naive column drop the offset, a
+	// TIMESTAMPTZ column applies it.
+	for q, start := range map[string]string{
+		"SELECT * FROM db.cpu WHERE time >= '2024-06-01T10:00:00+02:00'::timestamp": "2024-06-01T08:00:00Z",
+		"SELECT * FROM db.cpu WHERE time >= '2024-06-01T10:00:00-05:00'":            "2024-06-01T10:00:00Z",
+	} {
+		if tr := p.ExtractTimeRange(q); tr == nil || tr.StartAssumed || !tr.Start.Equal(mustT(t, start)) {
+			t.Errorf("%s: range %+v, want a start at %s", q, tr, start)
+		}
 	}
 }
 

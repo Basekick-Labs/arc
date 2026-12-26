@@ -15,7 +15,6 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 
 	"github.com/basekick-labs/arc/internal/arcxengine"
-	"github.com/basekick-labs/arc/internal/metrics"
 	"github.com/basekick-labs/arc/internal/storage"
 )
 
@@ -276,25 +275,37 @@ func TestParenColumnCensus(t *testing.T) {
 	}
 }
 
-// A non-UTC Grafana host's offset literals route (the router cannot tell),
-// and the engine declines them until rt-1b: DuckDB answers, counted as a
-// decline, never an error.
-func TestParenColumnOffsetLiteralsEngineDeclines(t *testing.T) {
+// A non-UTC Grafana host's offset literals route (the router cannot tell)
+// and, since rt-1b, the engine serves them, matching the oracle
+// (offset_literal_tagged_test.go covers the two readings).
+func TestParenColumnOffsetLiteralsServed(t *testing.T) {
 	f := newGFFixture(t)
+	ctx := context.Background()
 	deps := f.deps
 	deps.Mode = ModeServe
-	rec := &outcomeRecorder{}
-	deps.Metrics = rec
+	deps.Metrics = &outcomeRecorder{}
 	q := "SELECT time, usage_idle FROM cpu WHERE (time) >= '2024-01-01T01:00:00+01:00' AND (time) < '2024-01-02T01:00:00+01:00'"
 	deps.ConvertedSQL = f.converted(q)
 	d := Decide(q, "prod", deps)
 	if !d.Eligible {
 		t.Fatalf("not routed: %s", q)
 	}
-	if r, served := RunArrow(context.Background(), d, deps, ModeServe); served || r != nil {
-		t.Fatal("the engine must decline an offset literal until rt-1b")
+	reader, served := RunArrow(ctx, d, deps, ModeServe)
+	if !served || reader == nil {
+		t.Fatal("the engine must serve an offset literal since rt-1b")
 	}
-	wantOutcomes(t, rec, metrics.ServeDeclined)
+	out, err := drainReaderToRecord(reader, ShadowMaxRows)
+	reader.Release()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Release()
+	if out.NumRows() == 0 {
+		t.Fatal("served no rows: the fixture is vacuous")
+	}
+	if diff, err := deps.compareToOracle(ctx, d, out); err != nil || diff != "" {
+		t.Errorf("diff %q err %v", diff, err)
+	}
 }
 
 // The arithmetic forms served before rt-1g, pinned as the engine SQL itself.
