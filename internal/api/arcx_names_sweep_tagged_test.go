@@ -277,9 +277,6 @@ var bucketForms = map[string]func(q, shape string) bool{
 	"unaliased date_trunc, footer": func(q, shape string) bool {
 		return shape == arcxrouter.ShapeDateTruncCent
 	},
-	"unaliased date_trunc, grouped (quoted column)": func(q, shape string) bool {
-		return shape == arcxrouter.ShapeScanAggGrouped && hasDateTrunc(q, false)
-	},
 }
 
 // hasDateTrunc: q selects a date_trunc item, aliased or not.

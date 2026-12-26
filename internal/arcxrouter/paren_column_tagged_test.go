@@ -115,7 +115,7 @@ var gfE2E = []struct {
 	{"count(*)", "SELECT count(*) FROM cpu WHERE " + gfWhere, inWindow, false},
 	{"$__timeGroup AS time", "SELECT to_timestamp((epoch_ns(time) // 1000000000 // 60) * 60) AS time, avg(usage_idle) AS mean FROM cpu WHERE " + gfWhere + " GROUP BY 1 ORDER BY 1", inWindow, false},
 	{"$__timeGroup + one tag", "SELECT to_timestamp((epoch_ns(time) // 1000000000 // 60) * 60) AS time, host, avg(usage_idle) AS mean FROM cpu WHERE " + gfWhere + " GROUP BY 1, 2 ORDER BY 1", inWindow, false},
-	{"date_trunc + count(*)", "SELECT date_trunc('hour', \"time\"), count(*) FROM cpu WHERE " + gfWhere + " GROUP BY 1 ORDER BY 1", inWindow, false},
+	{"date_trunc + count(*)", "SELECT date_trunc('month', \"time\"), count(*) FROM cpu WHERE " + gfWhere + " GROUP BY 1 ORDER BY 1", inWindow, false},
 	{"IN filter", "SELECT time, usage_idle FROM cpu WHERE " + gfWhere + " AND host IN ('a','b') ORDER BY time", inWindow, true},
 	{"mixed", "SELECT time, v FROM cpu WHERE (time) >= '2024-01-01T00:00:00Z' AND time < '2024-01-02T00:00:00Z' ORDER BY time", inWindow, true},
 	{"now()", "SELECT time, v FROM cpu WHERE (time) >= now() - INTERVAL '1 hour' ORDER BY time", func(r gfRow) bool {

@@ -825,8 +825,9 @@ func matchDateTruncCount(toks []token) (unit, meas, whereText string, ok bool) {
 	// This item is never aliased, so its column name is derived from its text, and
 	// the builder emits `time` whatever the spelling: a `TIME` or `"Time"` would be
 	// named differently than on Arc's DuckDB path, and so would a call Arc's rewrite
-	// replaces. Serve mode must not change a column's name.
-	if col.orig != timeColumn || arcRenamesDateTrunc(unit, col) {
+	// replaces. Serve mode must not change a column's name, nor its type
+	// (quotedFixedUnitBucket).
+	if col.orig != timeColumn || arcRenamesDateTrunc(unit, col) || quotedFixedUnitBucket(unit, col) {
 		return "", "", "", false
 	}
 	if !c.punct(')') || !c.punct(',') || !c.ident("count") || !c.punct('(') || !c.punct('*') || !c.punct(')') || !c.ident("from") {
@@ -1412,6 +1413,9 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 			}
 			bc, tok := c.next()
 			if !tok || !isNameTok(bc) || isScanKeyword(bc.lower) || !isBareIdent(bc.orig) || duckdbNonColumnKeywords[bc.lower] {
+				return fail()
+			}
+			if quotedFixedUnitBucket(ut.str, bc) {
 				return fail()
 			}
 			if !c.punct(')') {
@@ -2175,6 +2179,19 @@ var arcEpochRewriteUnits = map[string]bool{
 // such a call keeps its name on both paths.
 func arcRenamesDateTrunc(unit string, col token) bool {
 	return arcEpochRewriteUnits[strings.ToLower(unit)] && col.kind == tokIdent
+}
+
+// quotedFixedUnitBucket reports a date_trunc bucket the router must not route
+// whatever its alias: a second, minute, hour or day unit over a double-quoted
+// column. Arc's rewrite leaves that call alone (arcRenamesDateTrunc), so DuckDB runs
+// its own date_trunc, which keeps the column's type: TIMESTAMP over a naive
+// TIMESTAMP column. The engine's bucket at these units is always TIMESTAMP WITH TIME
+// ZONE, the type of the rewritten form, so over a naive column the served type would
+// differ from the DuckDB path's. Over Arc's own TIMESTAMPTZ time column the two
+// agree, but the router cannot see the column's type. A month or year bucket follows
+// the column's type in the engine, so it stays routed.
+func quotedFixedUnitBucket(unit string, col token) bool {
+	return fixedWidthUnits[strings.ToLower(unit)] && col.kind == tokQuoted
 }
 
 // starProjection is a scan's `SELECT *` projection, the single entry of its Cols.

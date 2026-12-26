@@ -1,6 +1,9 @@
 package arcxrouter
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // bn-1a: serve mode must not change a column's name. Arc's DuckDB path rewrites
 // date_trunc over a fixed-length unit and an unquoted column into epoch arithmetic
@@ -65,17 +68,49 @@ var bnAliased = []struct{ q, alias string }{
 }
 
 // bnSameName: unaliased items that keep their name, so they keep routing. Arc's
-// rewrite leaves a month or year unit and a double-quoted column alone.
+// rewrite leaves a month or year unit alone.
 var bnSameName = []struct{ q, shape string }{
 	{`SELECT date_trunc('month', time), count(*) FROM cpu GROUP BY 1`, ShapeDateTruncCent},
 	{`SELECT date_trunc('Year', time), count(*) FROM cpu WHERE ` + bnWhere + ` GROUP BY 1 ORDER BY 1`, ShapeDateTruncCent},
-	{`SELECT date_trunc('hour', "time"), count(*) FROM cpu GROUP BY 1`, ShapeDateTruncCent},
-	{`SELECT date_trunc('Minute', "time"), count(*) FROM "cpu" WHERE ` + bnWhere + ` GROUP BY 1`, ShapeDateTruncCent},
-	{`SELECT date_trunc('hour', "time"), avg(v) FROM cpu GROUP BY 1`, ShapeScanAggGrouped},
-	{`SELECT date_trunc('hour', "TIME"), host, avg(v) FROM cpu GROUP BY 1, 2`, ShapeScanAggGrouped},
-	// The footer shape declines "Time" (its builder writes `time`); the grouped shape
-	// carries the spelling, so the name is DuckDB's.
-	{`SELECT date_trunc('hour', "Time"), count(*) FROM cpu GROUP BY 1`, ShapeScanAggGrouped},
+	{`SELECT date_trunc('month', "time"), count(*) FROM cpu GROUP BY 1`, ShapeDateTruncCent},
+	{`SELECT date_trunc('Year', "time"), count(*) FROM "cpu" WHERE ` + bnWhere + ` GROUP BY 1`, ShapeDateTruncCent},
+}
+
+// bnQuotedFixedUnit: a second-to-day bucket over a double-quoted column, aliased or
+// not, in either shape. Arc's rewrite leaves the call alone, so DuckDB's own
+// date_trunc answers TIMESTAMP over a naive column, where the engine's bucket is
+// TIMESTAMPTZ (quotedFixedUnitBucket). Each of these routed before.
+var bnQuotedFixedUnit = []string{
+	`SELECT date_trunc('hour', "time"), count(*) FROM cpu GROUP BY 1`,
+	`SELECT date_trunc('Minute', "time"), count(*) FROM "cpu" WHERE ` + bnWhere + ` GROUP BY 1`,
+	`SELECT date_trunc('second', "time"), count(*) FROM cpu WHERE ` + bnWhere + ` GROUP BY 1 ORDER BY 1`,
+	`SELECT date_trunc('Day', "time"), count(*) FROM cpu GROUP BY 1`,
+	`SELECT date_trunc('hour', "time"), count(*) FROM cpu WHERE host = 'web1' GROUP BY 1`,
+	`SELECT date_trunc('hour', "time"), avg(v) FROM cpu GROUP BY 1`,
+	`SELECT date_trunc('hour', "TIME"), host, avg(v) FROM cpu GROUP BY 1, 2`,
+	`SELECT date_trunc('hour', "Time"), count(*) FROM cpu GROUP BY 1`,
+	`SELECT date_trunc('minute', "TIME"), count(*) FROM cpu WHERE ` + bnWhere + ` GROUP BY 1 ORDER BY 1`,
+	`SELECT date_trunc('day', "ts"), sum(v) FROM cpu GROUP BY 1`,
+	`SELECT date_trunc('hour', "time") AS "b", avg("v") FROM cpu GROUP BY 1 ORDER BY "b"`,
+	`SELECT date_trunc('minute', "time") AS "time", "host", avg("usage_idle") AS "mean" FROM "cpu" WHERE ` + bnWhere + ` GROUP BY 1, 2 ORDER BY 1`,
+	`SELECT count(*), date_trunc('hour', "Time") AS b FROM cpu GROUP BY 2`,
+}
+
+func TestQuotedFixedUnitBucketDeclines(t *testing.T) {
+	for _, q := range bnQuotedFixedUnit {
+		if m, ok := eligibleShape(q); ok {
+			t.Errorf("routed as %s; over a naive column its type would differ from Arc's DuckDB path: %s", m.shape, q)
+		}
+		// The same query with the column written bare is not refused for its type: it
+		// is the rewritten form, TIMESTAMPTZ on both paths. (Unaliased, it is refused
+		// for its name instead, bn-1a.)
+		bare := strings.NewReplacer(`"time"`, "time", `"TIME"`, "TIME", `"Time"`, "Time", `"ts"`, "ts").Replace(q)
+		if strings.Contains(strings.ToLower(bare), " as ") {
+			if _, ok := eligibleShape(bare); !ok {
+				t.Errorf("the bare spelling must route (the case is vacuous): %s", bare)
+			}
+		}
+	}
 }
 
 func TestUnaliasedRenamedBucketDeclines(t *testing.T) {

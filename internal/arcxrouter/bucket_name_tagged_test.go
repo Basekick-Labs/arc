@@ -30,12 +30,7 @@ func TestBucketNameEndToEnd(t *testing.T) {
 		// Filtered: the footer shape's oracle compare cannot scan the NULL-time bucket
 		// an unfiltered query over this fixture has (pre-existing, not a name matter).
 		{`SELECT date_trunc('month', time), count(*) FROM cpu WHERE ` + gfQW + ` GROUP BY 1 ORDER BY 1`, `date_trunc('month', "time")`},
-		{`SELECT date_trunc('hour', "time"), count(*) FROM cpu WHERE ` + gfQW + ` GROUP BY 1 ORDER BY 1`, `date_trunc('hour', "time")`},
-		{`SELECT date_trunc('hour', "time"), avg("v") FROM "cpu" WHERE ` + gfQW + ` GROUP BY 1 ORDER BY 1`, `date_trunc('hour', "time")`},
-		// The footer shape declines "Time" (its builder writes `time`); the grouped
-		// shape takes it and carries the spelling.
-		{`SELECT date_trunc('hour', "Time"), count(*) FROM cpu GROUP BY 1 ORDER BY 1`, `date_trunc('hour', "Time")`},
-		{`SELECT date_trunc('minute', "TIME"), count(*) FROM cpu WHERE ` + gfQW + ` GROUP BY 1 ORDER BY 1`, `date_trunc('minute', "TIME")`},
+		{`SELECT date_trunc('month', "time"), count(*) FROM cpu WHERE ` + gfQW + ` GROUP BY 1 ORDER BY 1`, `date_trunc('month', "time")`},
 	} {
 		d, deps, rec := qiRun(t, f, c.q)
 		if rec.NumRows() == 0 {
@@ -49,7 +44,7 @@ func TestBucketNameEndToEnd(t *testing.T) {
 		}
 		rec.Release()
 	}
-	for _, q := range bnRenamed {
+	for _, q := range append(append([]string(nil), bnRenamed...), bnQuotedFixedUnit...) {
 		deps := f.deps
 		deps.ConvertedSQL = q
 		if d := Decide(q, "prod", deps); d.Eligible {
@@ -76,10 +71,8 @@ func TestBucketNameEngineSQL(t *testing.T) {
 			`SELECT date_trunc('hour', time) AS Time, avg(v) FROM read_parquet(['/p.parquet']) GROUP BY 1 ORDER BY 1 ASC NULLS LAST`},
 		{`SELECT date_trunc('month', time), count(*) FROM cpu GROUP BY 1`,
 			`SELECT date_trunc('month', time), count(*) FROM read_parquet(['/p.parquet']) GROUP BY 1`},
-		{`SELECT date_trunc('hour', "time"), count(*) FROM cpu GROUP BY 1`,
-			`SELECT date_trunc('hour', time), count(*) FROM read_parquet(['/p.parquet']) GROUP BY 1`},
-		{`SELECT date_trunc('hour', "Time"), count(*) FROM cpu GROUP BY 1`,
-			`SELECT date_trunc('hour', Time), count(*) FROM read_parquet(['/p.parquet']) GROUP BY 1`},
+		{`SELECT date_trunc('Year', "time"), count(*) FROM cpu GROUP BY 1`,
+			`SELECT date_trunc('Year', time), count(*) FROM read_parquet(['/p.parquet']) GROUP BY 1`},
 	} {
 		d := Decide(c.q, "prod", Deps{Mode: ModeShadow})
 		if !d.Eligible {

@@ -44,16 +44,21 @@ func TestArcxBucketColumnNamesMatchArcsDuckDBPath(t *testing.T) {
 		`SELECT to_timestamp((epoch_ns(time) // 1000000000 // 60) * 60) AS "time", "host", avg("usage_idle") AS "mean" FROM "cpu" WHERE ` + w + ` GROUP BY 1, 2 ORDER BY 1`,
 		`SELECT to_timestamp((epoch_ns(time) // 1000000000 // 3600) * 3600) AS "time", sum("v") AS "sum" FROM "cpu" WHERE ` + w + ` GROUP BY 1 ORDER BY 1 DESC`,
 		`SELECT to_timestamp((epoch_ns(time) // 1000000000 // 60) * 60) AS t, avg(v) FROM cpu GROUP BY 1 ORDER BY 1`,
-		// Unaliased, but the rewrite leaves the call alone: a month or year unit, a
-		// double-quoted column.
+		// Unaliased, but the rewrite leaves the call alone: a month or year unit.
 		`SELECT date_trunc('month', time), count(*) FROM cpu GROUP BY 1`,
 		`SELECT date_trunc('Year', time), count(*) FROM cpu WHERE ` + tw + ` GROUP BY 1 ORDER BY 1`,
+		`SELECT date_trunc('month', "time"), count(*) FROM cpu GROUP BY 1`,
+	}
+	// A double-quoted column at second to day is named alike on both paths, but over
+	// a naive column it is typed differently (bn-1b (a), quotedFixedUnitBucket): it
+	// stays on DuckDB.
+	typeDeclined := []string{
 		`SELECT date_trunc('hour', "time"), count(*) FROM cpu GROUP BY 1 ORDER BY 1`,
 		`SELECT date_trunc('Minute', "time"), count(*) FROM cpu WHERE ` + tw + ` GROUP BY 1`,
 		`SELECT date_trunc('hour', "time"), avg(v) FROM cpu GROUP BY 1 ORDER BY 1`,
 		`SELECT date_trunc('hour', "Time"), avg(v) FROM cpu GROUP BY 1 ORDER BY 1`,
 		`SELECT date_trunc('hour', "TIME"), host, avg(v) FROM cpu GROUP BY 1, 2 ORDER BY 1, 2`,
-		`SELECT date_trunc('hour', "Time"), count(*) FROM cpu GROUP BY 1 ORDER BY 1`,
+		`SELECT date_trunc('hour', "time") AS "time", avg("v") AS "mean" FROM "cpu" WHERE ` + w + ` GROUP BY 1 ORDER BY 1`,
 	}
 	// declined: each with the name the engine gives its bucket column; Arc's DuckDB
 	// path names it otherwise (make_timestamptz(…), or after the spelling).
@@ -133,6 +138,12 @@ func TestArcxBucketColumnNamesMatchArcsDuckDBPath(t *testing.T) {
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("%s:\n arcx   %q\n DuckDB %q", q, got, want)
+		}
+	}
+	for _, q := range typeDeclined {
+		tr := e.h.convertSQLToStoragePathsWithHeaderDB(ctx, q, "mydb")
+		if d := arcxrouter.Decide(q, "mydb", depsFor(tr)); d.Eligible {
+			t.Errorf("%s: routed as %s", q, d.Shape)
 		}
 	}
 	for _, c := range declined {

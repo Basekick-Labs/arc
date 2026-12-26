@@ -55,6 +55,17 @@ If such a field ever reaches the schema, `GET /api/v1/databases/:database/measur
 
 Some rarer types (nested types, durations, intervals, naive non-microsecond timestamps) still show non-DuckDB names.
 
+## Fix: a `date_trunc` bucket over a double-quoted column keeps DuckDB's type ([#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR))
+
+**Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `serve` mode, and only measurements whose bucketed column is a naive `TIMESTAMP` (Parquet written outside Arc without a UTC flag). Arc's own ingest writes `TIMESTAMP WITH TIME ZONE`, where both paths agree. Stock builds have no arcx engine and are unchanged.
+
+Arc rewrites `date_trunc('hour', time)` into epoch arithmetic, whose result is `TIMESTAMP WITH TIME ZONE`, but it leaves a call over a double-quoted column alone, so `date_trunc('hour', "time")` runs as DuckDB's own `date_trunc`, which keeps the column's type: `TIMESTAMP` over a naive column. arcx's bucket at `second`, `minute`, `hour` and `day` is always `TIMESTAMP WITH TIME ZONE`. So over a naive column, a served query such as Grafana's visual-builder `SELECT date_trunc('minute', "time") AS "time", … GROUP BY 1` returned a zoned timestamp where DuckDB returns a naive one. The values were the same instants; the difference showed as a different Arrow column type on `/api/v1/query/arrow` (JSON and msgpack write both alike).
+
+- **The change:** a `date_trunc` bucket at `second`, `minute`, `hour` or `day` (any case) over a double-quoted column stays on DuckDB, aliased or not, in both the grouped shape and the plain `date_trunc(…), count(*)` form.
+- **Unaffected:** the same bucket over an unquoted column (`date_trunc('minute', time) AS "time"`), which Arc rewrites, so both paths return `TIMESTAMP WITH TIME ZONE`; and `month` or `year` over a quoted column, whose type follows the column on both paths.
+
+**Metrics:** the census (`arcx_shape_census`) counts these queries as `group_by` (or `having`) instead of `eligible`.
+
 ## Fix: an unaliased `date_trunc` column keeps its name when arcx could serve it ([#2133](https://github.com/Basekick-Labs/arc/pull/2133))
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
