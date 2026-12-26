@@ -55,6 +55,33 @@ If such a field ever reaches the schema, `GET /api/v1/databases/:database/measur
 
 Some rarer types (nested types, durations, intervals, naive non-microsecond timestamps) still show non-DuckDB names.
 
+## New: the router sends Grafana's visual-query-builder panels to arcx ([#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR))
+
+**Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
+
+grafana-arc-datasource's visual query builder, the default for new panels, double-quotes every name it writes: `SELECT … AS "time", "host", avg("usage_idle") AS "mean" FROM "cpu" …`. The router could not read a double quote, so every builder panel ran on DuckDB (arcX qi-1).
+
+- **The change:** the router reads a double-quoted name as the same name unquoted, wherever a name goes: a column, an alias, the measurement, a `GROUP BY` / `ORDER BY` / `HAVING` reference, a function argument. `"host"`, `"HOST"` and `host` all bind the stored `Host`, as in DuckDB.
+  - arcx receives the name unquoted. Its SQL is byte for byte the SQL of the same query written without quotes, and shadow mode still compares against DuckDB running the query as written.
+  - A quoted word is never SQL grammar or a function, as in DuckDB: `DESC "nulls" "last"`, `v "between" 1 AND 2`, `"now"()` and `"count"(*)` stay on DuckDB.
+  - Only a plain name (letters, digits and `_`, not starting with a digit) is read, and not one of DuckDB's 105 reserved and type-function keywords (`"select"`, `"order"`). Any other quoted text keeps the query on DuckDB. The measurement may also contain a hyphen (`FROM "rocket-01"`), as Arc's measurement names may: Arc checks permissions on, and reads, the same `<database>/rocket-01`.
+  - A column named `timezone` (`SELECT "timezone"`) is read as a column. The quoted time-zone function (`"timezone"('UTC', time)`) and `SET "TimeZone"` still keep the query off arcx.
+- **Panels that now reach arcx,** built with the visual builder on a Grafana server whose clock is UTC:
+  - the builder's default panel: `$__timeGroup` as `"time"`, one tag, an aggregate as `"mean"`;
+  - raw scans and the top-N log panel;
+  - a time bucket with `sum`, `avg`, `median`, first and last (`arg_min` / `arg_max` by time), `stddev`, `count`, `count(DISTINCT …)`, `max` and `min`;
+  - grouped by one tag, or two tags without a time bucket;
+  - `count(*) AS "count"`;
+  - tag filters: `=`, `!=`, `IN`, `IS NULL`, `NOT LIKE … OR IS NULL`, numeric comparisons;
+  - measurements with a hyphen in their name.
+- **Still on DuckDB:**
+  - **Names that need their quotes:** an alias with a space (`AS "CPU idle"`), and field names with a hyphen, a dot or non-ASCII letters (`"disk-free"`, `"cpu.idle"`). The arcx engine has no quoted names yet (qi-2).
+  - **A time bucket with two or more tags,** `SELECT DISTINCT` (the builder's tag-value lookup), the spread (`max - min`) and percentile aggregates, `regexp_matches` and `coalesce(… NOT IN …)` filters.
+  - **A Grafana server in a time zone other than UTC.** Its `timezone(…)` buckets stay on DuckDB. Its offset literals (`'2024-01-01T01:00:00+01:00'`) are routed, but arcx declines them until rt-1b, so DuckDB answers. This counts as a decline, not an error.
+  - **Older data whose files spell a column in two cases** (`host` in one, `Host` in another). arcx declines scans, aggregates and time-filtered counts over them and answers unfiltered counts; this is unchanged, and Arc's ingest has refused such names for some time.
+
+**Metrics:** the census (`arcx_shape_census`) now counts these panels as `eligible`. Before, they were counted as `unlexable`. A quoted function call is counted as `fn_other`.
+
 ## New: the router sends hand-written Grafana panels to arcx ([#2131](https://github.com/Basekick-Labs/arc/pull/2131))
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
@@ -73,7 +100,7 @@ grafana-arc-datasource (since v1.4.0) expands `$__timeFilter(time)` to `(time) >
   - `IN` filters and template variables;
   - `(time) >= now() - INTERVAL …`.
 - **Still on DuckDB:**
-  - **Panels built with the plugin's visual query builder,** the default for new panels. The builder double-quotes identifiers (`"cpu"`, `"host"`, `AS "time"`), which the router does not read yet.
+  - **Panels built with the plugin's visual query builder,** the default for new panels. The builder double-quotes identifiers (`"cpu"`, `"host"`, `AS "time"`), which this change alone does not read; the visual-builder entry above routes them.
   - **Two or more pairs of parentheses** (`((time))`), a dotted column (`(t.time)`, `(cpu.time)`), or an expression compared with a timestamp (`(time + 1) >= '…'`, `(epoch_ms(time))`). The partition pruner reads no time range from the first two, so arcx would read every file.
   - **Parentheses outside the WHERE** (`SELECT (time)`, `GROUP BY (host)`, `ORDER BY (time)`, `HAVING`), and after a function name or `IN`.
   - **A Grafana server in a time zone other than UTC.** The plugin sends offset literals (`'2024-01-01T01:00:00+01:00'`). The router accepts them, but arcx declines them until rt-1b, so DuckDB answers. This counts as a decline, not an error, and the census counts them as eligible.
