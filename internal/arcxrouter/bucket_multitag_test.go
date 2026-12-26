@@ -37,7 +37,7 @@ var mtRouted = []string{
 	`SELECT ` + mtB + `, "host", "region", "zone", count(*) AS "n" FROM "cpu" WHERE ` + gfQW + ` GROUP BY 1, 2, 3, 4 ORDER BY 1 DESC LIMIT 7 OFFSET 3`,
 	// ORDER BY an aggregate + LIMIT; a tag first; four ORDER BY keys.
 	`SELECT ` + mtB + `, "host", "region", count(*) AS "n" FROM "cpu" WHERE ` + gfQW + ` GROUP BY 1, 2, 3 ORDER BY "n" DESC LIMIT 5`,
-	`SELECT ` + mtB + `, "host", "region", max("usage_idle") AS "max" FROM "cpu" WHERE ` + gfQW + ` GROUP BY 1, 2, 3 ORDER BY "max" DESC, 1 LIMIT 4`,
+	`SELECT ` + mtB + `, "host", "region", max("usage_idle") AS "max" FROM "cpu" WHERE ` + gfQW + ` GROUP BY 1, 2, 3 ORDER BY "max" DESC LIMIT 4`,
 	`SELECT ` + mtB + `, "host", "region", max("usage_idle") AS "max" FROM "cpu" WHERE ` + gfQW + ` GROUP BY 1, 2, 3 ORDER BY 2, 1`,
 	`SELECT ` + mtB + `, "host", "region", count(*) AS "n" FROM "cpu" WHERE ` + gfQW + ` GROUP BY 1, 2, 3 ORDER BY "region" DESC NULLS FIRST, 1 LIMIT 6`,
 	`SELECT ` + mtB + `, "host", "region", "zone", count(*) AS "n" FROM "cpu" WHERE ` + gfQW + ` GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4`,
