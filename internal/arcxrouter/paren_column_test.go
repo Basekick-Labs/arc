@@ -189,6 +189,7 @@ func TestCollapseParenColumnsLeavesOtherQueriesAlone(t *testing.T) {
 		"SELECT time FROM cpu WHERE (time",
 		"SELECT time FROM cpu WHERE (time)",
 		"SELECT time FROM cpu WHERE",
+		"SELECT time FROM cpu WHERE w IS NOT (unknown) = true",
 	} {
 		toks, ok := tokenize(q)
 		if !ok {

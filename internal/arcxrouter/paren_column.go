@@ -36,7 +36,8 @@ func collapseParenColumns(toks []token) []token {
 	from := 0
 	for i := start; i+3 < end; i++ {
 		if !isPunctAt(toks, i, '(') || !isPunctAt(toks, i+2, ')') ||
-			!parenColumn(toks[i+1]) || !termStart(toks, i-1) || !predicateOpTok(toks[i+3]) {
+			!parenColumn(toks[i+1]) || !termStart(toks, i-1) || !predicateOpTok(toks[i+3]) ||
+			afterIsNot(toks, i) {
 			continue
 		}
 		if out == nil {
@@ -51,6 +52,14 @@ func collapseParenColumns(toks []token) []token {
 		return toks
 	}
 	return append(out, toks[from:]...)
+}
+
+// afterIsNot: the `(` at i follows `IS NOT`, where it is no term start.
+// `w IS NOT (unknown) = true` is a DuckDB parse error; collapsed it would read
+// as `w IS NOT unknown = true`, an IS UNKNOWN test DuckDB accepts.
+func afterIsNot(toks []token, i int) bool {
+	return i >= 2 && toks[i-1].kind == tokIdent && toks[i-1].lower == "not" &&
+		toks[i-2].kind == tokIdent && toks[i-2].lower == "is"
 }
 
 // whereSpan returns [start, end) of the top-level WHERE's tokens (start just

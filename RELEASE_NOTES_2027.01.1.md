@@ -77,7 +77,7 @@ grafana-arc-datasource (since v1.4.0) expands `$__timeFilter(time)` to `(time) >
   - **Two or more pairs of parentheses** (`((time))`), a dotted column (`(t.time)`, `(cpu.time)`), or an expression compared with a timestamp (`(time + 1) >= '…'`, `(epoch_ms(time))`). The partition pruner reads no time range from the first two, so arcx would read every file.
   - **Parentheses outside the WHERE** (`SELECT (time)`, `GROUP BY (host)`, `ORDER BY (time)`, `HAVING`), and after a function name or `IN`.
   - **A Grafana server in a time zone other than UTC.** The plugin sends offset literals (`'2024-01-01T01:00:00+01:00'`). The router accepts them, but arcx declines them until rt-1b, so DuckDB answers. This counts as a decline, not an error, and the census counts them as eligible.
-- **Unchanged:** arithmetic on a parenthesized column compared with a number (`(v) * 2 > 5`, `(v) + 1 > 3`, `(v + 1) > 5`, `(time + 1) >= 5`) was already served, and its SQL is unchanged.
+- **Unchanged:** arithmetic on a parenthesized column compared with a number (`(v) * 2 > 5`, `(v) + 1 > 3`, `(v + 1) > 5`) is routed as before, and its SQL is unchanged. The engine declines these forms, so DuckDB answers them.
 
 **Metrics:** the census (`arcx_shape_census`) now counts these panels as `eligible`. Before, they were counted as `fn_other` (scans), `group_by` (`$__timeGroup`, `date_trunc`) or `agg_fn` (`count(*)`).
 
