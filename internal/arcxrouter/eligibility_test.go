@@ -21,11 +21,11 @@ func TestEligibleShape_Accepts(t *testing.T) {
 		{"count star trailing semicolon", "SELECT count(*) FROM cpu;", ShapeCountStar, "", "cpu"},
 		{"count star lowercase", "select count(*) from cpu", ShapeCountStar, "", "cpu"},
 		{"count star mixed ws", "SELECT   count(  *  )\nFROM\tcpu", ShapeCountStar, "", "cpu"},
-		{"agg day", "SELECT date_trunc('day', time), count(*) FROM cpu GROUP BY 1", ShapeDateTruncCent, "day", "cpu"},
-		{"agg hour", "SELECT date_trunc('hour', time), count(*) FROM cpu GROUP BY 1", ShapeDateTruncCent, "hour", "cpu"},
+		{"agg day", "SELECT date_trunc('day', \"time\"), count(*) FROM cpu GROUP BY 1", ShapeDateTruncCent, "day", "cpu"},
+		{"agg hour", "SELECT date_trunc('hour', \"time\"), count(*) FROM cpu GROUP BY 1", ShapeDateTruncCent, "hour", "cpu"},
 		{"agg month dotted", "SELECT date_trunc('month', time), count(*) FROM mydb.mem GROUP BY 1", ShapeDateTruncCent, "month", "mydb.mem"},
 		{"agg year order by", "SELECT date_trunc('year', time), count(*) FROM cpu GROUP BY 1 ORDER BY 1", ShapeDateTruncCent, "year", "cpu"},
-		{"agg unit case preserved", "SELECT date_trunc('Day', time), count(*) FROM cpu GROUP BY 1", ShapeDateTruncCent, "Day", "cpu"},
+		{"agg unit case preserved", "SELECT date_trunc('Day', \"time\"), count(*) FROM cpu GROUP BY 1", ShapeDateTruncCent, "Day", "cpu"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -141,10 +141,10 @@ func TestEligibleShape_Declines(t *testing.T) {
 		// minute/second count-only WITHOUT a WHERE: since agg-3 these route via the
 		// grouped bucket path (the engine's footer path keeps first refusal and
 		// declines them; the fallback contract handles it). Moved to eligible.
-		{"agg group by expr", "SELECT date_trunc('day', time), count(*) FROM cpu GROUP BY date_trunc('day', time)"},
-		{"agg group by 2", "SELECT date_trunc('day', time), count(*) FROM cpu GROUP BY 2"},
-		{"agg no group by", "SELECT date_trunc('day', time), count(*) FROM cpu"},
-		{"agg extra projection", "SELECT date_trunc('day', time), host, count(*) FROM cpu GROUP BY 1"},
+		{"agg group by expr", "SELECT date_trunc('day', \"time\"), count(*) FROM cpu GROUP BY date_trunc('day', time)"},
+		{"agg group by 2", "SELECT date_trunc('day', \"time\"), count(*) FROM cpu GROUP BY 2"},
+		{"agg no group by", "SELECT date_trunc('day', \"time\"), count(*) FROM cpu"},
+		{"agg extra projection", "SELECT date_trunc('day', \"time\"), host, count(*) FROM cpu GROUP BY 1"},
 		// (plain `HAVING count(*) > 1` became ELIGIBLE at agg-5a — see
 		// TestHavingEligibility. These HAVING forms still decline.)
 		{"having on an unknown name", "SELECT host, count(*) FROM cpu GROUP BY host HAVING nope > 1"},
@@ -152,7 +152,7 @@ func TestEligibleShape_Declines(t *testing.T) {
 		{"having comparing two aggs", "SELECT host, count(*), sum(x) FROM cpu GROUP BY host HAVING count(*) > sum(x)"},
 		{"having sum(DISTINCT)", "SELECT host, count(*) FROM cpu GROUP BY host HAVING sum(DISTINCT x) > 1"},
 		{"ungrouped having", "SELECT count(*) FROM cpu HAVING count(*) > 1"},
-		{"having on a bucket alias that was never declared", "SELECT date_trunc('day', time), count(*) FROM cpu GROUP BY 1 HAVING h > 1"},
+		{"having on a bucket alias that was never declared", "SELECT date_trunc('day', time) AS bucket, count(*) FROM cpu GROUP BY 1 HAVING h > 1"},
 		// "agg sum not count": the agg-3 surface itself — now eligible (grouped).
 
 		// --- TZ-injection declines (M3) ---
@@ -189,24 +189,24 @@ func TestEligibleShape_FilteredDateTrunc(t *testing.T) {
 		name, sql, wantWhere string
 	}{
 		{"time range (the Grafana shape)",
-			"SELECT date_trunc('hour', time), count(*) FROM cpu WHERE time >= '2024-01-01T00:00:00Z' AND time < '2024-01-02T00:00:00Z' GROUP BY 1 ORDER BY 1",
+			"SELECT date_trunc('hour', \"time\"), count(*) FROM cpu WHERE time >= '2024-01-01T00:00:00Z' AND time < '2024-01-02T00:00:00Z' GROUP BY 1 ORDER BY 1",
 			"time >= '2024-01-01T00:00:00Z' AND time < '2024-01-02T00:00:00Z'"},
 		{"half-bounded lower",
-			"SELECT date_trunc('day', time), count(*) FROM cpu WHERE time >= '2024-01-01T00:00:00Z' GROUP BY 1",
+			"SELECT date_trunc('day', \"time\"), count(*) FROM cpu WHERE time >= '2024-01-01T00:00:00Z' GROUP BY 1",
 			"time >= '2024-01-01T00:00:00Z'"},
 		{"half-bounded upper",
-			"SELECT date_trunc('hour', time), count(*) FROM cpu WHERE time < '2024-01-02T00:00:00Z' GROUP BY 1",
+			"SELECT date_trunc('hour', \"time\"), count(*) FROM cpu WHERE time < '2024-01-02T00:00:00Z' GROUP BY 1",
 			"time < '2024-01-02T00:00:00Z'"},
 		{"strict ops preserved",
-			"SELECT date_trunc('hour', time), count(*) FROM cpu WHERE time > '2024-01-01T00:00:00Z' AND time <= '2024-01-02T00:00:00Z' GROUP BY 1",
+			"SELECT date_trunc('hour', \"time\"), count(*) FROM cpu WHERE time > '2024-01-01T00:00:00Z' AND time <= '2024-01-02T00:00:00Z' GROUP BY 1",
 			"time > '2024-01-01T00:00:00Z' AND time <= '2024-01-02T00:00:00Z'"},
 		{"unfiltered hour still eligible (empty whereText)",
-			"SELECT date_trunc('hour', time), count(*) FROM cpu GROUP BY 1", ""},
+			"SELECT date_trunc('hour', \"time\"), count(*) FROM cpu GROUP BY 1", ""},
 		{"minute WITH a time range (the sub-hour Grafana shape)",
-			"SELECT date_trunc('minute', time), count(*) FROM cpu WHERE time >= '2024-01-01T03:00:00Z' AND time < '2024-01-01T04:00:00Z' GROUP BY 1 ORDER BY 1",
+			"SELECT date_trunc('minute', \"time\"), count(*) FROM cpu WHERE time >= '2024-01-01T03:00:00Z' AND time < '2024-01-01T04:00:00Z' GROUP BY 1 ORDER BY 1",
 			"time >= '2024-01-01T03:00:00Z' AND time < '2024-01-01T04:00:00Z'"},
 		{"second WITH a half-bounded range",
-			"SELECT date_trunc('second', time), count(*) FROM cpu WHERE time >= '2024-01-01T03:00:00Z' GROUP BY 1",
+			"SELECT date_trunc('second', \"time\"), count(*) FROM cpu WHERE time >= '2024-01-01T03:00:00Z' GROUP BY 1",
 			"time >= '2024-01-01T03:00:00Z'"},
 	}
 	for _, tc := range eligible {
@@ -230,17 +230,17 @@ func TestEligibleShape_FilteredDateTrunc(t *testing.T) {
 	// data-column atoms) and Unsupported-declines the rest (BETWEEN, numeric RHS
 	// vs timestamp) with a silent fallback (unsupported ≠ error).
 	regrouped := []struct{ name, sql string }{
-		{"= on time", "SELECT date_trunc('hour', time), count(*) FROM cpu WHERE time = '2024-01-01T00:00:00Z' GROUP BY 1"},
-		{"!= on time", "SELECT date_trunc('hour', time), count(*) FROM cpu WHERE time != '2024-01-01T00:00:00Z' GROUP BY 1"},
-		{"OR", "SELECT date_trunc('hour', time), count(*) FROM cpu WHERE time >= '2024-01-01T00:00:00Z' OR time < '2024-01-02T00:00:00Z' GROUP BY 1"},
-		{"non-time column", "SELECT date_trunc('hour', time), count(*) FROM cpu WHERE host = 'web1' GROUP BY 1"},
-		{"IS NULL", "SELECT date_trunc('hour', time), count(*) FROM cpu WHERE time IS NULL GROUP BY 1"},
-		{"minute no where", "SELECT date_trunc('minute', time), count(*) FROM cpu GROUP BY 1"},
-		{"second no where", "SELECT date_trunc('second', time), count(*) FROM cpu GROUP BY 1"},
-		{"minute IS NULL OR range", "SELECT date_trunc('minute', time), count(*) FROM cpu WHERE time IS NULL OR time >= '2024-01-01T00:00:00Z' GROUP BY 1"},
-		{"minute non-time predicate", "SELECT date_trunc('minute', time), count(*) FROM cpu WHERE host = 'web1' GROUP BY 1"},
-		{"BETWEEN", "SELECT date_trunc('hour', time), count(*) FROM cpu WHERE time BETWEEN '2024-01-01T00:00:00Z' AND '2024-01-02T00:00:00Z' GROUP BY 1"},
-		{"numeric RHS", "SELECT date_trunc('hour', time), count(*) FROM cpu WHERE time >= 5 GROUP BY 1"},
+		{"= on time", "SELECT date_trunc('hour', \"time\"), count(*) FROM cpu WHERE time = '2024-01-01T00:00:00Z' GROUP BY 1"},
+		{"!= on time", "SELECT date_trunc('hour', \"time\"), count(*) FROM cpu WHERE time != '2024-01-01T00:00:00Z' GROUP BY 1"},
+		{"OR", "SELECT date_trunc('hour', \"time\"), count(*) FROM cpu WHERE time >= '2024-01-01T00:00:00Z' OR time < '2024-01-02T00:00:00Z' GROUP BY 1"},
+		{"non-time column", "SELECT date_trunc('hour', \"time\"), count(*) FROM cpu WHERE host = 'web1' GROUP BY 1"},
+		{"IS NULL", "SELECT date_trunc('hour', \"time\"), count(*) FROM cpu WHERE time IS NULL GROUP BY 1"},
+		{"minute no where", "SELECT date_trunc('minute', \"time\"), count(*) FROM cpu GROUP BY 1"},
+		{"second no where", "SELECT date_trunc('second', \"time\"), count(*) FROM cpu GROUP BY 1"},
+		{"minute IS NULL OR range", "SELECT date_trunc('minute', \"time\"), count(*) FROM cpu WHERE time IS NULL OR time >= '2024-01-01T00:00:00Z' GROUP BY 1"},
+		{"minute non-time predicate", "SELECT date_trunc('minute', \"time\"), count(*) FROM cpu WHERE host = 'web1' GROUP BY 1"},
+		{"BETWEEN", "SELECT date_trunc('hour', \"time\"), count(*) FROM cpu WHERE time BETWEEN '2024-01-01T00:00:00Z' AND '2024-01-02T00:00:00Z' GROUP BY 1"},
+		{"numeric RHS", "SELECT date_trunc('hour', \"time\"), count(*) FROM cpu WHERE time >= 5 GROUP BY 1"},
 	}
 	for _, tc := range regrouped {
 		t.Run("regrouped/"+tc.name, func(t *testing.T) {
@@ -252,7 +252,7 @@ func TestEligibleShape_FilteredDateTrunc(t *testing.T) {
 	}
 	declines := []struct{ name, sql string }{
 		// Comments never pass the tokenizer (the 2e `--` CRITICAL class).
-		{"in-query default_null_order", "SELECT date_trunc('hour', time), count(*) FROM cpu WHERE time >= '2024-01-01T00:00:00Z' GROUP BY 1 /* default_null_order */"},
+		{"in-query default_null_order", "SELECT date_trunc('hour', time) AS bucket, count(*) FROM cpu WHERE time >= '2024-01-01T00:00:00Z' GROUP BY 1 /* default_null_order */"},
 	}
 	for _, tc := range declines {
 		t.Run("decline/"+tc.name, func(t *testing.T) {

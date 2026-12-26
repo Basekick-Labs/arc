@@ -141,29 +141,29 @@ func TestGroupedAggRecognized(t *testing.T) {
 		// key column carries only TAG keys — "" for bucket-only queries (the
 		// bucket travels as validated parts).
 		{
-			"SELECT date_trunc('minute', time), count(*), avg(cpu_user) FROM cpu WHERE time >= '2026-01-01T00:00:00Z' GROUP BY 1 ORDER BY 1",
-			[]string{"date_trunc('minute', time)", "count(*)", "avg(cpu_user)"},
+			"SELECT date_trunc('minute', time) AS bucket, count(*), avg(cpu_user) FROM cpu WHERE time >= '2026-01-01T00:00:00Z' GROUP BY 1 ORDER BY 1",
+			[]string{"date_trunc('minute', time) AS bucket", "count(*)", "avg(cpu_user)"},
 			"", "time >= '2026-01-01T00:00:00Z'",
 		},
 		{
-			"SELECT count(*), date_trunc('hour', Time) FROM cpu GROUP BY 2",
-			[]string{"count(*)", "date_trunc('hour', Time)"},
+			"SELECT count(*), date_trunc('hour', Time) AS bucket FROM cpu GROUP BY 2",
+			[]string{"count(*)", "date_trunc('hour', Time) AS bucket"},
 			"", "",
 		},
 		// agg-3c: the per-host panel — bucket + tag composite key.
 		{
-			"SELECT date_trunc('hour', time), host, count(*), avg(cpu_user) FROM cpu GROUP BY 1, 2",
-			[]string{"date_trunc('hour', time)", "host", "count(*)", "avg(cpu_user)"},
+			"SELECT date_trunc('hour', time) AS bucket, host, count(*), avg(cpu_user) FROM cpu GROUP BY 1, 2",
+			[]string{"date_trunc('hour', time) AS bucket", "host", "count(*)", "avg(cpu_user)"},
 			"host", "",
 		},
 		{
-			"SELECT host, date_trunc('hour', time), avg(cpu_user) FROM cpu GROUP BY 1, 2 ORDER BY 2",
-			[]string{"host", "date_trunc('hour', time)", "avg(cpu_user)"},
+			"SELECT host, date_trunc('hour', time) AS bucket, avg(cpu_user) FROM cpu GROUP BY 1, 2 ORDER BY 2",
+			[]string{"host", "date_trunc('hour', time) AS bucket", "avg(cpu_user)"},
 			"host", "",
 		},
 		{
-			"SELECT date_trunc('hour', time), host, count(*) FROM cpu GROUP BY 1, host",
-			[]string{"date_trunc('hour', time)", "host", "count(*)"},
+			"SELECT date_trunc('hour', time) AS bucket, host, count(*) FROM cpu GROUP BY 1, host",
+			[]string{"date_trunc('hour', time) AS bucket", "host", "count(*)"},
 			"host", "",
 		},
 		{
@@ -258,7 +258,7 @@ func TestEpochMathBucketDeclines(t *testing.T) {
 		// Wrong ns divisor.
 		"SELECT to_timestamp((epoch_ns(time) // 1000000 // 300) * 300) AS time, avg(x) FROM cpu GROUP BY 1",
 		// Two bucket items.
-		"SELECT to_timestamp((epoch_ns(time) // 1000000000 // 300) * 300) AS a, date_trunc('minute', time), avg(x) FROM cpu GROUP BY 1, 2",
+		"SELECT to_timestamp((epoch_ns(time) // 1000000000 // 300) * 300) AS a, date_trunc('minute', time) AS bucket, avg(x) FROM cpu GROUP BY 1, 2",
 		// ORDER BY DESC still declines.
 	} {
 		if m, ok := eligibleShape(sql); ok && m.shape == ShapeScanAggGrouped {
@@ -271,14 +271,14 @@ func TestCompositeKeyDeclines(t *testing.T) {
 	for _, sql := range []string{
 		// A bucket composes with ONE tag only: bucket + 2 tags is outside mk-1's
 		// evidence (multi_tag_test.go covers tag-only keys).
-		"SELECT date_trunc('hour', time), host, region, count(*) FROM cpu GROUP BY 1, 2, 3",
+		"SELECT date_trunc('hour', time) AS bucket, host, region, count(*) FROM cpu GROUP BY 1, 2, 3",
 		// Two buckets.
-		"SELECT date_trunc('hour', time), date_trunc('minute', time), count(*) FROM cpu GROUP BY 1, 2",
+		"SELECT date_trunc('hour', time) AS bucket, date_trunc('minute', time) AS bucket2, count(*) FROM cpu GROUP BY 1, 2",
 		// A projected key missing from GROUP BY (closure both ways).
-		"SELECT date_trunc('hour', time), host, count(*) FROM cpu GROUP BY 1",
-		"SELECT date_trunc('hour', time), host, count(*) FROM cpu GROUP BY 2",
+		"SELECT date_trunc('hour', time) AS bucket, host, count(*) FROM cpu GROUP BY 1",
+		"SELECT date_trunc('hour', time) AS bucket, host, count(*) FROM cpu GROUP BY 2",
 		// Duplicate refs.
-		"SELECT date_trunc('hour', time), host, count(*) FROM cpu GROUP BY 1, 1",
+		"SELECT date_trunc('hour', time) AS bucket, host, count(*) FROM cpu GROUP BY 1, 1",
 		// GROUP BY naming the bucket ALIAS (binds the raw column in DuckDB).
 		"SELECT to_timestamp((epoch_ns(time) // 1000000000 // 300) * 300) AS b, host, count(*) FROM cpu GROUP BY b, host",
 		// ORDER BY an aggregate position.
@@ -309,9 +309,9 @@ func TestArgMinMaxRecognized(t *testing.T) {
 			ShapeScanAggGrouped, []string{"host", "arg_max(cpu_user, time)"},
 		},
 		{
-			"SELECT date_trunc('hour', time), host, arg_min(cpu_user, time) FROM cpu GROUP BY 1, 2",
+			"SELECT date_trunc('hour', time) AS bucket, host, arg_min(cpu_user, time) FROM cpu GROUP BY 1, 2",
 			ShapeScanAggGrouped,
-			[]string{"date_trunc('hour', time)", "host", "arg_min(cpu_user, time)"},
+			[]string{"date_trunc('hour', time) AS bucket", "host", "arg_min(cpu_user, time)"},
 		},
 	}
 	for _, c := range cases {

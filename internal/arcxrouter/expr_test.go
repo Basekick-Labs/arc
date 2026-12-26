@@ -233,8 +233,8 @@ func TestEx1NearMissesDecline(t *testing.T) {
 		"SELECT URL AS Dst, count(*) FROM m GROUP BY 1 HAVING URL = 'a'",
 		"SELECT h, sum(x + 1) FROM m GROUP BY h HAVING sum(x + 1) > 3",
 		// Composition: a bucket beside an ex-1 key; past the key caps.
-		"SELECT date_trunc('hour', time), x + 1, count(*) FROM m GROUP BY 1, 2",
-		"SELECT date_trunc('hour', time), URL AS Dst, count(*) FROM m GROUP BY 1, 2",
+		"SELECT date_trunc('hour', time) AS bucket, x + 1, count(*) FROM m GROUP BY 1, 2",
+		"SELECT date_trunc('hour', time) AS bucket, URL AS Dst, count(*) FROM m GROUP BY 1, 2",
 		"SELECT a, b, c, d, URL AS Dst, count(*) FROM m GROUP BY 1, 2, 3, 4, 5",
 		"SELECT a, x+1, x+2, x+3, x+4, x+5, x+6, x+7, x+8, count(*) FROM m GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9",
 		// `%` outside the DivThen key still declines (it lexes now).

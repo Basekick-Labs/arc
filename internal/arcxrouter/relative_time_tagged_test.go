@@ -130,7 +130,7 @@ var rtPaths = []struct{ name, q, suffix string }{
 	{"scan", "SELECT time, host FROM cpu WHERE ", ""},
 	{"top-N", "SELECT time, host FROM cpu WHERE ", " ORDER BY time DESC LIMIT 4"},
 	{"grouped", "SELECT host, count(*) FROM cpu WHERE ", " GROUP BY host"},
-	{"footer", "SELECT date_trunc('hour', time), count(*) FROM cpu WHERE ", " GROUP BY 1 ORDER BY 1"},
+	{"footer", "SELECT date_trunc('hour', \"time\"), count(*) FROM cpu WHERE ", " GROUP BY 1 ORDER BY 1"},
 	{"count", "SELECT count(*) FROM cpu WHERE ", ""},
 }
 
@@ -385,7 +385,7 @@ func TestRelativeTimeCurrentTimestampColumnIsNotRouted(t *testing.T) {
 		"SELECT time FROM shadowed WHERE time > current_timestamp - INTERVAL '1 hour'",
 		"SELECT count(*) FROM shadowed WHERE time >= current_timestamp",
 		"SELECT host, count(*) FROM shadowed WHERE time > current_timestamp GROUP BY host",
-		"SELECT date_trunc('hour', time), count(*) FROM shadowed WHERE time > current_timestamp GROUP BY 1",
+		"SELECT date_trunc('hour', \"time\"), count(*) FROM shadowed WHERE time > current_timestamp GROUP BY 1",
 	} {
 		deps := f.deps
 		deps.ConvertedSQL = strings.Replace(q, "FROM shadowed", "FROM read_parquet("+quotePath(file)+", hive_partitioning=false)", 1)

@@ -33,12 +33,12 @@ func TestScanAggOrderStats(t *testing.T) {
 }
 
 func TestGroupedAggOrderStats(t *testing.T) {
-	sql := "SELECT date_trunc('hour', time), median(cpu_user), quantile_cont(cpu_user, 0.99), mad(v) FROM cpu GROUP BY 1"
+	sql := "SELECT date_trunc('hour', time) AS bucket, median(cpu_user), quantile_cont(cpu_user, 0.99), mad(v) FROM cpu GROUP BY 1"
 	m, ok := eligibleShape(sql)
 	if !ok {
 		t.Fatalf("should be eligible: %s", sql)
 	}
-	want := []string{"date_trunc('hour', time)", "median(cpu_user)", "quantile_cont(cpu_user, 0.99)", "mad(v)"}
+	want := []string{"date_trunc('hour', time) AS bucket", "median(cpu_user)", "quantile_cont(cpu_user, 0.99)", "mad(v)"}
 	if !reflect.DeepEqual(m.aggItems, want) {
 		t.Fatalf("items = %v, want %v", m.aggItems, want)
 	}
@@ -60,7 +60,7 @@ func TestOrderStatsDecline(t *testing.T) {
 		"SELECT median(DISTINCT x) FROM t",
 		"SELECT median(x * 2) FROM t",
 		// Grouped mode: not routed in v1 (ties decline the whole query).
-		"SELECT date_trunc('hour', time), mode(code) FROM t GROUP BY 1",
+		"SELECT date_trunc('hour', time) AS bucket, mode(code) FROM t GROUP BY 1",
 	} {
 		if m, ok := eligibleShape(sql); ok {
 			t.Fatalf("should decline: %s (items %v)", sql, m.aggItems)

@@ -100,19 +100,19 @@ func TestMultiTagDeclines(t *testing.T) {
 		// check stands between these and the engine (lens 3 M1: mutation-proven).
 		"SELECT host, host, count(*) FROM cpu GROUP BY 1, 2",
 		"SELECT host, HOST, count(*) FROM cpu GROUP BY 1, 2",
-		"SELECT host, count(*) FROM cpu GROUP BY host, region",                              // unprojected GROUP BY key
-		"SELECT host, region, count(*) FROM cpu GROUP BY host",                              // projected key not grouped
-		"SELECT host, region, count(*) FROM cpu GROUP BY host, region, host",                // duplicate GROUP BY ref
-		"SELECT host, region, count(*) AS region FROM cpu GROUP BY host, region",            // alias = key 2
-		"SELECT host, region, count(*) AS REGION FROM cpu GROUP BY host, region",            // alias = key 2, other case
-		"SELECT host, region AS host, count(*) FROM cpu GROUP BY 1, 2",                      // key alias = key 1 (an aliased key routes since ex-1)
-		"SELECT date_trunc('hour', time), host, region, count(*) FROM cpu GROUP BY 1, 2, 3", // bucket + 2 tags
-		"SELECT host, date_trunc('hour', time), region, count(*) FROM cpu GROUP BY 1, 2, 3", // same, bucket in the middle
-		"SELECT host, region, avg(x) FROM cpu GROUP BY host, region ORDER BY avg(x), host",  // tolerant key not last
-		"SELECT host, region, count(*) FROM cpu GROUP BY 1, 3",                              // position at an aggregate
-		"SELECT host, region, mode(x) FROM cpu GROUP BY host, region",                       // grouped mode stays refused
-		"SELECT date_trunc('hour', time) AS host, host, count(*) FROM cpu GROUP BY 1, 2",    // bucket alias = tag key (engine declines)
-		"SELECT host, date_trunc('hour', time) AS HOST, count(*) FROM cpu GROUP BY 1, 2",    // same, other case
+		"SELECT host, count(*) FROM cpu GROUP BY host, region",                                        // unprojected GROUP BY key
+		"SELECT host, region, count(*) FROM cpu GROUP BY host",                                        // projected key not grouped
+		"SELECT host, region, count(*) FROM cpu GROUP BY host, region, host",                          // duplicate GROUP BY ref
+		"SELECT host, region, count(*) AS region FROM cpu GROUP BY host, region",                      // alias = key 2
+		"SELECT host, region, count(*) AS REGION FROM cpu GROUP BY host, region",                      // alias = key 2, other case
+		"SELECT host, region AS host, count(*) FROM cpu GROUP BY 1, 2",                                // key alias = key 1 (an aliased key routes since ex-1)
+		"SELECT date_trunc('hour', time) AS bucket, host, region, count(*) FROM cpu GROUP BY 1, 2, 3", // bucket + 2 tags
+		"SELECT host, date_trunc('hour', time) AS bucket, region, count(*) FROM cpu GROUP BY 1, 2, 3", // same, bucket in the middle
+		"SELECT host, region, avg(x) FROM cpu GROUP BY host, region ORDER BY avg(x), host",            // tolerant key not last
+		"SELECT host, region, count(*) FROM cpu GROUP BY 1, 3",                                        // position at an aggregate
+		"SELECT host, region, mode(x) FROM cpu GROUP BY host, region",                                 // grouped mode stays refused
+		"SELECT date_trunc('hour', time) AS host, host, count(*) FROM cpu GROUP BY 1, 2",              // bucket alias = tag key (engine declines)
+		"SELECT host, date_trunc('hour', time) AS HOST, count(*) FROM cpu GROUP BY 1, 2",              // same, other case
 	} {
 		if m, ok := eligibleShape(sql); ok && m.shape == ShapeScanAggGrouped {
 			t.Fatalf("must not match scan_agg_grouped: %s (keys %v)", sql, m.tagKeys)

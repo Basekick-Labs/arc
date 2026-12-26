@@ -1437,26 +1437,18 @@ func sameErrorClass(engineErr, duckErr error) bool {
 }
 
 // columnNameDiff compares DuckDB's result column names with arcx's ("" = same;
-// index only in the message — names may be data-bearing). One pre-existing
-// divergence is exempted by NAME, so it covers every shape and nothing else: Arc's
-// epoch-math rewrite of a `date_trunc` bucket (internal/api/query.go) makes
-// DuckDB name that column after the rewritten `make_timestamptz(…)` expression
-// while arcx names it `date_trunc(…)` — the unaliased bucket of both the grouped
-// and the `date_trunc_count` shapes (an aliased bucket is named identically).
-// Tracked as a follow-up: the rewrite should alias back to the native name.
+// index only in the message — names may be data-bearing). No divergence is
+// exempted: a served name that differs from the DuckDB path's is a user-visible
+// change, which is why the router declines an unaliased bucket Arc's date_trunc
+// rewrite renames (bn-1a, arcRenamesDateTrunc) rather than excusing it here.
 func columnNameDiff(oracleCols []string, rec arrow.Record) string {
 	if len(oracleCols) != int(rec.NumCols()) {
 		return "" // the cell comparators report the arity difference
 	}
 	for i, c := range oracleCols {
-		a := rec.ColumnName(i)
-		if a == c {
-			continue
+		if rec.ColumnName(i) != c {
+			return "result column " + strconv.Itoa(i) + " name differs (names withheld)"
 		}
-		if strings.HasPrefix(c, "make_timestamptz(") && strings.HasPrefix(a, "date_trunc(") {
-			continue
-		}
-		return "result column " + strconv.Itoa(i) + " name differs (names withheld)"
 	}
 	return ""
 }

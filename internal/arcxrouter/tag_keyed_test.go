@@ -34,10 +34,10 @@ func TestTagKeyedFamiliesRoute(t *testing.T) {
 		"SELECT host, median(x), mad(x) FROM t GROUP BY host",
 		"SELECT host, quantile_cont(x, 0.9), quantile_disc(x, 0.25), quantile(x, 0.5) FROM t GROUP BY host",
 		// tag + bucket
-		"SELECT date_trunc('hour', time), host, stddev(v) FROM cpu GROUP BY 1, host",
-		"SELECT date_trunc('hour', time), host, covar_pop(y, x) FROM cpu GROUP BY 1, host",
-		"SELECT date_trunc('hour', time), host, count_if(b) FROM m GROUP BY 1, host",
-		"SELECT date_trunc('hour', time), host, median(x) FROM t GROUP BY 1, host",
+		"SELECT date_trunc('hour', time) AS bucket, host, stddev(v) FROM cpu GROUP BY 1, host",
+		"SELECT date_trunc('hour', time) AS bucket, host, covar_pop(y, x) FROM cpu GROUP BY 1, host",
+		"SELECT date_trunc('hour', time) AS bucket, host, count_if(b) FROM m GROUP BY 1, host",
+		"SELECT date_trunc('hour', time) AS bucket, host, median(x) FROM t GROUP BY 1, host",
 		// hidden HAVING aggregates under a tag key
 		"SELECT host, count(*), stddev(v) FROM cpu GROUP BY host HAVING stddev(v) > 1",
 		"SELECT host, count(*) FROM cpu GROUP BY host HAVING stddev(x) > 1",
@@ -85,7 +85,7 @@ func TestTagGatedFnsLever(t *testing.T) {
 		}
 	}
 	for _, sql := range []string{
-		"SELECT date_trunc('hour', time), stddev(v) FROM cpu GROUP BY 1",
+		"SELECT date_trunc('hour', time) AS bucket, stddev(v) FROM cpu GROUP BY 1",
 		"SELECT host, var_pop(v) FROM cpu GROUP BY host",
 	} {
 		if _, ok := eligibleShape(sql); !ok {

@@ -33,10 +33,10 @@ func TestBinaryMomentsRecognized(t *testing.T) {
 		sql   string
 		items []string
 	}{
-		{"SELECT date_trunc('hour', time), corr(cpu_user, value) FROM cpu GROUP BY 1",
-			[]string{"date_trunc('hour', time)", "corr(cpu_user, value)"}},
-		{"SELECT date_trunc('hour', time), count(*), regr_slope(y, x) FROM cpu GROUP BY 1 HAVING regr_slope(y, x) > 1",
-			[]string{"date_trunc('hour', time)", "count(*)", "regr_slope(y, x)"}},
+		{"SELECT date_trunc('hour', time) AS bucket, corr(cpu_user, value) FROM cpu GROUP BY 1",
+			[]string{"date_trunc('hour', time) AS bucket", "corr(cpu_user, value)"}},
+		{"SELECT date_trunc('hour', time) AS bucket, count(*), regr_slope(y, x) FROM cpu GROUP BY 1 HAVING regr_slope(y, x) > 1",
+			[]string{"date_trunc('hour', time) AS bucket", "count(*)", "regr_slope(y, x)"}},
 	}
 	for _, c := range grouped {
 		m, ok := eligibleShape(c.sql)

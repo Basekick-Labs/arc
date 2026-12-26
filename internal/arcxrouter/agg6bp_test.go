@@ -30,8 +30,8 @@ func TestNumericAggsRecognized(t *testing.T) {
 	}
 	// time-bucket grouping routes (measured win), HAVING on a numeric one
 	for _, sql := range []string{
-		"SELECT date_trunc('hour', time), fsum(value), bit_or(i) FROM m GROUP BY 1",
-		"SELECT date_trunc('hour', time), count_if(b) FROM m GROUP BY 1 HAVING count_if(b) > 2",
+		"SELECT date_trunc('hour', time) AS bucket, fsum(value), bit_or(i) FROM m GROUP BY 1",
+		"SELECT date_trunc('hour', time) AS bucket, count_if(b) FROM m GROUP BY 1 HAVING count_if(b) > 2",
 	} {
 		if m, ok := eligibleShape(sql); !ok || m.shape != ShapeScanAggGrouped {
 			t.Fatalf("should be scan_agg_grouped: %s (got %q, %t)", sql, m.shape, ok)

@@ -55,6 +55,19 @@ If such a field ever reaches the schema, `GET /api/v1/databases/:database/measur
 
 Some rarer types (nested types, durations, intervals, naive non-microsecond timestamps) still show non-DuckDB names.
 
+## Fix: an unaliased `date_trunc` column keeps its name when arcx could serve it ([#2133](https://github.com/Basekick-Labs/arc/pull/2133))
+
+**Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
+
+Arc rewrites `date_trunc('hour', time)` (and `time_bucket`) into epoch arithmetic before DuckDB runs it, so an unaliased bucket column is named after that expression (`make_timestamptz((946857600000000 + …))`). arcx named the same column `date_trunc('hour', "time")`. So a hand-written panel such as `SELECT date_trunc('hour', time), count(*) FROM cpu … GROUP BY 1` returned a different field name when arcx served it. That breaks Grafana overrides, transformations and alerts keyed by the field name.
+
+- **The change:** an unaliased `date_trunc` column whose name would differ now stays on DuckDB, so its name does not change. That is a `second`, `minute`, `hour` or `day` unit (any case) over an unquoted column, and `date_trunc('month' or 'year', …), count(*)` over a column spelled other than `time` (`TIME`, `"Time"`), which arcx named `time`.
+- **Served differently:** `date_trunc(…), count(*)` over a double-quoted `"TIME"` or `"Time"` at `second` to `day` still reaches arcx, but as a grouped scan instead of the footer count, so the column keeps DuckDB's name.
+- **Unaffected:** an aliased bucket (`AS "time"`, `AS bucket`), which is what Grafana's visual builder writes, and its `$__timeGroup` epoch bucket, which always carries an alias. Also unaffected: unaliased forms Arc does not rewrite, which keep the same name on both paths: a `month` or `year` unit, or a double-quoted column (`date_trunc('hour', "time")`). `time_bucket` never reached arcx and still doesn't.
+- **Shadow mode** no longer excuses a difference in column names: any served column named differently than on the DuckDB path is reported as a mismatch.
+
+**Metrics:** the census (`arcx_shape_census`) counts these queries as `group_by` (or `having`) instead of `eligible`.
+
 ## New: the router sends Grafana's visual-query-builder panels to arcx ([#2132](https://github.com/Basekick-Labs/arc/pull/2132))
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.

@@ -822,6 +822,13 @@ func matchDateTruncCount(toks []token) (unit, meas, whereText string, ok bool) {
 	if !ok || !isNameTok(col) || col.lower != timeColumn {
 		return "", "", "", false
 	}
+	// This item is never aliased, so its column name is derived from its text, and
+	// the builder emits `time` whatever the spelling: a `TIME` or `"Time"` would be
+	// named differently than on Arc's DuckDB path, and so would a call Arc's rewrite
+	// replaces. Serve mode must not change a column's name.
+	if col.orig != timeColumn || arcRenamesDateTrunc(unit, col) {
+		return "", "", "", false
+	}
 	if !c.punct(')') || !c.punct(',') || !c.ident("count") || !c.punct('(') || !c.punct('*') || !c.punct(')') || !c.ident("from") {
 		return "", "", "", false
 	}
@@ -1435,6 +1442,11 @@ func matchGroupedAgg(toks []token) (m groupedMatch, ok bool) {
 				alias = al.orig
 			} else {
 				c.i = save
+			}
+			// Unaliased, the engine names the column after the call, as DuckDB does;
+			// where Arc's rewrite has replaced the call, its name is DuckDB's.
+			if alias == "" && arcRenamesDateTrunc(ut.str, bc) {
+				return fail()
 			}
 			m.bucketUnit = ut.str
 			m.bucketCol = bc.orig
@@ -2143,6 +2155,26 @@ var fixedWidthUnits = map[string]bool{
 	"minute": true,
 	"hour":   true,
 	"day":    true,
+}
+
+// arcEpochRewriteUnits is the unit set Arc's DuckDB path rewrites date_trunc over
+// (api.rewriteDateTrunc / intervalToSeconds): the fixed-length units.
+var arcEpochRewriteUnits = map[string]bool{
+	"second": true,
+	"minute": true,
+	"hour":   true,
+	"day":    true,
+	"week":   true,
+}
+
+// arcRenamesDateTrunc reports whether Arc's DuckDB path replaces the call
+// date_trunc('<unit>', <col>) with epoch arithmetic before DuckDB sees it. An
+// unaliased item is then named after that `make_timestamptz(…)` expression on the
+// DuckDB path, while the engine names it `date_trunc(…)`. The rewrite leaves a
+// double-quoted column alone (it duplicates only masker-clean text, #1488), so
+// such a call keeps its name on both paths.
+func arcRenamesDateTrunc(unit string, col token) bool {
+	return arcEpochRewriteUnits[strings.ToLower(unit)] && col.kind == tokIdent
 }
 
 // starProjection is a scan's `SELECT *` projection, the single entry of its Cols.

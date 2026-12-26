@@ -13,6 +13,7 @@ import (
 // year as native, so changing this unit set, or the bare-column guard, changes the type
 // Arc's DuckDB path returns. Change it together with arcx's footer and grouped bucket
 // typing, never alone.
+// Also with the router's arcRenamesDateTrunc / arcEpochRewriteUnits (internal/arcxrouter, bn-1a).
 func TestRewriteDateTruncUnitSetIsTheArcxContract(t *testing.T) {
 	rewritten := []string{"second", "minute", "hour", "day", "week"}
 	native := []string{"month", "year", "quarter"}
