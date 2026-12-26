@@ -55,8 +55,6 @@ If such a field ever reaches the schema, `GET /api/v1/databases/:database/measur
 
 Some rarer types (nested types, durations, intervals, naive non-microsecond timestamps) still show non-DuckDB names.
 
-## New: the router sends hand-written Grafana panels to arcx ([#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR))
-
 ## New: the router sends hand-written Grafana panels to arcx ([#2131](https://github.com/Basekick-Labs/arc/pull/2131))
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
