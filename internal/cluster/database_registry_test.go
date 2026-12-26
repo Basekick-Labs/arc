@@ -50,7 +50,7 @@ func TestDatabaseRegistryEnableAndJoinGate(t *testing.T) {
 	if err := c.RegisterDatabase(context.Background(), "db"); !errors.Is(err, ErrDatabaseRegistryNotEnabled) {
 		t.Fatalf("register before the flag: %v", err)
 	}
-	older := []string{raft.CapabilityClusterPolicies, raft.CapabilityClusterRetention, raft.CapabilityClusterCQ, raft.CapabilityClusterGovernance, raft.CapabilityNodeLocalTokens}
+	older := []string{raft.CapabilityClusterPolicies, raft.CapabilityClusterRetention, raft.CapabilityClusterCQ, raft.CapabilityClusterGovernance, raft.CapabilityNodeLocalTokens, raft.CapabilityDeleteKeywordColumns}
 	if why, release := c.clusterPoliciesJoinGate(&protocol.JoinRequest{NodeID: "w9", Capabilities: older}); why != "" {
 		t.Fatalf("refused before the registry flag: %s", why)
 	} else {

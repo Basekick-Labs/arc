@@ -20,6 +20,10 @@ import (
 // cluster stores and replays, and peers on older versions all seeing an
 // unqualified clause.
 //
+// A qualifier in front of a bare SQL time keyword becomes read_parquet
+// instead (delete_time_keywords.go): bare, the keyword would read as the
+// time in a file without the column.
+//
 // Only a qualifier is touched: a name directly followed by a dot and another
 // name. A name preceded by a dot (`x.cpu.host`, a deeper path) and the bare
 // name are left as written, and string literals are masked first. Matching is
@@ -58,6 +62,11 @@ func unqualifyMeasurement(where, measurement string) string {
 			continue
 		}
 		b.WriteString(masked[last:start])
+		if keywordAt(masked, next, identNames) {
+			// cpu.current_timestamp is the column, always; stripped, it
+			// would read as the time where a file lacks the column.
+			b.WriteString(keywordQualifier + ".")
+		}
 		last = next
 		i = next
 	}
@@ -66,6 +75,24 @@ func unqualifyMeasurement(where, measurement string) string {
 	}
 	b.WriteString(masked[last:])
 	return sqlutil.UnmaskStringLiterals(b.String(), masks)
+}
+
+// keywordAt reports whether the identifier at i is a bare SQL time keyword
+// (timeKeywords) that is not called.
+func keywordAt(masked string, i int, identNames map[string]string) bool {
+	end := i
+	for end < len(masked) && isIdentChar(masked[end]) {
+		end++
+	}
+	name := masked[i:end]
+	if orig, ok := identNames[name]; ok {
+		name = orig
+	}
+	if _, ok := timeKeywords[lowerASCII(name)]; !ok {
+		return false
+	}
+	next := skipSQLSpace(masked, end)
+	return next >= len(masked) || masked[next] != '('
 }
 
 // precededByDot reports whether the token starting at i follows a dot, with

@@ -109,6 +109,20 @@ var policyKindSpecs = []policyKindSpec{
 		proposeFailed: "Proposing cluster-wide node-local token names failed; retrying",
 		enabledMsg:    "Cluster-wide node-local token names enabled: every node supports them",
 	},
+	{
+		// Not a policy: DELETE records with time-keyword columns (pr-ct), its
+		// own flag and join gate, no adoption.
+		kind:          raft.PolicyKindDeleteKeywordColumns,
+		capability:    raft.CapabilityDeleteKeywordColumns,
+		gate:          func(c *Coordinator) *clusterPoliciesGate { return &c.deleteKeywordColumnsGate },
+		enabled:       (*raft.ClusterFSM).DeleteKeywordColumnsEnabled,
+		enableCmd:     raft.CommandEnableDeleteKeywordColumns,
+		notEnabled:    ErrDeleteKeywordColumnsNotEnabled,
+		joinRefused:   "DELETE records with time-keyword columns are enabled in this cluster: the node must run a release that supports them",
+		unconfirmed:   "the cluster could not confirm its DELETE time-keyword column state; retry the join",
+		proposeFailed: "Proposing DELETE records with time-keyword columns failed; retrying",
+		enabledMsg:    "DELETE records with time-keyword columns enabled: every node supports them",
+	},
 }
 
 // policyKindSpecFor returns kind's spec, or nil for tiering or an unknown

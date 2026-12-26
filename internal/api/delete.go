@@ -225,6 +225,10 @@ type DeleteHandler struct {
 	// recordID is the DELETE record of the rewrite running (under
 	// rewriteMu), 0 without one.
 	recordID uint64
+	// fieldSchema is the measurement field schema registry, read when a
+	// WHERE names a bare time keyword (delete_time_keywords.go); nil
+	// without one.
+	fieldSchema deleteFieldSchema
 }
 
 // DeleteRequest represents a delete operation request
@@ -552,6 +556,18 @@ func (h *DeleteHandler) handleDelete(c *fiber.Ctx) error {
 		})
 	}
 
+	// A bare time keyword is a column or the time depending on the
+	// measurement's columns (delete_time_keywords.go): decided below, once,
+	// after the flushes, from every file's footer. Files the DELETE could not
+	// read could hold the column, so allow_unreachable cannot run with one.
+	keywords := timeKeywordNames(req.Where)
+	if len(keywords) > 0 && req.AllowUnreachable {
+		return c.Status(fiber.StatusBadRequest).JSON(DeleteResponse{
+			Success: false,
+			Error:   "Delete rejected: allow_unreachable cannot be used with a bare " + strings.Join(sortedKeys(keywords), ", ") + ", which means a column of that name if any file of the measurement has one and the time otherwise; files left unread could decide it; " + timeKeywordHint + ", or run it without allow_unreachable",
+		})
+	}
+
 	h.logger.Info().
 		Str("database", req.Database).
 		Str("measurement", req.Measurement).
@@ -593,9 +609,50 @@ func (h *DeleteHandler) handleDelete(c *fiber.Ctx) error {
 	// a file it lists that is not here yet (a compaction output on its way)
 	// is waited for.
 	if rec != nil {
-		if unreachable, err = h.waitLocalFiles(ctx, rec, req.Database, req.Measurement, req.AllowUnreachable, h.windowFor(req.Database, req.Measurement, scan.whereForWindow(where), scan.nowForWindow()), scan.track); err != nil {
+		window := h.windowFor(req.Database, req.Measurement, scan.whereForWindow(where), scan.nowForWindow())
+		if len(keywords) > 0 {
+			// The keyword is decided from every file of the measurement:
+			// one the manifest lists that is not here yet could hold the
+			// column, whatever the WHERE's other bounds say.
+			window = nil
+		}
+		if unreachable, err = h.waitLocalFiles(ctx, rec, req.Database, req.Measurement, req.AllowUnreachable, window, scan.track); err != nil {
 			return respondDeleteUnavailable(c, DeleteResponse{Error: "Delete rejected: " + err.Error() + "; retry, or set allow_unreachable=true to skip them", UnreachableFiles: unreachable})
 		}
+	}
+
+	// After the flushes and the wait, so the files they brought are among
+	// the columns read. One decision for every scan, rewrite, the cold pass
+	// and the record (which stores the rewritten clause).
+	if len(keywords) > 0 {
+		now := scan.windowNow
+		if now.IsZero() {
+			now = deleteNow().UTC()
+		}
+		verdicts, err := h.decideTimeKeywords(ctx, req.Database, req.Measurement, keywords)
+		if errors.Is(err, errTimeKeywordType) {
+			return c.Status(fiber.StatusBadRequest).JSON(DeleteResponse{Success: false, Error: "Delete rejected: " + err.Error() + "; " + timeKeywordHint})
+		}
+		if errors.Is(err, errTimeKeywordChanged) {
+			return respondDeleteUnavailable(c, DeleteResponse{Error: "Delete rejected: " + err.Error()})
+		}
+		if err != nil {
+			return respondDeleteUnavailable(c, DeleteResponse{Error: "Delete rejected: " + strings.Join(sortedKeys(keywords), ", ") + " means a column of that name if any file of the measurement has one, and the time otherwise, and that could not be decided (" + err.Error() + "); retry, or " + timeKeywordHint})
+		}
+		// A record holding the column spelling is replayed by every node;
+		// one that cannot read it would skip a file without the column and
+		// keep rows the others delete. Pinned literals any build reads.
+		if rec != nil && anyKeywordColumn(verdicts) {
+			if old := keywordColumnBlockers(h.coordinator); len(old) > 0 {
+				return c.Status(fiber.StatusConflict).JSON(DeleteResponse{
+					Success: false,
+					Error:   "Delete rejected: " + strings.Join(sortedKeys(keywords), ", ") + " names a column of this measurement, and the DELETE would be recorded for replay, but these nodes run a version that cannot apply it to files without the column: " + strings.Join(old, ", ") + "; upgrade all nodes first, or " + timeKeywordHint,
+				})
+			}
+		}
+		where = applyTimeKeywords(where, verdicts, now, false)
+		scan.windowWhere = applyTimeKeywords(req.Where, verdicts, now, true)
+		scan.windowNow = now
 	}
 
 	// Find affected files
@@ -1320,13 +1377,18 @@ func (h *DeleteHandler) countMatchingRowsInFiles(ctx context.Context, files []fi
 			byQuery[files[i].queryPath] = i
 		}
 		pathList.WriteString("]")
+		source := sqlutil.ReadParquet(pathList.String(), "filename=true", "union_by_name=true")
+		where, err := bindKeywordColumns(ctx, db, source, whereClause)
+		if err != nil {
+			return nil, err
+		}
 		query := fmt.Sprintf(`
 		SELECT filename, COUNT(*) as match_count
 		FROM %s
 		WHERE %s
 		GROUP BY filename
 		HAVING COUNT(*) > 0`,
-			sqlutil.ReadParquet(pathList.String(), "filename=true", "union_by_name=true"), whereClause)
+			source, where)
 		rows, err := db.QueryContext(ctx, query)
 		if err != nil {
 			return nil, err
@@ -1424,6 +1486,13 @@ func (h *DeleteHandler) rewriteFileWithoutDeletedRows(ctx context.Context, query
 
 	// Use the shared DuckDB connection to avoid memory retention from temporary connections
 	db := h.db.DB()
+
+	// This file alone, without a keyword column the measurement has: the
+	// column as NULL, for the recount and the rewrite alike.
+	whereClause, err := bindKeywordColumns(ctx, db, sqlutil.ReadParquet(sqlutil.QuoteStringLiteral(queryPath)), whereClause)
+	if err != nil {
+		return 0, fmt.Errorf("failed to count rows: %w", err)
+	}
 
 	// Optimized: Single query to count both total rows and rows to keep
 	// Uses COUNT(*) FILTER to get conditional count in one scan. A row the

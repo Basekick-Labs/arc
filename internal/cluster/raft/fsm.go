@@ -293,6 +293,8 @@ const (
 	// Node-local token names (#1992), see node_local_tokens.go.
 	CommandEnableNodeLocalTokens
 	CommandSetNodeLocalTokens
+	// CommandEnableDeleteKeywordColumns (pr-ct), see delete_keyword_columns.go.
+	CommandEnableDeleteKeywordColumns
 )
 
 // Command represents a command to be applied to the FSM.
@@ -963,6 +965,9 @@ type ClusterFSM struct {
 	nodeLocalTokensEnabled bool
 	nodeLocalTokens        map[string]map[string]int64
 	nodeLocalNames         map[string]map[string]int64
+	// DELETE records with time-keyword columns (pr-ct), see
+	// delete_keyword_columns.go.
+	deleteKeywordColumnsEnabled bool
 	// policyAdoptChoice: an admin's pending choice of node, per kind.
 	policyAdoptChoice map[string]*PolicyAdoptChoice
 	// onPoliciesChanged: AddPoliciesChangedCallback.
@@ -1528,6 +1533,8 @@ func (f *ClusterFSM) Apply(log *raft.Log) interface{} {
 		return f.applyEnablePolicyKind(PolicyKindNodeLocalTokens, cmd.Payload)
 	case CommandSetNodeLocalTokens:
 		return f.applySetNodeLocalTokens(cmd.Payload)
+	case CommandEnableDeleteKeywordColumns:
+		return f.applyEnablePolicyKind(PolicyKindDeleteKeywordColumns, cmd.Payload)
 	case CommandEnableDatabaseRegistry:
 		return f.applyEnablePolicyKind(PolicyKindDatabases, cmd.Payload)
 	case CommandRegisterDatabases:

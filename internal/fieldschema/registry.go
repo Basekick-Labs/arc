@@ -74,6 +74,9 @@ func (o Options) withDefaults() Options {
 type Field struct {
 	Name string `json:"name"`
 	Type string `json:"type"`
+	// EngineType is the type as DuckDB reads it from a file (EngineTypeName),
+	// for a caller that writes it into SQL; set by FreshFields only.
+	EngineType string `json:"-"`
 }
 
 // describeFunc runs DESCRIBE over a read_parquet of the given DuckDB paths
@@ -671,6 +674,39 @@ func (r *Registry) Fields(ctx context.Context, database, measurement string) ([]
 		out = append(out, Field{Name: f.Name, Type: DuckDBTypeName(f.Type)})
 	}
 	return out, true, nil
+}
+
+// FreshFields is Fields read from the stored anchor now, whatever RefreshTTL
+// says, for a decision that must not rest on a stale view: a DELETE deciding
+// whether a bare SQL time keyword names a column (delete_time_keywords.go).
+// Unlike Fields it returns a failed read even when a schema is cached.
+// complete is false when the registry is disabled, the anchor is absent or
+// undecodable, or it is not known to carry every field the files hold.
+func (r *Registry) FreshFields(ctx context.Context, database, measurement string) (fields []Field, complete bool, err error) {
+	if !r.Enabled() {
+		return nil, false, nil
+	}
+	e := r.entry(database, measurement)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := r.loadStored(ctx, e); err != nil {
+		return nil, false, err
+	}
+	schema := e.schema
+	if e.pending != nil {
+		// Columns of files written here whose publish failed: in storage
+		// already, not in the stored anchor yet, which therefore is not
+		// complete whatever its flag says.
+		schema, _, _ = Merge(schema, e.pending)
+	}
+	if schema == nil {
+		return nil, false, nil
+	}
+	fields = make([]Field, 0, schema.NumFields())
+	for _, f := range schema.Fields() {
+		fields = append(fields, Field{Name: f.Name, Type: DuckDBTypeName(f.Type), EngineType: EngineTypeName(f.Type)})
+	}
+	return fields, e.complete && !e.absent && e.pending == nil, nil
 }
 
 // KnownColumnFolds is the measurement's registered field names keyed by their

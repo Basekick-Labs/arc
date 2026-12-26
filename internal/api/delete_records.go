@@ -137,11 +137,17 @@ func flushPeersBeforeDelete(ctx context.Context, coord any, database, measuremen
 // Time functions DuckDB evaluates per statement. A DELETE record is applied
 // again later (to rows replayed after a failover), so each is fixed to the
 // DELETE's own time first, in UTC (the engine's time zone).
+//
+// Call forms only. A bare keyword (current_timestamp, current_date, …) is a
+// column when the measurement has one (pr-ct), which a pattern cannot know:
+// applyTimeKeywords decides those, in every mode. current_timestamp() and
+// the other keyword call forms are a Catalog Error in DuckDB; pinning them
+// turns that error into a working DELETE, which is kept.
 var (
-	pinTimestampTZ = regexp.MustCompile(`(?i)\b(?:(?:now|get_current_timestamp|transaction_timestamp)\s*\(\s*\)|current_timestamp\b(?:\s*\(\s*\))?)`)
-	pinTimestamp   = regexp.MustCompile(`(?i)\b(?:current_)?localtimestamp\b(?:\s*\(\s*\))?`)
-	pinDate        = regexp.MustCompile(`(?i)\b(?:today\s*\(\s*\)|current_date\b(?:\s*\(\s*\))?)`)
-	pinTime        = regexp.MustCompile(`(?i)\b(?:current_time|(?:current_)?localtime)\b(?:\s*\(\s*\))?`)
+	pinTimestampTZ = regexp.MustCompile(`(?i)\b(?:now|get_current_timestamp|transaction_timestamp|current_timestamp)\s*\(\s*\)`)
+	pinTimestamp   = regexp.MustCompile(`(?i)\b(?:current_)?localtimestamp\s*\(\s*\)`)
+	pinDate        = regexp.MustCompile(`(?i)\b(?:today|current_date)\s*\(\s*\)`)
+	pinTime        = regexp.MustCompile(`(?i)\b(?:current_time|(?:current_)?localtime)\s*\(\s*\)`)
 	// Functions whose value no later evaluation can reproduce.
 	volatileFunction = regexp.MustCompile(`(?i)\b(random|uuid|uuidv4|uuidv7|gen_random_uuid|setseed|nextval|currval)\s*\(`)
 )
@@ -162,11 +168,10 @@ func pinDeleteTime(where string, now time.Time) (string, error) {
 	if m := volatileFunction.FindStringSubmatch(masked); m != nil {
 		return "", fmt.Errorf("WHERE clause may not use %s() while stream takeover is on: a DELETE is applied again to rows replayed after a failover, and must match the same rows", strings.ToLower(m[1]))
 	}
-	now = now.UTC()
-	out := pinTimestampTZ.ReplaceAllLiteralString(masked, "TIMESTAMPTZ '"+now.Format("2006-01-02 15:04:05.999999")+"+00'")
-	out = pinTimestamp.ReplaceAllLiteralString(out, "TIMESTAMP '"+now.Format("2006-01-02 15:04:05.999999")+"'")
-	out = pinDate.ReplaceAllLiteralString(out, "DATE '"+now.Format("2006-01-02")+"'")
-	out = pinTime.ReplaceAllLiteralString(out, "TIME '"+now.Format("15:04:05.999999")+"'")
+	out := pinCalls(masked, pinTimestampTZ, pinnedTimeLiteral(keywordTimestampTZ, now))
+	out = pinCalls(out, pinTimestamp, pinnedTimeLiteral(keywordTimestamp, now))
+	out = pinCalls(out, pinDate, pinnedTimeLiteral(keywordDate, now))
+	out = pinCalls(out, pinTime, pinnedTimeLiteral(keywordTime, now))
 	if out == masked {
 		return where, nil
 	}
@@ -177,11 +182,33 @@ func pinDeleteTime(where string, now time.Time) (string, error) {
 	return sqlutil.UnmaskStringLiterals(out, masks), nil
 }
 
+// pinCalls replaces re's matches in masked with lit, except a qualified one
+// (x.now(), a method call on x): that is not the time function.
+func pinCalls(masked string, re *regexp.Regexp, lit string) string {
+	locs := re.FindAllStringIndex(masked, -1)
+	if len(locs) == 0 {
+		return masked
+	}
+	var b strings.Builder
+	last := 0
+	for _, l := range locs {
+		if precededByDot(masked, l[0]) {
+			continue
+		}
+		b.WriteString(masked[last:l[0]])
+		b.WriteString(lit)
+		last = l[1]
+	}
+	b.WriteString(masked[last:])
+	return b.String()
+}
+
 // RewriteForRecords applies DELETE records to a pending local file (the
 // outbox's cluster.DeleteRewriter): the rows any of wheres matches are
 // removed, exactly as the DELETE removes them from the files it rewrites.
 // A WHERE the file cannot bind (a column it lacks) matches nothing in it, as
-// a DELETE skips such a file.
+// a DELETE skips such a file; a time keyword the DELETE decided is a column
+// never fails to bind (bindKeywordColumns), so it never takes that skip.
 func (h *DeleteHandler) RewriteForRecords(ctx context.Context, relativePath string, wheres []string) (cluster.DeleteRewriteResult, error) {
 	if !h.rewriteMu.TryLock() {
 		return cluster.DeleteRewriteResult{}, cluster.ErrDeleteRewriteBusy
@@ -217,7 +244,12 @@ func (h *DeleteHandler) RewriteForRecords(ctx context.Context, relativePath stri
 				Msg("DELETE record refused by WHERE validation; not applied, so its rows remain in this file; issue the DELETE again")
 			continue
 		}
-		w = canonicalWhere
+		// A keyword column the DELETE decided the measurement has, and this
+		// file lacks, is NULL here (delete_time_keywords.go): never a
+		// Binder Error, so never the skip below.
+		if w, err = bindKeywordColumns(ctx, h.db.DB(), source, canonicalWhere); err != nil {
+			return cluster.DeleteRewriteResult{}, fmt.Errorf("apply a DELETE record: %w", err)
+		}
 		var n int64
 		err = h.db.DB().QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE %s`, source, w)).Scan(&n)
 		var de *duckdb.Error

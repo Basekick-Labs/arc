@@ -69,7 +69,7 @@ func TestTransformReadsTheRequestPin(t *testing.T) {
 	for _, c := range []struct{ sql, headerDB string }{
 		{"SELECT time, v FROM cpu WHERE time > now() - INTERVAL 1 HOUR", "db"},
 		{"SELECT time, v FROM db.cpu WHERE time > now() - INTERVAL '1 hour'", ""},
-		{"SELECT time, v FROM cpu WHERE time > current_timestamp - INTERVAL '1 HOURS'", "db"},
+		{"SELECT time, v FROM cpu WHERE time > now() - INTERVAL '1 HOURS'", "db"},
 	} {
 		h := newPinTestHandler(t)
 		h.pruner.SetClock(func() time.Time { return pin.Add(time.Second) })
@@ -80,6 +80,13 @@ func TestTransformReadsTheRequestPin(t *testing.T) {
 		if !hourIn(got, "09") || hourIn(got, "08") {
 			t.Errorf("%s: the list must start at hour 09:\n%s", c.sql, got)
 		}
+	} // A bare current_timestamp may name a column (pr-ct): without a complete
+	// schema anchor lacking it, it prunes nothing.
+	h := newPinTestHandler(t)
+	h.pruner.SetClock(func() time.Time { return pin.Add(time.Second) })
+	ct := "SELECT time, v FROM cpu WHERE time > current_timestamp - INTERVAL '1 HOURS'"
+	if got, _, _ := pinnedTransform(t, h, pin, ct, "db"); hourIn(got, "09") || !strings.Contains(got, "/**/") {
+		t.Errorf("%s: pruned without a schema anchor:\n%s", ct, got)
 	}
 }
 

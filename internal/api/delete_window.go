@@ -200,7 +200,9 @@ func isBinderErr(err error) bool {
 // file (#1363) and a DELETE record (delete_records.go) that cannot bind do:
 // otherwise every DELETE naming a newer column would fail on the older
 // files. The one predicate that reads differently is one a NULL matches
-// (col IS NULL), on a column no file in the time range has.
+// (col IS NULL), on a column no file in the time range has. A time keyword a
+// DELETE decided is a column is not such a case: the count gives the files
+// without it the column as NULL first (bindKeywordColumns), so it binds.
 //
 // Any other failure of a file goes to fail; a non-nil return stops the
 // count. When a count with the donor fails, the donor is counted alone first,
