@@ -12,8 +12,11 @@ import (
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/memory"
 
 	"github.com/basekick-labs/arc/internal/arcxengine"
+	"github.com/basekick-labs/arc/internal/metrics"
 	"github.com/basekick-labs/arc/internal/storage"
 )
 
@@ -170,6 +173,87 @@ func TestBucketMultiTagEndToEnd(t *testing.T) {
 	}
 	if members < 2 {
 		t.Errorf("%d unordered LIMIT shapes reached the membership check", members)
+	}
+}
+
+// verifyTopNTieFull with a bucket and three tags: a float last ORDER BY key whose
+// near-tie the strict pass cannot settle is checked against DuckDB's whole ordered
+// result, every key in its rows. A healthy run seldom reaches it (the engines must
+// round a near-tie apart), so it is driven directly: the engine's own window is
+// consistent, and the same window with the second tag's values reversed (rows
+// naming other groups) is not.
+func TestBucketMultiTagFullTieVerification(t *testing.T) {
+	f := newMTFixture(t)
+	ctx := context.Background()
+	q := `SELECT ` + mtB + `, "host", "region", "zone", avg("usage_idle") AS "mean" FROM "cpu" WHERE ` + gfQW + ` GROUP BY 1, 2, 3, 4 ORDER BY "mean" DESC LIMIT 6`
+	d, deps, rec := f.run(t, q)
+	defer rec.Release()
+	keyCols := []int{0, 1, 2, 3}
+	got, err := deps.verifyTopNTieFull(ctx, d, rec, keyCols, "tiediff:x")
+	if err != nil || got != "tiediff:x (consistent with DuckDB's full result)" {
+		t.Fatalf("the engine's window: got (%q, %v)", got, err)
+	}
+	region, ok := rec.Column(2).(*array.String)
+	if !ok {
+		t.Fatalf("region is %T", rec.Column(2))
+	}
+	sb := array.NewStringBuilder(memory.DefaultAllocator)
+	n := region.Len()
+	for i := range n {
+		if j := n - 1 - i; region.IsNull(j) {
+			sb.AppendNull()
+		} else {
+			sb.Append(region.Value(j))
+		}
+	}
+	cols := append([]arrow.Array{}, rec.Columns()...)
+	cols[2] = sb.NewArray()
+	defer cols[2].Release()
+	bad := array.NewRecord(rec.Schema(), cols, rec.NumRows())
+	defer bad.Release()
+	got, err = deps.verifyTopNTieFull(ctx, d, bad, keyCols, "tiediff:x")
+	if err != nil || got == "" || strings.HasPrefix(got, "tiediff:") || strings.HasPrefix(got, skipPrefix) {
+		t.Fatalf("a window naming other groups must not verify: got (%q, %v)", got, err)
+	}
+}
+
+// The census counts every mt-1 shape eligible (RAW01 was the group_by
+// representative's own shape before mt-1).
+func TestBucketMultiTagCensusEligible(t *testing.T) {
+	for _, q := range mtRouted {
+		if got, _ := CensusClassifyAt(q, "prod", gfPin); got != "eligible" {
+			t.Errorf("%s: census %q", q, got)
+		}
+	}
+}
+
+// A float aggregate as a NON-final ORDER BY key routes (the router cannot see
+// types) and the engine declines it: in serve mode a counted decline and DuckDB
+// answers, never an error. Pre-existing: a tag-only and a one-tag bucket query
+// decline alike.
+func TestBucketMultiTagNonFinalFloatOrderDeclines(t *testing.T) {
+	f := newMTFixture(t)
+	for _, q := range []string{
+		`SELECT ` + mtB + `, "host", "region", max("usage_idle") AS "max" FROM "cpu" WHERE ` + gfQW + ` GROUP BY 1, 2, 3 ORDER BY "max" DESC, 1 LIMIT 4`,
+		`SELECT ` + mtB + `, "host", max("usage_idle") AS "max" FROM "cpu" WHERE ` + gfQW + ` GROUP BY 1, 2 ORDER BY "max" DESC, 1 LIMIT 4`,
+		`SELECT "host", "region", max("usage_idle") AS "max" FROM "cpu" WHERE ` + gfQW + ` GROUP BY 1, 2 ORDER BY "max" DESC, 1 LIMIT 4`,
+	} {
+		deps := f.deps
+		deps.Mode = ModeServe
+		rec := &outcomeRecorder{}
+		deps.Metrics = rec
+		deps.ConvertedSQL = f.converted(t, q)
+		d := Decide(q, "prod", deps)
+		if !d.Eligible {
+			t.Fatalf("not routed: %s", q)
+		}
+		reader, served := RunArrow(context.Background(), d, deps, ModeServe)
+		if served || reader != nil {
+			t.Fatalf("served: %s", q)
+		}
+		if len(rec.outcomes) != 1 || rec.outcomes[0] != metrics.ServeDeclined {
+			t.Errorf("%s: outcomes %v, want one decline", q, rec.outcomes)
+		}
 	}
 }
 

@@ -71,7 +71,8 @@ As soon as a Grafana panel groups by two tags, the visual query builder writes `
 - **Still on DuckDB:**
   - a fifth tag;
   - a fifth `ORDER BY` key;
-  - a time bucket beside a renamed or computed key (`"host" AS "h"`, a `CASE`).
+  - a time bucket beside a renamed or computed key (`"host" AS "h"`, a `CASE`);
+  - ordering by a floating-point aggregate and then by another key (`ORDER BY "max" DESC, 1`). arcx declines this, as it does for every grouped query, and DuckDB answers; `arcx_serve` counts it as `declined`, not `error`.
 - **Row order within a bucket:** under `ORDER BY 1`, arcx returns one bucket's rows sorted by the tags in select order, ascending, `NULL`s last. DuckDB leaves their order unspecified, and Grafana's series do not depend on it. Shadow mode compares each bucket's rows as a set. When a `LIMIT` cuts inside a bucket, it re-runs DuckDB with arcx's tie order and requires the same rows.
 - **Floating-point results:** `sum`, `avg` and `stddev` may differ from DuckDB in the last bits, as on every arcx grouped query. Counts, integer sums, `min`, `max` and the row order are exact.
 - **Memory:** a bucket times several tags makes many more groups than a bucket alone. arcx's grouping memory estimate runs low on very large results: in the engine's measurements, 2.3 million groups used at least three times the memory it counted. Arc has no process-wide limit on engine memory, so size the host for its largest panels.
