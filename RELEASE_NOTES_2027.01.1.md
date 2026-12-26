@@ -57,6 +57,8 @@ Some rarer types (nested types, durations, intervals, naive non-microsecond time
 
 ## New: the router sends hand-written Grafana panels to arcx ([#ARC_PR](https://github.com/Basekick-Labs/arc/pull/ARC_PR))
 
+## New: the router sends hand-written Grafana panels to arcx ([#2131](https://github.com/Basekick-Labs/arc/pull/2131))
+
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
 
 grafana-arc-datasource (since v1.4.0) expands `$__timeFilter(time)` to `(time) >= '<from>' AND (time) < '<to>'`. The router declined a parenthesized column in a comparison, so every hand-written (code-mode) Grafana panel ran on DuckDB, even when the same query with a bare `time` went to arcx (arcX rt-1g).
