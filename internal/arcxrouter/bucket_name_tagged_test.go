@@ -84,8 +84,7 @@ func TestBucketNameEndToEnd(t *testing.T) {
 			continue
 		}
 		r, refused := deps.serveQuery(d, plan, "bn-1b test")
-		ok := r != nil && refused == nil
-		if !ok {
+		if r == nil || refused != nil {
 			continue // a column this fixture lacks (ts): DuckDB answers
 		}
 		served++

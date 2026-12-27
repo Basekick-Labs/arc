@@ -11,6 +11,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -134,8 +135,16 @@ func newCF1Env(t *testing.T, mode Mode, files ...cf1Hour) *cf1Env {
 
 func twoDigits(n int) string { return string([]byte{byte('0' + n/10), byte('0' + n%10)}) }
 
-// writeGoodCF1File writes a clean file holding every fixture's columns (a, b, c, id,
-// g, s), so a union with any fixture is name-compatible. 3000 rows.
+// goodCF1SQL writes a clean file holding every fixture's columns (a, b, c, id, g, s),
+// so a union with any fixture is name-compatible, in 64 row groups. The row groups
+// are what makes "rows, then the refusal" deterministic: the engine's unordered scan
+// hands row-group items, in plan order, to at most 16 workers, so with the bomb in a
+// later partition its item is claimed only after dozens of good ones, and the first
+// batch the reader sees is always good. (With one good row group the two items race,
+// and the bomb's header check usually wins: the first-batch case.)
+const goodCF1SQL = `COPY (SELECT r::BIGINT AS a, (r %% 7)::BIGINT AS b, (r %% 11)::BIGINT AS c, r::BIGINT AS id,
+	'g' || (r %% 3) AS g, 'v' || (r %% 5) AS s FROM range(131072) t(r)) TO '%s' (FORMAT parquet, ROW_GROUP_SIZE 2048)`
+
 func writeGoodCF1File(t *testing.T, p string) {
 	t.Helper()
 	db, err := sql.Open("duckdb", "")
@@ -143,9 +152,12 @@ func writeGoodCF1File(t *testing.T, p string) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(`COPY (SELECT r::BIGINT AS a, (r % 7)::BIGINT AS b, (r % 11)::BIGINT AS c, r::BIGINT AS id,
-		'g' || (r % 3) AS g, 'v' || (r % 5) AS s FROM range(3000) t(r)) TO '` + p + `' (FORMAT parquet)`); err != nil {
+	if _, err := db.Exec(fmt.Sprintf(goodCF1SQL, p)); err != nil {
 		t.Fatal(err)
+	}
+	var groups int
+	if err := db.QueryRow(fmt.Sprintf("SELECT count(DISTINCT row_group_id) FROM parquet_metadata('%s')", p)).Scan(&groups); err != nil || groups < 48 {
+		t.Fatalf("the good file has %d row groups (%v); the mid-stream tests need dozens", groups, err)
 	}
 }
 

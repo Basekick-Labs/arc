@@ -43,8 +43,11 @@ func (e *fieldSchemaEnv) placeCF1(t *testing.T, hour, name string) string {
 	}
 	p := filepath.Join(dir, name+".parquet")
 	if name == "good" {
+		// 64 row groups, so the bomb in a later partition is decoded only after
+		// dozens of good items: rows reach the client before the refusal (see the
+		// router's goodCF1SQL).
 		if _, err := e.duck.DB().Exec(`COPY (SELECT r::BIGINT AS a, (r % 7)::BIGINT AS b, (r % 11)::BIGINT AS c,
-			r::BIGINT AS id, 'g' || (r % 3) AS g FROM range(3000) t(r)) TO '` + p + `' (FORMAT parquet)`); err != nil {
+			r::BIGINT AS id, 'g' || (r % 3) AS g FROM range(131072) t(r)) TO '` + p + `' (FORMAT parquet, ROW_GROUP_SIZE 2048)`); err != nil {
 			t.Fatal(err)
 		}
 		return p
