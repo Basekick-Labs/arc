@@ -216,7 +216,7 @@ func TestArcxServedColumnNamesMatchArcsDuckDBPathCorpusWide(t *testing.T) {
 			t.Fatal(err)
 		}
 		qctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		reader, ok := arcxrouter.RunArrow(qctx, d, deps, arcxrouter.ModeServe)
+		reader, _, ok := arcxrouter.RunArrow(qctx, d, deps, arcxrouter.ModeServe)
 		if !ok || reader == nil {
 			cancel()
 			counts["engine declined"]++

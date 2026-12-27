@@ -247,7 +247,7 @@ func TestBucketMultiTagNonFinalFloatOrderDeclines(t *testing.T) {
 		if !d.Eligible {
 			t.Fatalf("not routed: %s", q)
 		}
-		reader, served := RunArrow(context.Background(), d, deps, ModeServe)
+		reader, _, served := RunArrow(context.Background(), d, deps, ModeServe)
 		if served || reader != nil {
 			t.Fatalf("served: %s", q)
 		}
@@ -300,7 +300,7 @@ func TestBucketMultiTagRAW01ArrowServe(t *testing.T) {
 	if !d.Eligible {
 		t.Fatal("RAW01 not routed")
 	}
-	reader, served := RunArrow(ctx, d, deps, ModeServe)
+	reader, _, served := RunArrow(ctx, d, deps, ModeServe)
 	if !served || reader == nil {
 		t.Fatalf("RAW01 not served (outcomes %v)", rec.outcomes)
 	}

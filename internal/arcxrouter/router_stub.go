@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/basekick-labs/arc/internal/arcxengine"
 	"github.com/gofiber/fiber/v2"
 )
 
@@ -33,11 +34,11 @@ func Decide(sql, headerDB string, h Handler) Decision { return Decision{} }
 // The signature MUST track the tagged build's exactly. It had drifted (missing
 // `start`) and compiled only because nothing in the untagged build calls it — so the
 // break would have surfaced whenever someone first wired the stub, far from the cause.
-func Run(c *fiber.Ctx, d Decision, h Handler, mode Mode, start time.Time) (handled bool) {
-	return false
+func Run(c *fiber.Ctx, d Decision, h Handler, mode Mode, start time.Time) (handled bool, refusal *arcxengine.ErrCorrupt) {
+	return false, nil
 }
 
 // RunArrow never serves in the stub build. Was missing entirely; same drift risk as Run.
-func RunArrow(ctx context.Context, d Decision, h Handler, mode Mode) (reader array.RecordReader, served bool) {
-	return nil, false
+func RunArrow(ctx context.Context, d Decision, h Handler, mode Mode) (reader array.RecordReader, refusal *arcxengine.ErrCorrupt, served bool) {
+	return nil, nil, false
 }

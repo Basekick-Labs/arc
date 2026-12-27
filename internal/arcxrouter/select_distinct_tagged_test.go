@@ -328,7 +328,7 @@ func TestSelectDistinctRAW08ArrowServe(t *testing.T) {
 	if !d.Eligible {
 		t.Fatal("RAW08 not routed")
 	}
-	reader, served := RunArrow(ctx, d, deps, ModeServe)
+	reader, _, served := RunArrow(ctx, d, deps, ModeServe)
 	if !served || reader == nil {
 		t.Fatalf("RAW08 not served (outcomes %v)", rec.outcomes)
 	}
@@ -373,7 +373,7 @@ func TestSelectDistinctTypedKeyDeclines(t *testing.T) {
 		if !d.Eligible {
 			t.Fatalf("not routed: %s", q)
 		}
-		reader, served := RunArrow(context.Background(), d, deps, ModeServe)
+		reader, _, served := RunArrow(context.Background(), d, deps, ModeServe)
 		if served || reader != nil {
 			t.Fatalf("served: %s", q)
 		}
@@ -477,7 +477,7 @@ func TestKeysOnlyKeyTypes(t *testing.T) {
 			if !d.Eligible {
 				t.Fatalf("%s: not routed", q)
 			}
-			reader, served := RunArrow(ctx, d, dd, ModeServe)
+			reader, _, served := RunArrow(ctx, d, dd, ModeServe)
 			if served != c.serves {
 				t.Errorf("%s (%s): served=%v, want %v (outcomes %v)", q, c.ty, served, c.serves, rec.outcomes)
 			}

@@ -256,7 +256,7 @@ func TestQuotedRAW00ArrowServe(t *testing.T) {
 	if !d.Eligible {
 		t.Fatalf("not routed: %s", q)
 	}
-	reader, served := RunArrow(ctx, d, deps, ModeServe)
+	reader, _, served := RunArrow(ctx, d, deps, ModeServe)
 	if !served || reader == nil {
 		t.Fatalf("not served: %s", q)
 	}
@@ -301,7 +301,7 @@ func TestQuotedCaseDrift(t *testing.T) {
 		if !d.Eligible {
 			t.Fatalf("not routed: %s", q)
 		}
-		if r, served := RunArrow(ctx, d, deps, ModeServe); served || r != nil {
+		if r, _, served := RunArrow(ctx, d, deps, ModeServe); served || r != nil {
 			if r != nil {
 				r.Release()
 			}

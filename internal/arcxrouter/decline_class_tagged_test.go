@@ -113,13 +113,13 @@ func TestEngineDeclineClassEndToEnd(t *testing.T) {
 			if !d.Eligible {
 				t.Fatalf("not routed: %s", c.q)
 			}
-			if r, served := RunArrow(context.Background(), d, deps, ModeServe); served || r != nil {
+			if r, _, served := RunArrow(context.Background(), d, deps, ModeServe); served || r != nil {
 				t.Fatalf("served; the engine must decline %s", c.q)
 			}
 			// Also the JSON entry (Run): the same serveQuery, its own call.
 			fc := app.AcquireCtx(&fasthttp.RequestCtx{})
 			defer app.ReleaseCtx(fc)
-			if Run(fc, d, deps, ModeServe, time.Now()) {
+			if handled, refusal := Run(fc, d, deps, ModeServe, time.Now()); handled || refusal != nil {
 				t.Fatalf("Run served; the engine must decline %s", c.q)
 			}
 			want := metrics.DeclineModeServe + "/" + c.class

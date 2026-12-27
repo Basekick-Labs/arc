@@ -111,7 +111,8 @@ func TestFooterOrderByBucketIsSentAndServedFromFooters(t *testing.T) {
 		var rec interface{ Release() }
 		var diff string
 		log := engineStderr(t, func() {
-			r, ok := deps.serveQuery(d, plan, "bn-1b test")
+			r, refused := deps.serveQuery(d, plan, "bn-1b test")
+			ok := r != nil && refused == nil
 			if !ok {
 				t.Errorf("%s: not served", c.q)
 				return

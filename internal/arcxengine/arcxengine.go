@@ -9,7 +9,8 @@
 //     released). Go must NOT free those buffers directly.
 //   - error strings are arcx-owned; freed via C.arcx_string_free.
 //   - the status code — not string parsing — tells us "fall back to DuckDB"
-//     (StatusUnsupported) vs "real failure" (StatusError).
+//     (StatusUnsupported) vs "real failure" (StatusError) vs "refused a file it
+//     proved bad, never hand it to DuckDB" (StatusCorrupt, cf-1; statusError).
 //
 // Build: requires cgo and a statically linked libarcx.a (the Makefile builds it
 // via cargo). Guarded by the `arcx_engine` build tag so a build without the Rust
@@ -35,11 +36,22 @@ import "C"
 
 import (
 	"fmt"
+	"runtime"
 	"unsafe"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/cdata"
+)
+
+// The statuses statusError switches on are the header's: each line fails to compile
+// (a constant index out of range) if arcx.h renumbers one, and the build fails
+// outright against a header from before cf-1, which has no ARCX_CORRUPT.
+var (
+	_ = [1]struct{}{}[C.ARCX_OK-StatusOK]
+	_ = [1]struct{}{}[C.ARCX_UNSUPPORTED-StatusUnsupported]
+	_ = [1]struct{}{}[C.ARCX_ERROR-StatusError]
+	_ = [1]struct{}{}[C.ARCX_CORRUPT-StatusCorrupt]
 )
 
 // Available reports whether this build was compiled with the arcx engine linked
@@ -76,7 +88,8 @@ func (e ErrUnsupported) Class() string { return declineClass(e.msg) }
 // Query runs sql through the arcx engine. On success it returns a single
 // arrow.Record (Phase 0/1 results are one batch); the caller owns it and must
 // Release() it. A declined shape returns ErrUnsupported (fall back to DuckDB); a
-// real failure returns a plain error.
+// refused file returns *ErrCorrupt (an error, never a fallback); a real failure
+// returns a plain error.
 func Query(sql string, ctx Context) (arrow.Record, error) {
 	cSQL := C.CString(sql)
 	defer C.free(unsafe.Pointer(cSQL))
@@ -92,16 +105,12 @@ func Query(sql string, ctx Context) (arrow.Record, error) {
 
 	status := C.arcx_query(cSQL, cctx, &cSchema, &cArray, &cErr)
 
-	switch status {
-	case C.ARCX_OK:
+	if status == C.ARCX_OK {
 		return importRecord(&cSchema, &cArray)
-	case C.ARCX_UNSUPPORTED:
-		// No Arrow output produced. *out_err is the decline reason, or NULL from an
-		// engine before ur-1; takeErr frees the one and reads the other as "".
-		return nil, ErrUnsupported{msg: takeErr(cErr)}
-	default: // C.ARCX_ERROR
-		return nil, fmt.Errorf("arcx: %s", takeErr(cErr))
 	}
+	// No Arrow output produced. *out_err is the decline reason (NULL from an engine
+	// before ur-1), the error, or the refusal; takeErr frees it and reads NULL as "".
+	return nil, statusError(int(status), takeErr(cErr))
 }
 
 // QueryStream runs sql through arcx and returns the result as a streaming
@@ -113,10 +122,15 @@ func Query(sql string, ctx Context) (arrow.Record, error) {
 // process-fatal use-after-free across the in-process FFI boundary. The single-batch Query
 // concats to one array (a serial tail on big results); this streams to skip that.
 //
-// Status handling mirrors Query EXACTLY: Unsupported → ErrUnsupported (fall back to
-// DuckDB); Error → plain error (alarm). The stream is imported ONLY on ARCX_OK — the
-// engine leaves out_stream untouched on decline/error (arcx.h), so we never import or set
-// up a finalizer on those paths.
+// Status handling mirrors Query EXACTLY (statusError): Unsupported → ErrUnsupported
+// (fall back to DuckDB); Corrupt → *ErrCorrupt (an error, never a fallback); Error or
+// an unknown status → plain error (alarm). The stream is imported ONLY on ARCX_OK — the
+// engine leaves out_stream untouched otherwise (arcx.h), so we never import or set up a
+// finalizer on those paths.
+//
+// cf-1: the returned reader converts the engine's mid-stream refusal carrier into
+// *ErrCorrupt from Err (refusalReader), and the first batch is read here, so a refusal
+// there returns as an error from this call, before the caller writes a byte.
 func QueryStream(sql string, ctx Context) (array.RecordReader, error) {
 	cSQL := C.CString(sql)
 	defer C.free(unsafe.Pointer(cSQL))
@@ -156,11 +170,17 @@ func QueryStream(sql string, ctx Context) (array.RecordReader, error) {
 			return nil, fmt.Errorf(
 				"arcx: imported stream reader is %T, not array.RecordReader", reader)
 		}
-		return rr, nil
-	case C.ARCX_UNSUPPORTED:
-		return nil, ErrUnsupported{msg: takeErr(cErr)}
-	default: // C.ARCX_ERROR
-		return nil, fmt.Errorf("arcx: %s", takeErr(cErr))
+		checked, err := checkFirstBatch(rr)
+		if err != nil {
+			// Refused on the first batch: drop the engine stream now (Release stops
+			// its workers), and keep the reader reachable until it has.
+			rr.Release()
+			runtime.KeepAlive(rr)
+			return nil, err
+		}
+		return checked, nil
+	default:
+		return nil, statusError(int(status), takeErr(cErr))
 	}
 }
 

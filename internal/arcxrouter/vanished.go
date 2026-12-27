@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/basekick-labs/arc/internal/arcxengine"
 )
 
 // VanishedMessage is what a client is told when a file arcx was reading was
@@ -86,15 +87,18 @@ type vanishCheckReader struct {
 	basePath   string
 	entries    []string
 	onVanished func(path string, cause error)
+	onRefused  func(refusal *arcxengine.ErrCorrupt)
 
 	once sync.Once
 	err  error
 }
 
 // wrapVanishCheck wraps an engine reader for the plan it was built from.
-// onVanished, if set, is called once when the evidence is found.
-func wrapVanishCheck(r array.RecordReader, basePath string, entries []string, onVanished func(path string, cause error)) array.RecordReader {
-	return &vanishCheckReader{RecordReader: r, basePath: basePath, entries: entries, onVanished: onVanished}
+// onVanished, if set, is called once when the evidence is found. onRefused, if
+// set, is called once when the stream's error is an engine refusal (cf-1), which
+// is never classified as a removed file; the error is returned unchanged.
+func wrapVanishCheck(r array.RecordReader, basePath string, entries []string, onVanished func(path string, cause error), onRefused func(*arcxengine.ErrCorrupt)) array.RecordReader {
+	return &vanishCheckReader{RecordReader: r, basePath: basePath, entries: entries, onVanished: onVanished, onRefused: onRefused}
 }
 
 // Err returns nil without touching the file system when the stream had no
@@ -107,7 +111,13 @@ func (r *vanishCheckReader) Err() error {
 	}
 	r.once.Do(func() {
 		r.err = inner
-		if p, ok := vanishedPlanFile(inner, r.basePath, r.entries); ok {
+		// A refusal first, never searched for removed paths (its text holds content
+		// read from the file; serveQuery has the same order and the reason).
+		if refusal, ok := arcxengine.AsCorrupt(inner); ok {
+			if r.onRefused != nil {
+				r.onRefused(refusal)
+			}
+		} else if p, ok := vanishedPlanFile(inner, r.basePath, r.entries); ok {
 			if r.onVanished != nil {
 				r.onVanished(p, inner)
 			}

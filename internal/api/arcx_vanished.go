@@ -39,6 +39,8 @@ func vanishedEnginePath(err error) (string, bool) {
 //     vanishedPartitionMessage, what DuckDB answers when a file it planned
 //     is gone at execution (#1356). A retry plans from a fresh listing.
 //   - The query deadline: 504, as DuckDB's msgpack drain answers.
+//   - A file the engine refused mid-drain (cf-1): 500 with the refusal's client
+//     line only (its detail names the file; the router logged it).
 //   - Anything else: 500 with the error, as before.
 //
 // Every branch counts a query error and gives the registry its disposition.
@@ -61,6 +63,17 @@ func (h *QueryHandler) respondArcxMsgPackDrainError(c *fiber.Ctx, derr error, ti
 		}
 		h.logger.Warn().Err(derr).Msg("arcx serve: msgpack drain hit the query deadline; 504")
 		return respondError(c, fiber.StatusGatewayTimeout, "Query timed out", timestamp, start)
+	}
+	if refusal, ok := arcxRefusalOf(derr); ok {
+		// cf-1: the engine refused a file after the first batch. The 500 a
+		// msgpack drain error always gets, with the refusal's client line, never
+		// its detail. The router logged the file and counted stream_refused.
+		text := arcxRefusalClientText(h.logger, refusal)
+		if onFail != nil {
+			onFail(text)
+		}
+		h.logger.Warn().Err(derr).Msg("arcx serve: msgpack drain hit a refused file before headers; 500")
+		return respondError(c, arcxRefusalStatus, text, timestamp, start)
 	}
 	if onFail != nil {
 		onFail(derr.Error())

@@ -63,6 +63,10 @@ import "sync/atomic"
 //	                answer there; kept apart from both `error` (the alarm) and
 //	                `oracle_error` (DuckDB failed on its own), so neither loses its
 //	                meaning
+//	error_corrupt — cf-1: the shadow engine run REFUSED a file (corrupt, or over a
+//	                decode limit). In serve mode that query would FAIL instead of
+//	                being answered by DuckDB. DuckDB still answered the user here
+//	                (the shadow contract); it is not re-run to compare error classes
 var arcxShadowOutcomes = [...]string{
 	"match",
 	"mismatch",
@@ -77,6 +81,7 @@ var arcxShadowOutcomes = [...]string{
 	"skipped_cap",
 	"skipped_host",
 	"error_agree",
+	"error_corrupt",
 }
 
 // Exported label constants. The call sites live in a file behind the
@@ -97,6 +102,8 @@ const (
 	ShadowSkippedCap  = "skipped_cap"
 	ShadowSkippedHost = "skipped_host"
 	ShadowErrorAgree  = "error_agree"
+	// cf-1.
+	ShadowErrorCorrupt = "error_corrupt"
 )
 
 var (
