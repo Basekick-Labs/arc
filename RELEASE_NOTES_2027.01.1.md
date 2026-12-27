@@ -86,7 +86,7 @@ Strictness checks that cannot prove the bytes are bad are not refusals. They sta
 **Finding the file.** Arc logs every refusal at error level, with the full path, row group, column and page in the `detail` field:
 - `arcx serve: engine REFUSED a file (corrupt or over a decode limit); the query fails, NOT handed to DuckDB …`.
 - Mid-stream, the engine passes only the file's base name; Arc resolves it against the query's file list and logs the result in `files`.
-- The engine also writes its own `arcx refusal:` line to stderr.
+- For a refusal inside a streamed scan, the engine also writes its own `arcx refusal:` line, with the full detail, to its stderr.
 
 **The remedy:** find the file from the log, then delete it, or re-ingest its data and rewrite it. To keep queries answering while you do, set `ARC_ROUTER=shadow` (DuckDB answers every query again, with the costs described above) and restart.
 
