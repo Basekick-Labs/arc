@@ -106,6 +106,8 @@ Strictness checks that cannot prove the bytes are bad are not refusals. They sta
 
 **Plain engine errors are unchanged.** An engine status Arc does not know, and an error whose text merely looks like a refusal, also stay plain errors: they fall back to DuckDB and count in `arcx_serve.error`, as before. A planned file that was removed before arcx read it still falls back too (`arcx_serve.file_removed`), even if the engine refused it: DuckDB lists the files again and no longer sees it.
 
+**Building Arc with the arcx engine** (`-tags=duckdb_arrow,arcx_engine`) now requires the cf-1 `arcx.h` (arcX a95c798 or later). The build checks Arc's status values against the header at compile time, so it fails against an older header instead of misrouting a refusal. Stock builds do not use the header and are unaffected.
+
 **Not logged at startup:** whether the linked engine supports this. The engine's version string does not change with it, and asking would need a new engine call. An engine from before cf-1 never refuses this way, so with such an engine every arcx error still falls back.
 
 ## Improved (every build): time literals with a UTC offset narrow the partitions a query reads; arcx serves them ([#2137](https://github.com/Basekick-Labs/arc/pull/2137))

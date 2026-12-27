@@ -146,7 +146,7 @@ code changes, and `shadow` is now the remedy that release note names.
 | Change | What the old form guaranteed | Who relied on it | Still true? |
 |---|---|---|---|
 | `serveQuery`'s "on failure … returns ok=false: the caller falls back to DuckDB" widened to a third state | Every engine failure on a serve path ends in DuckDB answering the query | `runServe`, `RunArrow`, both api hooks, `query.go`'s `if h.tryArcxRouter(...) { return nil }` (the hook owning cancel when handled) | **Deliberately not**, for refusals only. The api hooks now treat a refusal as handled: they own and call cancel, give the registry its disposition, and write the response. The compile break forced each caller. |
-| `arcx_serve` header: "every serve-mode engine call lands in exactly ONE bucket" | sum(buckets) = engine calls | Dashboards; `serve_outcome_tagged_test.go` | True for every bucket but `stream_refused`, which is documented as outside the sum: a sub-count of `served`. The task asked that `stream_refused` never be counted as `served`. That would mean counting `served` at the end of the stream instead of at hand-off, and that reorders when `served` is counted on all three async writers. **Tech-lead decision.** |
+| `arcx_serve` header: "every serve-mode engine call lands in exactly ONE bucket" | sum(buckets) = engine calls | Dashboards; `serve_outcome_tagged_test.go` | True for every bucket but `stream_refused`, which is documented as outside the sum: a sub-count of `served`. The task asked that `stream_refused` never be counted as `served`. That would mean counting `served` at the end of the stream instead of at hand-off, and that reorders when `served` is counted on all three async writers. **Tech-lead decision (2026-12-27): accepted as built** — `stream_refused` is a documented subset of `served`, outside the per-call sum. |
 | `served` doc: "an engine failure DURING the stream is served + query_engine_executions{arcx,failure}, never `error`" | A mid-stream engine error is still `served` | Same | Still true. A first-batch refusal moves from "served + failure" to `corrupt`/`limit` (eager), because `checkFirstBatch` now detects it before the hand-off. |
 | `QueryStream` now reads the first batch before returning | QueryStream returned without decoding (lazy scans) | `serveArcxArrowIPCResult`'s "streamCtx ended while the engine ran" check, TTFB, the shadow drain | Semantics unchanged: the first decode moves from the writer goroutine to the handler. A non-refusal first-batch outcome is replayed byte for byte. The removed-file path (#1357) still surfaces from `Err` (tested). |
 | `arcxengine.Query`/`QueryStream` `default: // C.ARCX_ERROR` comment rewritten | Any non-OK, non-UNSUPPORTED status is a plain error | Every caller | Still true, except status 3. Statuses 2, 4 and others stay plain (tested). |
@@ -169,8 +169,20 @@ e23f3deead4e91c04e6cd741edde124c. Arc linked it with
 `CGO_CFLAGS=-I<arcx>/include`. An `-extldflags=-Wl,-t` trace confirmed the scratch
 archive, not the main checkout's, is the one linked.
 
-**Fixtures** (`internal/arcxrouter/testdata/cf1`, force-added; `*.parquet` is
-gitignored):
+**Standing rule: crafted, adversarial or crash-reproducing files never go into the
+public Arc repo, not even on a branch.** They live in the private arcX repo, under
+`tests/fixtures/cf1-arc` (branch `test/cf1-arc-fixtures`, arcX 8f6a1c5, with a
+provenance README). The tagged tests load them from `ARCX_FIXTURES`, or by default
+from `<arc>/../arcx/tests/fixtures/cf1-arc`, the sibling checkout the cgo build
+already assumes. When they are absent the tests SKIP LOUDLY: the skip message names
+the missing path, prints on the `--- SKIP` line of `go test -v`, and is also written to
+stderr. `TestCF1FixturesAbsentSkipLoudly` and `TestArcxCF1FixturesAbsentSkipLoudly` pin
+that skip. Arc CI never builds the `arcx_engine` tag, so it needs none of them.
+
+This branch first committed them under `internal/arcxrouter/testdata/cf1`. The
+branch history was rewritten so that no commit carries them (see the record below).
+
+**Fixtures:**
 - `footer_overlap` (pg-1 overlap): written by the engine's own `cf1_corrupt_class.rs`
   helpers, at 4,000 rows;
 - `page_snappy_1g` (hd-1b dz1, a 1 GiB SNAPPY claim) and `limit_delta_2e45` (hd-1b
@@ -268,14 +280,30 @@ Shadow:
 
 ## Implementation record
 
-- The tech-lead item is open: `stream_refused` is counted outside the `arcx_serve`
-  per-call sum, as a subset of `served`, and not instead of `served`. See the invariant
-  delta.
+- Tech-lead decisions (2026-12-27), all accepted as built:
+  - `stream_refused` is a documented subset of `served`, outside the `arcx_serve`
+    per-call sum (see the invariant delta);
+  - the compile-time tie between Go and `arcx.h`, so a tagged build needs the cf-1
+    header;
+  - the iceberg `TestGateReopenAbortedPromptPassIsRetried` flake is left alone, with
+    real CI as the gate.
+- **History rewrite (fixtures out of the public repo):** the old branch commits
+  `e40fa4a0`..`1c7ac02b` (8 commits on `fcd2697a`) were rewritten with
+  `git filter-branch --index-filter 'git rm -r --cached --ignore-unmatch
+  internal/arcxrouter/testdata/cf1' -- origin/main..HEAD`.
+  - Only `e40fa4a0` added the four files. Every later commit carried them in its tree.
+  - They were public on the branch from the first push (2026-12-26 21:12:21 -06:00)
+    until the force-push.
 - No startup capability log (design 6).
 - **Known cosmetic:** the query registry stores failure text through
-  `SanitizeErrText`, which masks quoted spans. In the two messages with two
-  apostrophes ("the file's … arcx's limits", "the footer's …"), it masks the text
-  between them. The client response goes through `ClientErrText` and is unaffected;
+  `SanitizeErrText`, which masks quoted spans. Three of the refusal messages contain an
+  apostrophe, and the registry shows them masked (measured):
+  - "the file's schema is nested or sized beyond arcx's limits" becomes
+    `the file'...'s limits`;
+  - "the footer's row counts are invalid" and "the footer's schema is malformed" are
+    cut to `the footer'...'`.
+
+  The client response goes through `ClientErrText` and is unaffected;
   `TestRefusalMessagesSurviveTheSanitisers` pins that.
 - **Mutation log note:** the first M5 run's scripted revert failed, so that first M6
   run carried M5. M6 was rerun alone after M5 was reverted by editor. It is killed by

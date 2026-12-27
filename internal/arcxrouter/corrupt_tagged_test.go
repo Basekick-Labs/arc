@@ -74,7 +74,7 @@ func (r *refusalRecorder) ArcxShadowErrorAgree(string)       { r.add(metrics.Sha
 func (r *refusalRecorder) ArcxLatency(string, string, int64) {}
 func (r *refusalRecorder) ArcxDecline(_, mode, class string) { r.add("decline:" + mode + ":" + class) }
 
-// cf1Hour names one partition file: a committed cf-1 fixture, "good" (a clean file
+// cf1Hour names one partition file: a cf-1 fixture from arcX (cf1FixtureDir), "good" (a clean file
 // with the columns of every fixture), or "junk" (not Parquet: a plain engine error).
 type cf1Hour struct {
 	hour int
@@ -109,7 +109,7 @@ func newCF1Env(t *testing.T, mode Mode, files ...cf1Hour) *cf1Env {
 				t.Fatal(err)
 			}
 		default:
-			b, err := os.ReadFile(filepath.Join("testdata", "cf1", f.file+".parquet"))
+			b, err := os.ReadFile(filepath.Join(cf1FixtureDir(t), f.file+".parquet"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -131,6 +131,56 @@ func newCF1Env(t *testing.T, mode Mode, files ...cf1Hour) *cf1Env {
 	}
 	e.deps = deps
 	return e
+}
+
+// cf1FixtureDir is where the cf-1 crafted files live: the PRIVATE arcX repo's
+// tests/fixtures/cf1-arc. Arc is public and must not carry Parquet bombs (the 2^45
+// delta file aborts DuckDB). ARCX_FIXTURES names the directory; otherwise the sibling
+// arcX checkout the cgo build already assumes (arcxengine.go: <arc>/../arcx). Absent,
+// the test SKIPS, loudly, on stderr as well: only the arcx_engine-tagged build runs
+// these tests, and that build already needs the arcX checkout.
+func cf1FixtureDir(t *testing.T) string {
+	t.Helper()
+	dir, missing := cf1FixtureLookup()
+	if missing != "" {
+		msg := "SKIPPED " + t.Name() + ": " + missing
+		fmt.Fprintln(os.Stderr, msg)
+		t.Skip(msg)
+	}
+	return dir
+}
+
+// cf1FixtureLookup returns the fixture directory, or why it is unusable (naming
+// the path looked at).
+func cf1FixtureLookup() (dir, missing string) {
+	dir = os.Getenv("ARCX_FIXTURES")
+	if dir == "" {
+		dir = filepath.Join("..", "..", "..", "arcx", "tests", "fixtures", "cf1-arc")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "limit_delta_2e45.parquet")); err != nil {
+		return dir, fmt.Sprintf("the cf-1 fixtures are not at %s (set ARCX_FIXTURES to arcX's tests/fixtures/cf1-arc): %v", dir, err)
+	}
+	return dir, ""
+}
+
+// The skip is loud: with the fixtures absent, a test that needs them is SKIPPED (not
+// passed, not failed) with a message naming the missing path, which `go test -v`
+// prints on its --- SKIP line (and cf1FixtureDir also writes it to stderr).
+func TestCF1FixturesAbsentSkipLoudly(t *testing.T) {
+	absent := filepath.Join(t.TempDir(), "no-arcx-checkout")
+	t.Setenv("ARCX_FIXTURES", absent)
+	if _, missing := cf1FixtureLookup(); !strings.Contains(missing, absent) {
+		t.Fatalf("the skip reason does not name the missing path: %q", missing)
+	}
+	var skipped, reached bool
+	t.Run("needs fixtures", func(st *testing.T) {
+		defer func() { skipped = st.Skipped() }()
+		cf1FixtureDir(st)
+		reached = true
+	})
+	if !skipped || reached {
+		t.Fatalf("absent fixtures: skipped %v, ran on %v; want a skip", skipped, reached)
+	}
 }
 
 func twoDigits(n int) string { return string([]byte{byte('0' + n/10), byte('0' + n%10)}) }
