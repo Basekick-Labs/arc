@@ -124,6 +124,9 @@ the stub build.
 | serve | eager | file removed before read | Unchanged: fallback, `file_removed` — checked **before** the refusal, so a refused-then-removed file falls back too | Unchanged |
 | serve | mid-stream | file removed | Unchanged: `FileVanishedError` (503 msgpack / truncated JSON / trailer); the refusal hook is not called | Unchanged |
 | serve, Arrow endpoint, `x-arc-decimal: exact` | — | — | Never reaches arcx (`decimalMode == decimalModeExact`), unchanged | Unchanged |
+| stock build (no `arcx_engine` tag) | — | — | `arcx_hook_stub.go` never calls the router; the router stub's `Run`/`RunArrow` return no refusal (`stub_test.go`). Untagged code compiles and is tested: `corrupt.go`, `refusal_reader.go`, `arcx_refusal.go`, the metrics labels (all zero) | — |
+| tagged, handler without DuckDB (`h.db == nil`, #1016) | — | — | Both hooks return before `Decide` (`arcx_hook.go`), unchanged | — |
+| cluster: a node that forwards the query (`QueryForwardDecision`) | — | — | The serving node decides; the forwarding node relays the 500 / truncated body as for any query error | — |
 
 There are no new config keys. `ARC_ROUTER` is unchanged: `serve` is the mode the new
 code changes, and `shadow` is now the remedy that release note names.
@@ -269,3 +272,38 @@ Shadow:
   per-call sum, as a subset of `served`, and not instead of `served`. See the invariant
   delta.
 - No startup capability log (design 6).
+- **Known cosmetic:** the query registry stores failure text through
+  `SanitizeErrText`, which masks quoted spans. In the two messages with two
+  apostrophes ("the file's … arcx's limits", "the footer's …"), it masks the text
+  between them. The client response goes through `ClientErrText` and is unaffected;
+  `TestRefusalMessagesSurviveTheSanitisers` pins that.
+- **Mutation log note:** the first M5 run's scripted revert failed, so that first M6
+  run carried M5. M6 was rerun alone after M5 was reverted by editor. It is killed by
+  `TestRespondArcxRefusal`, `TestRespondArcxMsgPackDrainErrorOnARefusal` and both api
+  e2e tests.
+- **Fix after the first gates:** `vanishChecked`'s refusal closure captured `h`, `d`
+  and `plan`, the plan's SQL included, for the stream's life. It now captures the
+  logger, metrics, shape, base path and entries. Narrowing the capture first dropped
+  `files` from the first-batch log line; `TestCF1ServeRefusalIsTerminal` caught it, and
+  the line now resolves `files` there too.
+
+## Gates (head e4066dc3, macOS arm64, shared machine, every run with `ARC_TELEMETRY_ENABLED=false`)
+
+- `gofmt -l ./internal ./cmd`: empty.
+- `go vet ./...`: clean.
+- `go vet -tags=duckdb_arrow,arcx_engine` on arcxengine, arcxrouter, api, metrics and
+  cmd: clean.
+- `go test -tags=duckdb_arrow -count=1 -timeout 2400s ./...`, run alone: **46 ok, 1
+  FAIL, 8 without tests.** The failure is
+  `internal/iceberg TestGateReopenAbortedPromptPassIsRetried` ("the prompt pass never
+  listed measurements"). It is a timing test, and it failed in both full-suite runs
+  under load. iceberg's only link to this diff is the metrics package, and only through
+  appended labels. Alone it passes: the package `-count=2` passed, and the test
+  `-count=3` passed.
+- `go test -tags=duckdb_arrow,arcx_engine -count=1` on arcxengine, arcxrouter, api and
+  metrics: **4/4 ok** (api 513 s).
+- An earlier full run, with the tagged and untagged api suites run at the same time,
+  failed `TestDeleteRewriteGateUsesTheRealWidthByDefault` in both. The two suites
+  shared `internal/api/.tmp/duckdb_temp_storage_*`, which was the cause. Both api
+  suites passed when rerun one after the other.
+
