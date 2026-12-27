@@ -158,8 +158,114 @@ adds a way to fail.
 
 ## Tests
 
-See the implementation record below.
+**Engine.** Built from arcX main a95c798, the merge of #165; same tree as
+feat/corrupt-class 3928085. The build was
+`cargo build --release --target-dir <scratch>`, giving libarcx.a with md5
+e23f3deead4e91c04e6cd741edde124c. Arc linked it with
+`CGO_LDFLAGS="-L<scratch>/release -L/tmp/arcx-relink-nonce-<ts>"` and
+`CGO_CFLAGS=-I<arcx>/include`. An `-extldflags=-Wl,-t` trace confirmed the scratch
+archive, not the main checkout's, is the one linked.
+
+**Fixtures** (`internal/arcxrouter/testdata/cf1`, force-added; `*.parquet` is
+gitignored):
+- `footer_overlap` (pg-1 overlap): written by the engine's own `cf1_corrupt_class.rs`
+  helpers, at 4,000 rows;
+- `page_snappy_1g` (hd-1b dz1, a 1 GiB SNAPPY claim) and `limit_delta_2e45` (hd-1b
+  dz3): copied from the engine repo;
+- `schema_depth_129` (sd-1, struct depth 129): written by the engine's
+  `common::deep` helpers.
+
+**Untagged** (the default build and CI):
+- `arcxengine/corrupt_test.go`:
+  - status 3 splits at the first newline;
+  - only the status decides: status 2 "page: …", "footer: …", "arcx-corrupt:…" and
+    "limit: …", and statuses 4, 99 and -1, are all plain errors that fall back;
+  - kinds are non-exhaustive (`rows`, a new kind, no kind, empty);
+  - every engine message survives `ClientErrText` unchanged, and `SanitizeErrText`
+    drops the detail;
+  - the carrier needs EIO plus the anchored prefix. It rejects EIO without the
+    prefix, the prefix without EIO, a ComputeError imitation, a `%w`-prefixed carrier
+    and a non-Errno.
+  - `checkFirstBatch`: a refusal on the first batch is returned eagerly; a later
+    refusal comes from `Err` after a single replay of the peeked batch; a clean end,
+    a plain error or an EINVAL lookalike replays unchanged.
+- `api/arcx_refusal_test.go`:
+  - JSON, msgpack and the Arrow endpoint answer 500 with the client line only. No
+    path, file name, column or "row group" appears.
+  - cancel is called, the registry gets the client line, and an arcx failure is
+    counted.
+  - The msgpack drain gives a 500 on a `%w`-wrapped refusal.
+  - The truncation reason is the client line.
+- `metrics`: the label-enumerating tests cover the 4 new labels.
+- `arcxrouter/stub_test.go`: the stub's new signatures never return a refusal.
+
+**Tagged, through the real engine** (`-tags=duckdb_arrow,arcx_engine`):
+- `arcxrouter/corrupt_tagged_test.go`:
+  - `TestCF1ServeRefusalIsTerminal`, 12 cases: footer overlap × (count(*), sum,
+    GROUP BY, top-N, lazy scan); page × (sum, top-N, first-batch scan); delta 2^45 ×
+    (GROUP BY, filtered count, first-batch scan); depth 129 × count(*). For each:
+    - `Run` and `RunArrow` return the refusal with the right kind;
+    - `ServeStream` is never called;
+    - the outcomes are `[corrupt|limit ×2]`;
+    - the spy `OracleDB` gets 0 calls;
+    - an Error log names the full path.
+  - `TestCF1ServeMidStreamRefusal` (page, limit): a good 64-row-group file in hour 10
+    and the bomb in hour 11. Rows arrive first (deterministic: see the test comment),
+    then `Err` is the refusal with the base name. `stream_refused` is counted once
+    across two `Err` reads, and the log's `files` holds the resolved full path.
+    25/25 repeats green.
+  - `TestCF1ShadowSkipsTheDuckDBRerun` (eager footer, eager limit, first batch,
+    mid-stream): `error_corrupt` only, and the spy gets 0 calls.
+  - `TestCF1PlainErrorStillFallsBack`: a junk file gives `error` ×2 in serve, a
+    fallback, and in shadow `error` with exactly 1 DuckDB re-run.
+  - `TestCF1RemovedFileIsCheckedBeforeTheRefusal`: a refusal's path is visible to the
+    removed-file check, and the source order in `serveQuery` is pinned.
+- `api/arcx_corrupt_e2e_tagged_test.go`, through the real handlers in serve mode:
+  - **eager**: footer sum and count(*), page sum, page top-N, page first-batch scan,
+    and depth-129 count(*), each × JSON, msgpack and Arrow. Every response is a 500
+    with the exact client line and no leak. `query_engine_executions{duckdb}` does not
+    move; `corrupt`/`limit` and arcx failures go +3 each; `served` and `error` do not
+    move.
+  - **mid-stream**: JSON 200 `truncated` with rows > 0 and the reason ending in the
+    client line; msgpack 500 with the client line; Arrow 200 with the truncation
+    trailer ending in the client line. `stream_refused` goes +3, `corrupt` +0, and
+    DuckDB does not move.
+  - **plain**: a junk file makes DuckDB run once and moves `error` +1, and no refusal
+    counter moves.
+
+**Mutations** (each applied alone, tagged and untagged suites, reverted by editor):
+
+| Mutation | Killed by |
+|---|---|
+| M1 `serveQuery` returns (nil, nil) on a refusal (falls back) | `TestCF1ServeRefusalIsTerminal`, `TestArcxCF1EagerRefusalOnEveryWireFormat` |
+| M2 status 3 read as plain | 3 arcxengine unit tests, the router serve and shadow tests, the api e2e |
+| M3 no first-batch check | `TestCF1ServeRefusalIsTerminal`, `TestArcxCF1EagerRefusalOnEveryWireFormat` |
+| M4 carrier without the EIO check | `TestStreamRefusalIsEIOPlusTheAnchoredPrefix` |
+| M5 shadow drain refusal → `shadowEngineError` | `TestCF1ShadowSkipsTheDuckDBRerun` (the spy is called) |
+| M6 client text from `Error()` instead of the client line | `TestRespondArcxRefusal`, `TestRespondArcxMsgPackDrainErrorOnARefusal`, the api e2e (eager and mid-stream) |
+
+**Binary run.** The tagged `arc` binary was built with the relink nonce, and
+`strings` finds `arcx-corrupt:` in it. It ran on scratch storage with
+`ARC_TELEMETRY_ENABLED=false ARC_AUTH_ENABLED=false`, stopped by PID.
+
+Serve:
+- footer sum and count, delta GROUP BY, delta filtered count (Arrow endpoint) and
+  page sum: 500 with the typed line;
+- `SELECT c FROM pg` (good + bomb): JSON 131,072 rows, `truncated`, and the reason;
+  msgpack 500; Arrow trailer
+  `Arc-Stream-Truncated: arrow reader error after 104448 rows: arcx: corrupt …`;
+- metrics: `corrupt` 3, `limit` 2, `stream_refused` 4 of `served` 5. The fifth was a
+  JSON stream whose client (`head -c`) disconnected before the refusal.
+- `query_engine_executions{duckdb}` stayed at 0. The log names every path at ERR.
+
+Shadow:
+- footer sum: DuckDB answered the user (`1998000`, from the overlapping file);
+- `error_corrupt` 1, and the ERR log names the file;
+- `duckdb` executions = 1, the user's own; there is no re-run.
 
 ## Implementation record
 
-(filled in after the gates)
+- The tech-lead item is open: `stream_refused` is counted outside the `arcx_serve`
+  per-call sum, as a subset of `served`, and not instead of `served`. See the invariant
+  delta.
+- No startup capability log (design 6).
