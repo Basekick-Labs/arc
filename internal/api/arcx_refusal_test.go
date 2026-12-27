@@ -20,7 +20,7 @@ import (
 
 // UNTAGGED: the response half of cf-1 compiles in every build.
 
-const refusalDetail = "decode /data/arc/db1/cpu/2026/11/16/12/f.parquet: row group 0 column secret_col page 0: SNAPPY preamble says 8007 bytes, the header 1073741824; corrupt file"
+const refusalDetail = "decode /data/arc/db1/cpu/2026/11/16/12/f.parquet: row group 0 column secret_col page 0: example page check failed; corrupt file"
 
 func testRefusal() *arcxengine.ErrCorrupt {
 	return &arcxengine.ErrCorrupt{Kind: arcxengine.KindPage, Msg: "a page contradicts its header or the Parquet format", Detail: refusalDetail}

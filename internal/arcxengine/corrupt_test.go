@@ -35,7 +35,7 @@ var engineRefusalMessages = map[string][]string{
 	},
 }
 
-const detailPath = "decode /data/arc/mydb/cpu/2026/02/03/10/a.parquet: row group 0 column c page 0: SNAPPY preamble says 8007 bytes, the header 1073741824; corrupt file"
+const detailPath = "decode /data/arc/mydb/cpu/2026/02/03/10/a.parquet: row group 0 column c page 0: example page check failed; corrupt file"
 
 func TestStatusCorruptSplitsAtTheFirstNewline(t *testing.T) {
 	err := statusError(StatusCorrupt, "page: a page contradicts its header or the Parquet format\n"+detailPath)

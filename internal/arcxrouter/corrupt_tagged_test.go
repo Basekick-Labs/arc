@@ -137,10 +137,10 @@ func newCF1Env(t *testing.T, mode Mode, files ...cf1Hour) *cf1Env {
 // cf1FixtureFiles maps each fixture's role, the only name tests and their output
 // use, to its file in arcX's tests/fixtures/cf1-arc (described in its README).
 var cf1FixtureFiles = map[string]string{
-	"footer":       "footer_overlap.parquet",
-	"page":         "page_snappy_1g.parquet",
-	"delta-cap":    "limit_delta_2e45.parquet",
-	"schema-depth": "schema_depth_129.parquet",
+	"footer":       "footer_kind.parquet",
+	"page":         "page_kind.parquet",
+	"delta-cap":    "limit_delta.parquet",
+	"schema-depth": "limit_schema.parquet",
 }
 
 // cf1FixtureDir is where the cf-1 crafted files live: the PRIVATE arcX repo's
@@ -467,7 +467,7 @@ func TestCF1RefusalIsCheckedBeforeTheRemovedFile(t *testing.T) {
 	}
 	other := e.paths["good"]
 	crafted := &arcxengine.ErrCorrupt{Kind: arcxengine.KindPage, Msg: pageMsg,
-		Detail: "decode " + e.paths["page"] + ": row group 0 column " + other + " page 0: SNAPPY preamble says 8007 bytes, the header 1073741824; corrupt file"}
+		Detail: "decode " + e.paths["page"] + ": row group 0 column " + other + " page 0: example page check failed; corrupt file"}
 	if err := os.Remove(other); err != nil {
 		t.Fatal(err)
 	}

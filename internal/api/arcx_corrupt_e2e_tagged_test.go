@@ -41,10 +41,10 @@ func cf1Counters() (duckdb, arcxFail int64, serve map[string]int64) {
 // cf1FixtureFiles maps each fixture's role, the only name tests and their output
 // use, to its file in arcX's tests/fixtures/cf1-arc (described in its README).
 var cf1FixtureFiles = map[string]string{
-	"footer":       "footer_overlap.parquet",
-	"page":         "page_snappy_1g.parquet",
-	"delta-cap":    "limit_delta_2e45.parquet",
-	"schema-depth": "schema_depth_129.parquet",
+	"footer":       "footer_kind.parquet",
+	"page":         "page_kind.parquet",
+	"delta-cap":    "limit_delta.parquet",
+	"schema-depth": "limit_schema.parquet",
 }
 
 // cf1FixtureDir is where the cf-1 crafted files live: the PRIVATE arcX repo's
