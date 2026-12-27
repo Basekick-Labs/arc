@@ -52,7 +52,7 @@ Workarounds for existing data:
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`), with the router in `serve` mode (`ARC_ROUTER=serve`). `shadow` mode changes only what it logs and counts (below). Stock builds and `ARC_ROUTER=off` are unchanged.
 
-The arcx engine checks each Parquet file it reads (hd-1a, hd-1b, pg-1 and sd-1 below). Until now, when it refused a file, the router handed the query to DuckDB, as it does on every arcx error. DuckDB then read the very file arcx had refused. On a crafted delta page that claims 2^28 values DuckDB used 17–19 GB of memory, on one that claims 2^45 it aborted the Arc process, and on a schema nested 14,001 or more levels deep it crashed with a segfault.
+The arcx engine checks each Parquet file it reads (the hd-1a, hd-1b and pg-1 sections below, and arcX sd-1's caps on schema depth and column-path bytes). Until now, when it refused a file, the router handed the query to DuckDB, as it does on every arcx error. DuckDB then read the very file arcx had refused. On a crafted delta page that claims 2^28 values DuckDB used 17–19 GB of memory, on one that claims 2^45 it aborted the Arc process, and on a schema nested 14,001 or more levels deep it crashed with a segfault.
 
 Now the engine reports a refusal as its own class, and in `serve` mode **the query fails with an error. DuckDB is not run.** The client gets HTTP 500 in the shape of any query error, for example:
 
@@ -66,7 +66,7 @@ The message names the kind, never the file. There are three kinds:
 |---|---|---|
 | `footer` | The footer contradicts itself or the file: column chunks that overlap or lie outside the file, a negative offset or size, an empty chunk holding values, invalid row counts, a schema tree that contradicts itself. | `column chunks overlap` |
 | `page` | A page breaks a rule of the Parquet format itself, which proves the bytes are bad: a stated size beyond what its codec can ever produce (GZIP, LZ4, ZSTD, a SNAPPY preamble that disagrees), a stream that decodes past its claim, dictionary or value counts the page cannot hold, a broken page layout. | `a page contradicts its header or the Parquet format` |
-| `limit` | Decoding would need resources far beyond the file: a delta-encoded page claiming more than 16,777,216 values, or a schema nested more than 128 levels deep (or with column paths over arcx's byte cap). **This is not proof that the file is bad**, but DuckDB's cost grows with the same claim, so it fails too. | `decoding needs memory far beyond the file`, `the file's schema is nested or sized beyond arcx's limits` |
+| `limit` | Decoding would need resources far beyond the file: a delta-encoded page claiming more than 16,777,216 values, or a schema nested more than 128 levels deep (or with column paths over arcx's byte cap). **This is not proof that the file is bad**, but DuckDB's cost grows with the same claim, so it fails too. In particular, a valid file whose schema nests 129 to 14,000 levels, which DuckDB answered before, now fails in `serve` mode. | `decoding needs memory far beyond the file`, `the file's schema is nested or sized beyond arcx's limits` |
 
 A future engine may add a kind. This Arc shows it as `unknown`, and the query still fails.
 
@@ -102,7 +102,7 @@ Strictness checks that cannot prove the bytes are bad are not refusals. They sta
 - `arcx_serve.limit`: a `limit` refusal answered before any data was sent.
 - `arcx_serve.stream_refused`: a refusal after rows were sent. Such a call was already counted in `arcx_serve.served` when the response took the stream, so `stream_refused` is not part of the per-call sum: `served − stream_refused` is the streams a refusal did not cut.
 - `arcx_shadow.error_corrupt`: the shadow engine run refused a file.
-- Every refused query also counts as a failed query (`query_engine_executions` for `arcx`, with `failure`). In the query registry it is failed, except a JSON response cut mid-stream, which the registry records as completed with the rows sent, as it records every truncated JSON stream (its client was already told `"success":true`).
+- Every refused query also counts as a failed query (`query_engine_executions.arcx.error`). In the query registry it is failed, except a JSON response cut mid-stream, which the registry records as completed with the rows sent, as it records every truncated JSON stream (its client was already told `"success":true`).
 
 **Plain engine errors are unchanged.** An engine status Arc does not know, and an error whose text merely looks like a refusal, also stay plain errors: they fall back to DuckDB and count in `arcx_serve.error`, as before. A planned file that was removed before arcx read it still falls back too (`arcx_serve.file_removed`), even if the engine refused it: DuckDB lists the files again and no longer sees it.
 
@@ -374,7 +374,7 @@ The router now reads the query's tokens instead of searching its text:
 
 A Parquet file describes itself: the footer says how many rows each row group holds, and each page's header says how large the page is once decompressed and how many values it holds. arcx used to trust these claims when it allocated memory to decode a file. A damaged or deliberately crafted file of a few kilobytes could make it allocate gigabytes, or end the Arc process outright with an allocator abort that nothing can catch, taking down every tenant's queries. (A panic was already caught at the engine boundary and returned as an error.) A column chunk whose footer size cuts off pages could also make arcx return fewer rows than the file holds, with no error.
 
-arcx now checks the claims. A file whose claims are false gets an error, logged by Arc, that names the file and the row group (for a page, also the column and page number). It ends in "corrupt file", or "corrupt footer" when the footer contradicts itself. Checked:
+arcx now checks the claims. A file whose claims are false gets an error, logged by Arc, that names the file and the row group (for a page, also the column and page number). The logged detail ends in "corrupt file", or "corrupt footer" when the footer contradicts itself; the client sees only the refusal message of the cf-1 upgrade note. Checked:
 
 - **Page headers and their data, before parquet allocates for the page:** the stated decompressed size against what each codec can produce from the stored bytes (and, for GZIP, BROTLI and LZ4 other than LZ4_RAW, the size the stream actually decompresses to); dictionary sizes; value counts against the row group's rows (for non-repeated columns); page layout (one dictionary page at most, first; no index pages; pages that end exactly where the column chunk ends).
 - **Row counts:** the rows actually decoded from each row group must equal the footer's count, on every read path; a count answered from footer metadata is refused if the footer contradicts itself.
@@ -398,7 +398,7 @@ arcx now checks the claims. A file whose claims are false gets an error, logged 
 
 **Who is affected:** only Arc built with the arcx engine (`-tags=duckdb_arrow,arcx_engine`) with the router in `shadow` or `serve` mode. Stock builds have no arcx engine and are unchanged.
 
-A Parquet footer says where each column's bytes are. arcx now checks those claims once per file, when it first reads the footer. If they are impossible, every query on the file returns an error that names the file and ends in "corrupt footer". Before, arcx tried to read the file anyway. Rejected:
+A Parquet footer says where each column's bytes are. arcx now checks those claims once per file, when it first reads the footer. If they are impossible, every query on the file fails. Arc's log names the file, with a detail ending in "corrupt footer"; the client gets the `footer` refusal message of the cf-1 upgrade note, with no file name. Before, arcx tried to read the file anyway. Rejected:
 
 - column chunks that overlap each other or extend past the end of the file;
 - a negative page offset or chunk size;
