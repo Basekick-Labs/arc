@@ -203,7 +203,7 @@ func TestParenColumnArrowServe(t *testing.T) {
 		if !d.Eligible {
 			t.Fatalf("not routed: %s", q)
 		}
-		reader, served := RunArrow(ctx, d, deps, ModeServe)
+		reader, _, served := RunArrow(ctx, d, deps, ModeServe)
 		if !served || reader == nil {
 			t.Fatalf("not served: %s", q)
 		}
@@ -290,7 +290,7 @@ func TestParenColumnOffsetLiteralsServed(t *testing.T) {
 	if !d.Eligible {
 		t.Fatalf("not routed: %s", q)
 	}
-	reader, served := RunArrow(ctx, d, deps, ModeServe)
+	reader, _, served := RunArrow(ctx, d, deps, ModeServe)
 	if !served || reader == nil {
 		t.Fatal("the engine must serve an offset literal since rt-1b")
 	}

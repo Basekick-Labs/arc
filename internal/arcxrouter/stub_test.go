@@ -25,13 +25,13 @@ func TestStubRunArrowNeverServes(t *testing.T) {
 	// RunArrow was added to the stub in the signature-drift fix; pin it here so the
 	// untagged build keeps a compile-time check on it (the drift this test file itself
 	// failed to catch was that nothing referenced the stub's signature).
-	if r, served := RunArrow(context.Background(), Decision{Eligible: true}, nil, ModeServe); r != nil || served {
+	if r, refusal, served := RunArrow(context.Background(), Decision{Eligible: true}, nil, ModeServe); r != nil || refusal != nil || served {
 		t.Fatal("stub RunArrow served; stock Arc must fall through to DuckDB")
 	}
 }
 
 func TestStubRunNeverHandles(t *testing.T) {
-	if Run(nil, Decision{Eligible: true}, nil, ModeServe, time.Now()) {
+	if handled, refusal := Run(nil, Decision{Eligible: true}, nil, ModeServe, time.Now()); handled || refusal != nil {
 		t.Fatal("stub Run returned handled=true; stock Arc must fall through to DuckDB")
 	}
 }

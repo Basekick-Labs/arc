@@ -190,6 +190,7 @@ func (s *shadowOutcomes) ArcxPlanOutcome(string, string)    {}
 func (s *shadowOutcomes) ArcxShadowOracleError(string)      { s.add(metrics.ShadowOracleError) }
 func (s *shadowOutcomes) ArcxShadowErrorAgree(string)       { s.add(metrics.ShadowErrorAgree) }
 func (s *shadowOutcomes) ArcxShadowPanic(string)            { s.add(metrics.ShadowPanic) }
+func (s *shadowOutcomes) ArcxShadowErrorCorrupt(string)     { s.add(metrics.ShadowErrorCorrupt) }
 func (s *shadowOutcomes) ArcxShadowSkipped(_, r string)     { s.add(r) }
 func (s *shadowOutcomes) ArcxShadowDeclined(string)         { s.add(metrics.ShadowDeclined) }
 func (s *shadowOutcomes) ArcxLatency(string, string, int64) {}
@@ -226,7 +227,7 @@ func TestArcxShadowMatchesRelabelledBuckets(t *testing.T) {
 		if !d.Eligible {
 			t.Fatalf("%s: not routed", q)
 		}
-		if _, served := arcxrouter.RunArrow(ctx, d, deps, arcxrouter.ModeShadow); served {
+		if _, _, served := arcxrouter.RunArrow(ctx, d, deps, arcxrouter.ModeShadow); served {
 			t.Fatalf("%s: shadow mode served", q)
 		}
 		var got []string

@@ -298,7 +298,7 @@ func (f olFixture) olServe(t *testing.T, q, meas, pred string, narrow bool, chec
 	if len(matching) == 0 {
 		t.Fatalf("%s: no file matches: the case is vacuous", q)
 	}
-	reader, served := RunArrow(ctx, d, deps, ModeServe)
+	reader, _, served := RunArrow(ctx, d, deps, ModeServe)
 	if !served || reader == nil {
 		t.Fatalf("%s: not served by the engine (%v)\n%s", q, deps.Metrics.(*outcomeRecorder).classes, plan.sql)
 	}

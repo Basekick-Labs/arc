@@ -126,7 +126,7 @@ func TestArcxBucketColumnNamesMatchArcsDuckDBPath(t *testing.T) {
 			t.Errorf("%s: not routed", q)
 			return want, d
 		}
-		reader, ok := arcxrouter.RunArrow(ctx, d, deps, arcxrouter.ModeServe)
+		reader, _, ok := arcxrouter.RunArrow(ctx, d, deps, arcxrouter.ModeServe)
 		if !ok || reader == nil {
 			t.Errorf("%s: not served", q)
 			return want, d

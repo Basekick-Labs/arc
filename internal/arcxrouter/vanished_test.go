@@ -59,7 +59,7 @@ func TestVanishCheckReader(t *testing.T) {
 	t.Run("a clean stream does not touch the file system", func(t *testing.T) {
 		base := planDir(t) // both files missing
 		called := 0
-		r := wrapVanishCheck(newErroringReader(t, nil), base, entries, func(string, error) { called++ })
+		r := wrapVanishCheck(newErroringReader(t, nil), base, entries, func(string, error) { called++ }, nil)
 		if err := r.Err(); err != nil || called != 0 {
 			t.Fatalf("Err = %v, onVanished calls = %d; want nil, 0", err, called)
 		}
@@ -72,7 +72,7 @@ func TestVanishCheckReader(t *testing.T) {
 		var gotPath string
 		var gotCause error
 		called := 0
-		r := wrapVanishCheck(newErroringReader(t, inner), base, entries, func(p string, c error) { called++; gotPath, gotCause = p, c })
+		r := wrapVanishCheck(newErroringReader(t, inner), base, entries, func(p string, c error) { called++; gotPath, gotCause = p, c }, nil)
 		err := r.Err()
 		var fv *FileVanishedError
 		if !errors.As(err, &fv) {
@@ -95,7 +95,7 @@ func TestVanishCheckReader(t *testing.T) {
 	t.Run("an Err call before the stream failed does not settle the answer", func(t *testing.T) {
 		base := planDir(t, "a.parquet")
 		er := newErroringReader(t, nil)
-		r := wrapVanishCheck(er, base, entries, nil)
+		r := wrapVanishCheck(er, base, entries, nil, nil)
 		if err := r.Err(); err != nil {
 			t.Fatalf("Err on a clean stream = %v", err)
 		}
@@ -109,7 +109,7 @@ func TestVanishCheckReader(t *testing.T) {
 	t.Run("an engine fault while every plan file exists stays the engine's error", func(t *testing.T) {
 		base := planDir(t, "a.parquet", "b.parquet")
 		inner := arcxOpenErr(base + "/db/m/b.parquet") // names it, but it is there
-		r := wrapVanishCheck(newErroringReader(t, inner), base, entries, nil)
+		r := wrapVanishCheck(newErroringReader(t, inner), base, entries, nil, nil)
 		if err := r.Err(); err != inner {
 			t.Fatalf("Err = %v, want the engine error unchanged", err)
 		}
@@ -118,7 +118,7 @@ func TestVanishCheckReader(t *testing.T) {
 	t.Run("a removed plan file the error does not name is not the cause", func(t *testing.T) {
 		base := planDir(t, "a.parquet") // b removed, but the error is about something else
 		inner := errors.New("invalid argument: Compute error: execution error: decode failed")
-		r := wrapVanishCheck(newErroringReader(t, inner), base, entries, nil)
+		r := wrapVanishCheck(newErroringReader(t, inner), base, entries, nil, nil)
 		if err := r.Err(); err != inner {
 			t.Fatalf("Err = %v, want the engine error unchanged", err)
 		}
@@ -127,7 +127,7 @@ func TestVanishCheckReader(t *testing.T) {
 	t.Run("a sibling path that merely starts with a plan path does not count", func(t *testing.T) {
 		base := planDir(t) // 1.parquet missing; the error is about 11.parquet
 		inner := arcxOpenErr(base + "/db/m/11.parquet")
-		r := wrapVanishCheck(newErroringReader(t, inner), base, []string{"db/m/1.parquet"}, nil)
+		r := wrapVanishCheck(newErroringReader(t, inner), base, []string{"db/m/1.parquet"}, nil, nil)
 		if err := r.Err(); err != inner {
 			t.Fatalf("Err = %v, want the engine error unchanged", err)
 		}
@@ -146,7 +146,7 @@ func TestVanishCheckReader(t *testing.T) {
 		// arcx canonicalises before opening, so its error names the target.
 		inner := arcxOpenErr(canon + "/db/m/b.parquet")
 		var fv *FileVanishedError
-		r := wrapVanishCheck(newErroringReader(t, inner), link, entries, nil)
+		r := wrapVanishCheck(newErroringReader(t, inner), link, entries, nil, nil)
 		if err := r.Err(); !errors.As(err, &fv) || fv.Path != link+"/db/m/b.parquet" {
 			t.Fatalf("Err = %v, want *FileVanishedError for the planned path", err)
 		}
@@ -159,7 +159,7 @@ func TestVanishCheckReader(t *testing.T) {
 			t.Skip("symlinks unavailable:", err)
 		}
 		inner := arcxOpenErr(link)
-		r := wrapVanishCheck(newErroringReader(t, inner), base, entries, nil)
+		r := wrapVanishCheck(newErroringReader(t, inner), base, entries, nil, nil)
 		if err := r.Err(); err != inner {
 			t.Fatalf("Err = %v, want the engine error unchanged", err)
 		}

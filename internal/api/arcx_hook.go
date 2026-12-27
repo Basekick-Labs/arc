@@ -102,7 +102,14 @@ func (h *QueryHandler) tryArcxRouter(
 		h.logger.Warn().Err(err).Msg("arcx query scope was not authorised; falling back to DuckDB")
 		return false
 	}
-	return arcxrouter.Run(c, d, deps, mode, start)
+	handled, refusal := arcxrouter.Run(c, d, deps, mode, start)
+	if refusal != nil {
+		// The engine refused a file (cf-1): answer with that error, never DuckDB.
+		// Handled: the caller must not run its DuckDB dispatch, and leaves cancel to us.
+		h.respondArcxRefusal(c, cancel, refusal, start, onFail)
+		return true
+	}
+	return handled
 }
 
 // tryArcxRouterArrow is the hook for the raw Arrow-IPC endpoint
@@ -157,7 +164,13 @@ func (h *QueryHandler) tryArcxRouterArrow(
 		h.logger.Warn().Err(err).Msg("arcx Arrow query scope was not authorised; falling back to DuckDB")
 		return false
 	}
-	reader, served := arcxrouter.RunArrow(execCtx, d, deps, mode)
+	reader, refusal, served := arcxrouter.RunArrow(execCtx, d, deps, mode)
+	if refusal != nil {
+		// cf-1: the endpoint's JSON error, as for a DuckDB failure before any body;
+		// never the DuckDB fallback.
+		h.respondArcxArrowRefusal(c, cancel, refusal, start, onFail)
+		return true
+	}
 	if !served {
 		return false
 	}
@@ -439,6 +452,10 @@ func (m arcxMetrics) ArcxShadowOracleError(shape string) {
 }
 func (m arcxMetrics) ArcxShadowErrorAgree(shape string) {
 	metrics.Get().IncArcxShadowOutcome(metrics.ShadowErrorAgree)
+}
+func (m arcxMetrics) ArcxShadowErrorCorrupt(shape string) {
+	// The router already logged the refusal at Error, with its detail.
+	metrics.Get().IncArcxShadowOutcome(metrics.ShadowErrorCorrupt)
 }
 func (m arcxMetrics) ArcxShadowPanic(shape string) {
 	metrics.Get().IncArcxShadowOutcome(metrics.ShadowPanic)

@@ -194,7 +194,7 @@ func TestServeDeclineIsLogged(t *testing.T) {
 	if !d.Eligible || len(d.TagKeys) != 2 {
 		t.Fatalf("should route with two tag keys: %+v", d)
 	}
-	reader, served := RunArrow(context.Background(), d, deps, ModeServe)
+	reader, _, served := RunArrow(context.Background(), d, deps, ModeServe)
 	if served || reader != nil {
 		t.Fatal("the engine must decline a raw timestamp key")
 	}

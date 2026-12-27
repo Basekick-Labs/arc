@@ -83,7 +83,8 @@ func TestBucketNameEndToEnd(t *testing.T) {
 			t.Errorf("%s: planEngine declined", q)
 			continue
 		}
-		r, ok := deps.serveQuery(d, plan, "bn-1b test")
+		r, refused := deps.serveQuery(d, plan, "bn-1b test")
+		ok := r != nil && refused == nil
 		if !ok {
 			continue // a column this fixture lacks (ts): DuckDB answers
 		}
@@ -156,7 +157,7 @@ func TestRelabelMisfitIsAnEngineError(t *testing.T) {
 	}
 	rec := &serveRecorder{}
 	deps.Metrics = rec
-	if r, ok := deps.serveQuery(d, plan, "bn-1b test"); ok {
+	if r, _ := deps.serveQuery(d, plan, "bn-1b test"); r != nil {
 		r.Release()
 		t.Fatal("served under a relabel its schema does not fit")
 	}

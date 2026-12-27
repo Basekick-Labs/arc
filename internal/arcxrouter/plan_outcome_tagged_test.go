@@ -44,6 +44,7 @@ func (*planRecorder) ArcxServeOutcome(string, string)   {}
 func (*planRecorder) ArcxShadowOracleError(string)      {}
 func (*planRecorder) ArcxShadowErrorAgree(string)       {}
 func (*planRecorder) ArcxShadowPanic(string)            {}
+func (*planRecorder) ArcxShadowErrorCorrupt(string)     {}
 func (*planRecorder) ArcxShadowSkipped(string, string)  {}
 func (*planRecorder) ArcxDecline(_, _, _ string)        {}
 func (*planRecorder) ArcxLatency(string, string, int64) {}

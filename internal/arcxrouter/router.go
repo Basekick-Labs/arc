@@ -10,7 +10,10 @@
 //     execution, compares them, alarms on mismatch, and returns handled=false so
 //     the caller's existing DuckDB dispatch serves the response untouched.
 //   - Run, in serve mode, streams arcx's result for green shapes and returns
-//     handled=true; declines/errors fall back to DuckDB.
+//     handled=true; declines/errors fall back to DuckDB. A file the engine REFUSED
+//     (cf-1: proven bad, or over a decode limit) is the exception: Run returns the
+//     refusal and the caller answers the query with an error, because handing that
+//     file to DuckDB is exactly what the refusal exists to prevent.
 //
 // The router pulls what it needs (storage, db, logger, metadata) via an explicit
 // Deps struct passed from the handleQuery hook — NOT via exported accessors on
@@ -123,11 +126,17 @@ type Metrics interface {
 	// class returned a different (equally valid) member of that class (res-2).
 	ArcxShadowTieDivergence(shape string)
 	ArcxShadowError(shape string)
+	// ArcxShadowErrorCorrupt: the shadow engine run REFUSED a file (cf-1). Not the
+	// `error` alarm, and DuckDB is not re-run to compare error classes: re-running it
+	// on that file is the cost the refusal exists to avoid.
+	ArcxShadowErrorCorrupt(shape string)
 	// ArcxServeOutcome: one serve-mode engine call's outcome, `outcome` one of
-	// metrics.Serve{Served,Error,FileRemoved,NoStreamer,Canceled}; a decline is
-	// ArcxDecline's, which moves arcx_serve.declined itself. Every engine call on
-	// a serve path lands in exactly one, so the counts sum to calls; RunArrow's
-	// caller records served/canceled (see RunArrow). Kept
+	// metrics.Serve{Served,Error,FileRemoved,NoStreamer,Canceled,Corrupt,Limit}; a
+	// decline is ArcxDecline's, which moves arcx_serve.declined itself. Every engine
+	// call on a serve path lands in exactly one, so the counts sum to calls; RunArrow's
+	// caller records served/canceled (see RunArrow). metrics.ServeStreamRefused is the
+	// exception: a stream-time outcome of a call already counted served, outside the
+	// sum (metrics/arcx_serve.go). Kept
 	// apart from the shadow outcomes: feeding a serve error into the shadow
 	// counter made a serve-mode dashboard read "shadow errors > 0" while no shadow
 	// comparison ran.
@@ -314,11 +323,13 @@ func Decide(sql, headerDB string, h Handler) Decision {
 	}
 }
 
-// Run executes the decision. In shadow it returns false (caller serves DuckDB);
-// in serve it returns true when it streamed an arcx result.
-func Run(c *fiber.Ctx, d Decision, h Handler, mode Mode, start time.Time) (handled bool) {
+// Run executes the decision. In shadow it returns (false, nil): the caller serves
+// DuckDB. In serve it returns handled=true when it streamed an arcx result, and a
+// non-nil refusal when the engine refused a file (cf-1): the caller then answers the
+// query with that error and MUST NOT run DuckDB. (false, nil) is a fallback.
+func Run(c *fiber.Ctx, d Decision, h Handler, mode Mode, start time.Time) (handled bool, refusal *arcxengine.ErrCorrupt) {
 	if !d.Eligible || mode == ModeOff {
-		return false
+		return false, nil
 	}
 	ctx := c.UserContext()
 
@@ -326,17 +337,17 @@ func Run(c *fiber.Ctx, d Decision, h Handler, mode Mode, start time.Time) (handl
 	h.countPlan(d, outcome)
 	if outcome != planPlanned {
 		// Refused (logged with its reason): DuckDB answers.
-		return false
+		return false, nil
 	}
 
 	switch mode {
 	case ModeShadow:
 		h.runShadowAsync(ctx, d, plan)
-		return false // DuckDB always serves in shadow
+		return false, nil // DuckDB always serves in shadow
 	case ModeServe:
 		return h.runServe(c, ctx, d, plan, start)
 	default:
-		return false
+		return false, nil
 	}
 }
 
@@ -345,25 +356,30 @@ func Run(c *fiber.Ctx, d Decision, h Handler, mode Mode, start time.Time) (handl
 // through ServeStream. It returns the arcx record ONLY in serve mode on a green
 // shape; the caller owns it and MUST Release it after streaming. In shadow mode it
 // runs the compare and returns (nil,false); on decline/error/off it returns
-// (nil,false) so the caller falls back to DuckDB. `ctx` is the caller's (already
-// context.Background-derived, not the pooled Fiber ctx) execution context.
-func RunArrow(ctx context.Context, d Decision, h Handler, mode Mode) (reader array.RecordReader, served bool) {
+// (nil,nil,false) so the caller falls back to DuckDB, except a refused file (cf-1):
+// (nil, refusal, false), which the caller answers as an error WITHOUT running
+// DuckDB. `ctx` is the caller's (already context.Background-derived, not the pooled
+// Fiber ctx) execution context.
+func RunArrow(ctx context.Context, d Decision, h Handler, mode Mode) (reader array.RecordReader, refusal *arcxengine.ErrCorrupt, served bool) {
 	if !d.Eligible || mode == ModeOff {
-		return nil, false
+		return nil, nil, false
 	}
 	plan, outcome := h.planEngineOutcome(ctx, d)
 	h.countPlan(d, outcome)
 	if outcome != planPlanned {
-		return nil, false
+		return nil, nil, false
 	}
 	switch mode {
 	case ModeShadow:
 		h.runShadowAsync(ctx, d, plan)
-		return nil, false // DuckDB serves in shadow
+		return nil, nil, false // DuckDB serves in shadow
 	case ModeServe:
-		r, ok := h.serveQuery(d, plan, "arcx serve (arrow)")
-		if !ok {
-			return nil, false
+		r, refused := h.serveQuery(d, plan, "arcx serve (arrow)")
+		if refused != nil {
+			return nil, refused, false
+		}
+		if r == nil {
+			return nil, nil, false
 		}
 		// Not counted here: the caller may still turn the reader down (the
 		// request ended while the engine ran), so it records served or canceled.
@@ -375,9 +391,9 @@ func RunArrow(ctx context.Context, d Decision, h Handler, mode Mode) (reader arr
 		// cancel, otherwise leaks its current batch and keeps the engine's
 		// workers until a GC), and MUST runtime.KeepAlive(r) past the last batch
 		// — the FFI use-after-free cliff.
-		return r, true
+		return r, nil, true
 	default:
-		return nil, false
+		return nil, nil, false
 	}
 }
 
@@ -1261,6 +1277,10 @@ func (h Deps) runShadow(ctx context.Context, d Decision, engineSQL string) {
 				Msg("arcx shadow: engine declined an eligible shape")
 			return
 		}
+		if refusal, ok := arcxengine.AsCorrupt(err); ok {
+			h.shadowRefusal(d, engineSQL, refusal)
+			return
+		}
 		h.shadowEngineError(ctx, d, engineSQL, err, "arcx shadow: engine ERROR")
 		return
 	}
@@ -1289,6 +1309,10 @@ func (h Deps) runShadow(ctx context.Context, d Decision, engineSQL string) {
 		h.Logger.Warn().Err(err).Str("shape", d.Shape).Str("sql", sqlutil.ForLog(engineSQL)).
 			Msg("arcx shadow: skipped, could not assemble the arcx result")
 		h.Metrics.ArcxShadowSkipped(d.Shape, metrics.ShadowSkippedHost)
+		return
+	}
+	if refusal, ok := arcxengine.AsCorrupt(err); ok {
+		h.shadowRefusal(d, engineSQL, refusal)
 		return
 	}
 	if err != nil {
@@ -1386,6 +1410,20 @@ func (h Deps) runShadow(ctx context.Context, d Decision, engineSQL string) {
 		return
 	}
 	h.Metrics.ArcxShadowMatch(d.Shape)
+}
+
+// shadowRefusal files a shadow run whose engine REFUSED a file (cf-1). The user's
+// response is DuckDB's in shadow mode (the shadow contract), so this cannot keep
+// DuckDB off the file; it only declines to make DuckDB read it a SECOND time, which
+// is what shadowEngineError's error-class re-run would do. Error level: a refused file
+// fails every serve-mode query that reads it, so the operator needs to find it now.
+// The detail (path, row group, column; only the base name mid-stream) goes to its own
+// field: the global error marshaller keeps the first line of Err() only.
+func (h Deps) shadowRefusal(d Decision, engineSQL string, refusal *arcxengine.ErrCorrupt) {
+	h.Logger.Error().Str("shape", d.Shape).Str("kind", refusal.Kind).Str("refusal", refusal.Msg).
+		Str("detail", refusal.Detail).Str("sql", sqlutil.ForLog(engineSQL)).
+		Msg("arcx shadow: the engine refused a file (corrupt or over a decode limit); DuckDB answered the query, and in serve mode it would fail")
+	h.Metrics.ArcxShadowErrorCorrupt(d.Shape)
 }
 
 // errorAgreeTimeout bounds the DuckDB re-run that decides whether an arcx error is
@@ -1962,18 +2000,23 @@ func (h Deps) compareToOracle(ctx context.Context, d Decision, rec arrow.Record)
 
 // runServe streams arcx's result for a green shape. Falls back (handled=false) on
 // decline; on a real error it alarms and falls back too (Phase 1 keeps DuckDB the
-// safety net rather than surfacing arcx errors to users).
-func (h Deps) runServe(c *fiber.Ctx, ctx context.Context, d Decision, plan enginePlan, start time.Time) bool {
-	reader, ok := h.serveQuery(d, plan, "arcx serve")
-	if !ok {
-		return false
+// safety net rather than surfacing arcx errors to users). A refused file is the one
+// engine failure that does NOT fall back: it is returned for the caller to answer.
+func (h Deps) runServe(c *fiber.Ctx, ctx context.Context, d Decision, plan enginePlan, start time.Time) (bool, *arcxengine.ErrCorrupt) {
+	reader, refusal := h.serveQuery(d, plan, "arcx serve")
+	if refusal != nil {
+		// Before the streamer check: a refusal never falls back, wired or not.
+		return false, refusal
+	}
+	if reader == nil {
+		return false, nil
 	}
 	if h.ServeStream == nil {
 		// No streamer wired (shadow-only build/config) — release the reader (this
 		// frees its current batch and drops the engine stream) and fall back.
 		reader.Release()
 		h.Metrics.ArcxServeOutcome(d.Shape, metrics.ServeNoStreamer)
-		return false
+		return false, nil
 	}
 	// ServeStream owns the reader across the async wire writer: it must
 	// runtime.KeepAlive(reader) until AFTER the last batch is encoded — a reader
@@ -1989,32 +2032,82 @@ func (h Deps) runServe(c *fiber.Ctx, ctx context.Context, d Decision, plan engin
 		outcome = metrics.ServeCanceled
 	}
 	h.Metrics.ArcxServeOutcome(d.Shape, outcome)
-	return handled
+	return handled, nil
 }
 
-// serveQuery runs the engine for a serve path. On failure it logs, counts the
-// outcome (declined / file_removed / error) and returns ok=false: the caller falls
-// back to DuckDB. On success the caller owns the reader and counts what happens
-// to it (served / no_streamer / canceled), so every engine call lands in one bucket.
-func (h Deps) serveQuery(d Decision, plan enginePlan, path string) (array.RecordReader, bool) {
+// serveQuery runs the engine for a serve path, and has three results:
+//   - a reader: the caller owns it and counts what happens to it (served /
+//     no_streamer / canceled);
+//   - a refusal (cf-1): logged and counted (corrupt / limit) here; the caller answers
+//     the query with it and does NOT fall back to DuckDB;
+//   - neither: logged and counted (declined / file_removed / error) here; the caller
+//     falls back to DuckDB.
+//
+// Every engine call lands in one bucket.
+func (h Deps) serveQuery(d Decision, plan enginePlan, path string) (array.RecordReader, *arcxengine.ErrCorrupt) {
 	t0 := time.Now()
 	reader, err := engineStream(plan.sql, d)
 	if err == nil {
-		return reader, true
+		return reader, nil
 	}
 	if class, declined := countEngineDecline(h.Metrics, d.Shape, metrics.DeclineModeServe, err); declined {
 		h.logServeDecline(d, time.Since(t0), path, class, err)
-		return nil, false
+		return nil, nil
 	}
-	switch {
-	case h.logRemovedBeforeRead(d, plan, err):
+	// The removed-file check runs before the refusal's: a refusal's text names the
+	// path, and a file that is gone can no longer be handed to DuckDB, which lists
+	// the files again.
+	if h.logRemovedBeforeRead(d, plan, err) {
 		h.Metrics.ArcxServeOutcome(d.Shape, metrics.ServeFileRemoved)
-	default:
-		h.Logger.Error().Err(err).Str("shape", d.Shape).Str("sql", sqlutil.ForLog(plan.sql)).
-			Msg(path + ": engine ERROR; falling back to DuckDB")
-		h.Metrics.ArcxServeOutcome(d.Shape, metrics.ServeError)
+		return nil, nil
 	}
-	return nil, false
+	if refusal, ok := arcxengine.AsCorrupt(err); ok {
+		h.logServeRefusal(d, plan, path, refusal)
+		outcome := metrics.ServeCorrupt
+		if refusal.Kind == arcxengine.KindLimit {
+			outcome = metrics.ServeLimit
+		}
+		h.Metrics.ArcxServeOutcome(d.Shape, outcome)
+		return nil, refusal
+	}
+	h.Logger.Error().Err(err).Str("shape", d.Shape).Str("sql", sqlutil.ForLog(plan.sql)).
+		Msg(path + ": engine ERROR; falling back to DuckDB")
+	h.Metrics.ArcxServeOutcome(d.Shape, metrics.ServeError)
+	return nil, nil
+}
+
+// logServeRefusal is the operator's record of a refused file: Error level, because
+// every serve-mode query that reads the file now fails until it is removed or
+// rewritten, and the detail in its own field, because the global error marshaller
+// keeps only Err()'s first line. At the entry the detail names the full path; a
+// mid-stream refusal carries only the base name, which is resolved against the
+// query's own file list (refusedPlanFiles).
+func (h Deps) logServeRefusal(d Decision, plan enginePlan, path string, refusal *arcxengine.ErrCorrupt) {
+	ev := h.Logger.Error().Str("shape", d.Shape).Str("kind", refusal.Kind).Str("refusal", refusal.Msg).
+		Str("detail", refusal.Detail)
+	if files := refusedPlanFiles(refusal, plan); len(files) > 0 {
+		ev = ev.Strs("files", files)
+	}
+	ev.Str("sql", sqlutil.ForLog(plan.sql)).
+		Msg(path + ": engine REFUSED a file (corrupt or over a decode limit); the query fails, NOT handed to DuckDB. Remove or rewrite the file named in detail/files")
+}
+
+// refusedPlanFiles is the plan's file(s) whose base name is a mid-stream refusal's
+// detail (the stream carrier names no directory). Usually one; several only if two
+// partitions hold files of the same name. Empty for an entry refusal, whose detail
+// already holds the path.
+func refusedPlanFiles(refusal *arcxengine.ErrCorrupt, plan enginePlan) []string {
+	base := refusal.Detail
+	if base == "" || strings.ContainsAny(base, "/\\\n") {
+		return nil
+	}
+	var out []string
+	for _, e := range plan.entries {
+		if filepath.Base(e) == base {
+			out = append(out, plan.basePath+"/"+e)
+		}
+	}
+	return out
 }
 
 // engineStream runs sql on the engine and serves its result under its delivered
@@ -2057,11 +2150,20 @@ func (h Deps) logServeDecline(d Decision, elapsed time.Duration, path, class str
 // caused by a removed plan file is reported as a *FileVanishedError, and
 // logged once here with the path and the engine's own text: the error the
 // api writes to the client and to its own log line carries neither.
+//
+// cf-1: a mid-stream REFUSAL (the engine refused a file after the response
+// started) is logged and counted (stream_refused) here, once, for every wire
+// format: each of them reads Err when its stream ends. The response keeps its
+// mid-stream shape (a truncated JSON body, a msgpack 500, the Arrow IPC
+// truncation trailer), with the refusal's client line as its reason.
 func (h Deps) vanishChecked(r array.RecordReader, d Decision, plan enginePlan) array.RecordReader {
-	shape, logger := d.Shape, h.Logger // the closure lives as long as the stream
+	shape, logger, m := d.Shape, h.Logger, h.Metrics // the closures live as long as the stream
 	return wrapVanishCheck(r, plan.basePath, plan.entries, func(path string, cause error) {
 		logger.Warn().Err(cause).Str("shape", shape).Str("path", path).
 			Msg("arcx serve: a file the query was reading was removed while it ran (compaction, retention or a delete); the client is told to retry")
+	}, func(refusal *arcxengine.ErrCorrupt) {
+		h.logServeRefusal(d, plan, "arcx serve (mid-stream)", refusal)
+		m.ArcxServeOutcome(shape, metrics.ServeStreamRefused)
 	})
 }
 

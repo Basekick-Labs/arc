@@ -114,7 +114,7 @@ const (
 // the reader down and counts served or canceled itself.
 func TestServeOutcomeArrowLeavesServedToCaller(t *testing.T) {
 	deps, rec, _ := serveFixture(t, false)
-	r, served := RunArrow(context.Background(), decide(t, deps, servedQuery), deps, ModeServe)
+	r, _, served := RunArrow(context.Background(), decide(t, deps, servedQuery), deps, ModeServe)
 	if !served || r == nil {
 		t.Fatal("should serve")
 	}
@@ -124,7 +124,7 @@ func TestServeOutcomeArrowLeavesServedToCaller(t *testing.T) {
 
 func TestServeOutcomeArrowDeclined(t *testing.T) {
 	deps, rec, _ := serveFixture(t, false)
-	if _, served := RunArrow(context.Background(), decide(t, deps, declinedQuery), deps, ModeServe); served {
+	if _, _, served := RunArrow(context.Background(), decide(t, deps, declinedQuery), deps, ModeServe); served {
 		t.Fatal("the engine must decline a raw timestamp key")
 	}
 	wantOutcomes(t, rec, metrics.ServeDeclined)
@@ -132,7 +132,7 @@ func TestServeOutcomeArrowDeclined(t *testing.T) {
 
 func TestServeOutcomeArrowError(t *testing.T) {
 	deps, rec, _ := serveFixture(t, true)
-	if _, served := RunArrow(context.Background(), decide(t, deps, servedQuery), deps, ModeServe); served {
+	if _, _, served := RunArrow(context.Background(), decide(t, deps, servedQuery), deps, ModeServe); served {
 		t.Fatal("a corrupt file cannot serve")
 	}
 	wantOutcomes(t, rec, metrics.ServeError)
@@ -150,7 +150,7 @@ func TestServeOutcomeFileRemoved(t *testing.T) {
 	if err := os.Remove(file); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := deps.serveQuery(d, plan, "arcx serve"); ok {
+	if r, refused := deps.serveQuery(d, plan, "arcx serve"); r != nil || refused != nil {
 		t.Fatal("a removed file cannot serve")
 	}
 	wantOutcomes(t, rec, metrics.ServeFileRemoved)
@@ -164,7 +164,7 @@ func TestServeOutcomeRunServeServedAndNoStreamer(t *testing.T) {
 		t.Fatal("planEngine declined")
 	}
 	// No streamer wired: the reader is released and DuckDB answers.
-	if deps.runServe(nil, context.Background(), d, plan, time.Now()) {
+	if handled, _ := deps.runServe(nil, context.Background(), d, plan, time.Now()); handled {
 		t.Fatal("no streamer: must fall back")
 	}
 	wantOutcomes(t, rec, metrics.ServeNoStreamer)
@@ -174,7 +174,7 @@ func TestServeOutcomeRunServeServedAndNoStreamer(t *testing.T) {
 		r.Release()
 		return true
 	}
-	if !deps.runServe(nil, context.Background(), d, plan, time.Now()) {
+	if handled, _ := deps.runServe(nil, context.Background(), d, plan, time.Now()); !handled {
 		t.Fatal("with a streamer: must serve")
 	}
 	wantOutcomes(t, rec, metrics.ServeServed)
@@ -185,7 +185,7 @@ func TestServeOutcomeRunServeServedAndNoStreamer(t *testing.T) {
 		r.Release()
 		return false
 	}
-	if deps.runServe(nil, context.Background(), d, plan, time.Now()) {
+	if handled, _ := deps.runServe(nil, context.Background(), d, plan, time.Now()); handled {
 		t.Fatal("a streamer that declines must not report handled")
 	}
 	wantOutcomes(t, rec, metrics.ServeCanceled)
@@ -201,7 +201,7 @@ func TestServeOutcomeRunServeError(t *testing.T) {
 	if !ok {
 		t.Fatal("planEngine declined")
 	}
-	if deps.runServe(nil, context.Background(), d, plan, time.Now()) {
+	if handled, _ := deps.runServe(nil, context.Background(), d, plan, time.Now()); handled {
 		t.Fatal("a corrupt file cannot serve")
 	}
 	wantOutcomes(t, rec, metrics.ServeError)
@@ -234,7 +234,7 @@ func TestPlanOutcomeCountedPerRequest(t *testing.T) {
 				rel, _ := filepath.Rel(d.Storage.(*storage.LocalBackend).GetBasePath(), file)
 				d.Exclude = func(context.Context, string) []string { return []string{filepath.ToSlash(rel)} }
 			}
-			r, _ := RunArrow(context.Background(), decide(t, d, servedQuery), d, ModeServe)
+			r, _, _ := RunArrow(context.Background(), decide(t, d, servedQuery), d, ModeServe)
 			if r != nil {
 				r.Release()
 			}

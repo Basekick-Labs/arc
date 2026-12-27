@@ -21,7 +21,8 @@ import "sync/atomic"
 // silently re-labels history.
 //
 // Every serve-mode engine call lands in exactly ONE bucket, so the sum equals the
-// number of times the serve path ran the engine:
+// number of times the serve path ran the engine (all but stream_refused, below,
+// which is a stream-time event of a call counted `served`):
 //
 //	served        — the engine returned a stream and the response took it. Whether
 //	                that stream then completed is counted with every other query in
@@ -40,6 +41,26 @@ import "sync/atomic"
 //	                the request's deadline or cancel ended while the engine ran (the
 //	                Arrow IPC path checks before streaming). DuckDB then answers the
 //	                timeout. This is arcx being too slow, kept out of `served`.
+//
+// Appended later (the slot order above is history, never reordered):
+//
+//	corrupt         — cf-1: the engine REFUSED a file it proved bad (a footer or page
+//	                  that contradicts itself or the Parquet format; an unknown kind
+//	                  from a newer engine counts here too). The query FAILED with a
+//	                  typed error; DuckDB was NOT run. Before cf-1 this was `error`
+//	                  plus a DuckDB answer.
+//	limit           — cf-1: the engine refused a file whose decode would need
+//	                  resources far beyond its size (the delta-page cap, the schema
+//	                  depth/path caps). Not proof the file is bad, but DuckDB's cost
+//	                  scales with the same claim, so the query FAILED, DuckDB not run.
+//	                  `corrupt` and `limit` include a refusal on the stream's first
+//	                  batch, which is answered before any byte is written.
+//	stream_refused  — cf-1: a refusal AFTER the response started (an unordered scan
+//	                  that had already sent rows). The response is cut (truncated JSON,
+//	                  msgpack 500, the Arrow IPC truncation trailer). OUTSIDE the
+//	                  per-call sum: the call was already counted `served` when the
+//	                  response took the stream, so `served - stream_refused` is the
+//	                  streams that were not cut by a refusal.
 var arcxServeOutcomes = [...]string{
 	"served",
 	"declined",
@@ -47,6 +68,9 @@ var arcxServeOutcomes = [...]string{
 	"file_removed",
 	"no_streamer",
 	"canceled",
+	"corrupt",
+	"limit",
+	"stream_refused",
 }
 
 // Exported label constants: the call sites live behind the `arcx_engine` tag,
@@ -59,6 +83,10 @@ const (
 	ServeFileRemoved = "file_removed"
 	ServeNoStreamer  = "no_streamer"
 	ServeCanceled    = "canceled"
+	// cf-1.
+	ServeCorrupt       = "corrupt"
+	ServeLimit         = "limit"
+	ServeStreamRefused = "stream_refused"
 )
 
 var (
