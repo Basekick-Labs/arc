@@ -153,6 +153,12 @@ func TestStreamRefusalIsEIOPlusTheAnchoredPrefix(t *testing.T) {
 	if c, ok := streamRefusal(carrier(syscall.EIO, "IO error: arcx-corrupt:limit: decoding needs memory far beyond the file (file a.parquet)")); !ok || c.Kind != KindLimit {
 		t.Fatalf("arrow-rs's other spelling: %+v %v", c, ok)
 	}
+	// A base name that itself contains " (file ": the split is at the FIRST one, so
+	// no part of the name reaches the client line.
+	if c, ok := streamRefusal(carrier(syscall.EIO, "Io error: arcx-corrupt:page: a page contradicts its header or the Parquet format (file a (file b).parquet)")); !ok ||
+		c.Msg != "a page contradicts its header or the Parquet format" || c.Detail != "a (file b).parquet" || strings.Contains(c.ClientMessage(), "(file") {
+		t.Fatalf("a base name holding \" (file \": %+v %v", c, ok)
+	}
 	if c, ok := streamRefusal(carrier(syscall.EIO, "Io error: arcx-corrupt:page: no base name")); !ok || c.Msg != "no base name" || c.Detail != "" {
 		t.Fatalf("a carrier without a base name: %+v %v", c, ok)
 	}

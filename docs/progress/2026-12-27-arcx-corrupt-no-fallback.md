@@ -9,10 +9,8 @@ arcX `docs/2026-12-26-corrupt-class.md`, sections "Revised design" §8, "Decisio
 ## Why
 
 Before this change, Arc's router fell back to in-process DuckDB on every arcx engine
-error. In `serve` mode, a Parquet bomb arcx had refused went straight to DuckDB:
-- a 2^28 delta page: 17–19 GB of memory;
-- a 2^45 delta page: an abort, which takes down the Arc process;
-- a schema 14,001 or more levels deep: a segfault.
+error. In `serve` mode, a crafted Parquet file arcx had refused went straight to
+DuckDB, and crafted files can exhaust memory or crash the process.
 
 hd-1a, hd-1b, pg-1 and sd-1 protected only arcx. The engine now reports these refusals
 as a class of their own (ARCX_CORRUPT = 3). This slice makes Arc honour that class.
@@ -121,7 +119,7 @@ the stub build.
 | serve | first batch | corrupt / limit | Same as eager (nothing written yet) | Mid-stream plain error: truncated JSON / msgpack 500 / IPC trailer |
 | serve | mid-stream (after ≥1 batch) | corrupt / limit | JSON 200 truncated with `truncation_reason` = row prefix + client line; msgpack 500 with client line; IPC trailer; `stream_refused` once; Error log with `files` | Unchanged mid-stream plain error |
 | serve | eager | plain error (missing/junk file, status 2, status 4, lookalike text) | Unchanged: fallback, `error` | Unchanged |
-| serve | eager | file removed before read | Unchanged: fallback, `file_removed` — checked **before** the refusal, so a refused-then-removed file falls back too | Unchanged |
+| serve | eager | file removed before read | Unchanged: fallback, `file_removed`. Checked AFTER the refusal (deep review M1): a refusal is terminal even if a plan file has since been removed, and its detail (file-controlled text) is never searched for removed paths | Unchanged |
 | serve | mid-stream | file removed | Unchanged: `FileVanishedError` (503 msgpack / truncated JSON / trailer); the refusal hook is not called | Unchanged |
 | serve, Arrow endpoint, `x-arc-decimal: exact` | — | — | Never reaches arcx (`decimalMode == decimalModeExact`), unchanged | Unchanged |
 | stock build (no `arcx_engine` tag) | — | — | `arcx_hook_stub.go` never calls the router; the router stub's `Run`/`RunArrow` return no refusal (`stub_test.go`). Untagged code compiles and is tested: `corrupt.go`, `refusal_reader.go`, `arcx_refusal.go`, the metrics labels (all zero) | — |
@@ -150,7 +148,8 @@ code changes, and `shadow` is now the remedy that release note names.
 | `served` doc: "an engine failure DURING the stream is served + query_engine_executions{arcx,failure}, never `error`" | A mid-stream engine error is still `served` | Same | Still true. A first-batch refusal moves from "served + failure" to `corrupt`/`limit` (eager), because `checkFirstBatch` now detects it before the hand-off. |
 | `QueryStream` now reads the first batch before returning | QueryStream returned without decoding (lazy scans) | `serveArcxArrowIPCResult`'s "streamCtx ended while the engine ran" check, TTFB, the shadow drain | Semantics unchanged: the first decode moves from the writer goroutine to the handler. A non-refusal first-batch outcome is replayed byte for byte. The removed-file path (#1357) still surfaces from `Err` (tested). |
 | `arcxengine.Query`/`QueryStream` `default: // C.ARCX_ERROR` comment rewritten | Any non-OK, non-UNSUPPORTED status is a plain error | Every caller | Still true, except status 3. Statuses 2, 4 and others stay plain (tested). |
-| `wrapVanishCheck` gains `onRefused` | — | vanished tests | The vanish classification is unchanged and runs first. |
+| `wrapVanishCheck` gains `onRefused` | — | vanished tests | The vanish classification is unchanged for every non-refusal error. A refusal is classified first and never searched for removed paths (deep review M1). |
+| Refusal checked before the removed-file check (`serveFailure`, `vanishCheckReader.Err`), deep review M1 | `vanishedPlanFile` searched every engine error's whole text, and a hit fell back to DuckDB | #1357's removed-file fallback | Still true for every non-refusal error. A refusal's detail holds file-controlled text (a column name), so searching it let a crafted name plus a removed plan file turn a refusal into a DuckDB fallback; a refusal is now terminal even if a plan file has been removed. |
 | shadow `shadowEngineError` skipped for refusals | Every shadow engine error re-ran DuckDB to compare error classes | `error_agree` (arcX ex-1) | ex-1's overflow errors are status 2, never 3, so `error_agree` is unaffected. |
 | Precedent cited: "500, as `storedFileFault`" | — | — | Grepped: `internal/database/duckdb_arrow.go` `storedFileFault` returns `DuckDBQueryErrorUnknown` → `queryFailureStatusCode` 500. |
 | Precedent cited: "interface like `vanishedPathError`" | — | — | `internal/api/arcx_vanished.go` `vanishedPathError` / `VanishedPath()`: same pattern. |
@@ -171,24 +170,21 @@ archive, not the main checkout's, is the one linked.
 
 **Standing rule: crafted, adversarial or crash-reproducing files never go into the
 public Arc repo, not even on a branch.** They live in the private arcX repo, under
-`tests/fixtures/cf1-arc` (branch `test/cf1-arc-fixtures`, arcX 8f6a1c5, with a
-provenance README). The tagged tests load them from `ARCX_FIXTURES`, or by default
-from `<arc>/../arcx/tests/fixtures/cf1-arc`, the sibling checkout the cgo build
-already assumes. When they are absent the tests SKIP LOUDLY: the skip message names
-the missing path, prints on the `--- SKIP` line of `go test -v`, and is also written to
-stderr. `TestCF1FixturesAbsentSkipLoudly` and `TestArcxCF1FixturesAbsentSkipLoudly` pin
-that skip. Arc CI never builds the `arcx_engine` tag, so it needs none of them.
+`tests/fixtures/cf1-arc` (arcX main, #168, with a provenance README). The tagged
+tests load them from `ARCX_FIXTURES`, or by default from
+`<arc>/../arcx/tests/fixtures/cf1-arc`, the sibling checkout the cgo build already
+assumes. Absent, the tagged tests FAIL with the missing path and the fix (a skip would
+leave a plain `go test` reading `ok` with the coverage gone);
+`ARCX_CF1_FIXTURES_OPTIONAL=1` turns that into a skip with the same message.
+`TestCF1FixturesAbsentFailLoudly` and `TestArcxCF1FixturesAbsentFailLoudly` pin both.
+Arc CI never builds the `arcx_engine` tag, so it needs none of them.
 
-This branch first committed them under `internal/arcxrouter/testdata/cf1`. The
-branch history was rewritten so that no commit carries them (see the record below).
-
-**Fixtures:**
-- `footer_overlap` (pg-1 overlap): written by the engine's own `cf1_corrupt_class.rs`
-  helpers, at 4,000 rows;
-- `page_snappy_1g` (hd-1b dz1, a 1 GiB SNAPPY claim) and `limit_delta_2e45` (hd-1b
-  dz3): copied from the engine repo;
-- `schema_depth_129` (sd-1, struct depth 129): written by the engine's
-  `common::deep` helpers.
+**Fixtures** (by role; tests and their output use only the role names):
+- `footer`: a footer whose column chunks overlap (pg-1), written by the engine's own
+  test helpers;
+- `page`: a page whose header contradicts its codec (hd-1b);
+- `delta-cap`: a delta page over arcx's 2^24-value cap (hd-1b);
+- `schema-depth`: a schema nested past arcx's 128-level cap (sd-1).
 
 **Untagged** (the default build and CI):
 - `arcxengine/corrupt_test.go`:
@@ -217,15 +213,15 @@ branch history was rewritten so that no commit carries them (see the record belo
 **Tagged, through the real engine** (`-tags=duckdb_arrow,arcx_engine`):
 - `arcxrouter/corrupt_tagged_test.go`:
   - `TestCF1ServeRefusalIsTerminal`, 12 cases: footer overlap × (count(*), sum,
-    GROUP BY, top-N, lazy scan); page × (sum, top-N, first-batch scan); delta 2^45 ×
-    (GROUP BY, filtered count, first-batch scan); depth 129 × count(*). For each:
+    GROUP BY, top-N, lazy scan); page × (sum, top-N, first-batch scan); delta-cap ×
+    (GROUP BY, filtered count, first-batch scan); schema-depth × count(*). For each:
     - `Run` and `RunArrow` return the refusal with the right kind;
     - `ServeStream` is never called;
     - the outcomes are `[corrupt|limit ×2]`;
     - the spy `OracleDB` gets 0 calls;
     - an Error log names the full path.
   - `TestCF1ServeMidStreamRefusal` (page, limit): a good 64-row-group file in hour 10
-    and the bomb in hour 11. Rows arrive first (deterministic: see the test comment),
+    and the refused file in hour 11. Rows arrive first (deterministic: see the test comment),
     then `Err` is the refusal with the base name. `stream_refused` is counted once
     across two `Err` reads, and the log's `files` holds the resolved full path.
     25/25 repeats green.
@@ -233,8 +229,11 @@ branch history was rewritten so that no commit carries them (see the record belo
     mid-stream): `error_corrupt` only, and the spy gets 0 calls.
   - `TestCF1PlainErrorStillFallsBack`: a junk file gives `error` ×2 in serve, a
     fallback, and in shadow `error` with exactly 1 DuckDB re-run.
-  - `TestCF1RemovedFileIsCheckedBeforeTheRefusal`: a refusal's path is visible to the
-    removed-file check, and the source order in `serveQuery` is pinned.
+  - `TestCF1RefusalIsCheckedBeforeTheRemovedFile` (deep review M1): a refusal whose
+    detail spells another plan file's path, with that file removed, is still the
+    refusal (`corrupt`, no DuckDB) at the entry, and stays the refusal
+    (`stream_refused`, never a removed-file error) mid-stream. The test first proves
+    the removed-file check alone would have matched the crafted detail.
 - `api/arcx_corrupt_e2e_tagged_test.go`, through the real handlers in serve mode:
   - **eager**: footer sum and count(*), page sum, page top-N, page first-batch scan,
     and depth-129 count(*), each × JSON, msgpack and Arrow. Every response is a 500
@@ -266,7 +265,7 @@ branch history was rewritten so that no commit carries them (see the record belo
 Serve:
 - footer sum and count, delta GROUP BY, delta filtered count (Arrow endpoint) and
   page sum: 500 with the typed line;
-- `SELECT c FROM pg` (good + bomb): JSON 131,072 rows, `truncated`, and the reason;
+- `SELECT c FROM pg` (a good file, then the refused one): JSON 131,072 rows, `truncated`, and the reason;
   msgpack 500; Arrow trailer
   `Arc-Stream-Truncated: arrow reader error after 104448 rows: arcx: corrupt …`;
 - metrics: `corrupt` 3, `limit` 2, `stream_refused` 4 of `served` 5. The fifth was a
@@ -287,13 +286,8 @@ Shadow:
     header;
   - the iceberg `TestGateReopenAbortedPromptPassIsRetried` flake is left alone, with
     real CI as the gate.
-- **History rewrite (fixtures out of the public repo):** the old branch commits
-  `e40fa4a0`..`1c7ac02b` (8 commits on `fcd2697a`) were rewritten with
-  `git filter-branch --index-filter 'git rm -r --cached --ignore-unmatch
-  internal/arcxrouter/testdata/cf1' -- origin/main..HEAD`.
-  - Only `e40fa4a0` added the four files. Every later commit carried them in its tree.
-  - They were public on the branch from the first push (2026-12-26 21:12:21 -06:00)
-    until the force-push.
+- Crafted test fixtures were briefly committed to a work branch and removed; they
+  now live in the private engine repo. See the standing rule.
 - No startup capability log (design 6).
 - **Known cosmetic:** the query registry stores failure text through
   `SanitizeErrText`, which masks quoted spans. Three of the refusal messages contain an

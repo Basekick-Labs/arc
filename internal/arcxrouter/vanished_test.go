@@ -207,9 +207,10 @@ func TestServePathsCheckForRemovedFiles(t *testing.T) {
 		})
 	}
 	// Both serve paths run the engine through serveQuery (which also counts the
-	// serve outcome), and serveQuery offers a QueryStream failure to the
-	// removed-file check before it can count an engine error.
-	for _, fn := range []string{"runServe", "RunArrow", "serveQuery"} {
+	// serve outcome), and serveQuery hands a non-decline failure to serveFailure,
+	// which offers it to the removed-file check before it can count an engine error
+	// (after the refusal check, cf-1: a refusal is never a removed file).
+	for _, fn := range []string{"runServe", "RunArrow", "serveQuery", "serveFailure"} {
 		if funcs[fn] == nil {
 			t.Fatalf("%s not found", fn)
 		}
@@ -219,8 +220,11 @@ func TestServePathsCheckForRemovedFiles(t *testing.T) {
 			t.Errorf("%s does not run the engine through serveQuery", fn)
 		}
 	}
-	if !calls("serveQuery", "logRemovedBeforeRead") {
-		t.Error("serveQuery does not offer a QueryStream error to logRemovedBeforeRead")
+	if !calls("serveQuery", "serveFailure") {
+		t.Error("serveQuery does not hand a QueryStream error to serveFailure")
+	}
+	if !calls("serveFailure", "logRemovedBeforeRead") {
+		t.Error("serveFailure does not offer a QueryStream error to logRemovedBeforeRead")
 	}
 	if !found("runServe", func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)

@@ -2054,13 +2054,18 @@ func (h Deps) serveQuery(d Decision, plan enginePlan, path string) (array.Record
 		h.logServeDecline(d, time.Since(t0), path, class, err)
 		return nil, nil
 	}
-	// The removed-file check runs before the refusal's: a refusal's text names the
-	// path, and a file that is gone can no longer be handed to DuckDB, which lists
-	// the files again.
-	if h.logRemovedBeforeRead(d, plan, err) {
-		h.Metrics.ArcxServeOutcome(d.Shape, metrics.ServeFileRemoved)
-		return nil, nil
-	}
+	return nil, h.serveFailure(d, plan, path, err)
+}
+
+// serveFailure files a serve-path engine failure that is not a decline: logged and
+// counted, and the refusal returned when it is one (nil: fall back to DuckDB).
+func (h Deps) serveFailure(d Decision, plan enginePlan, path string, err error) *arcxengine.ErrCorrupt {
+	// The refusal is checked BEFORE the removed-file check, and is terminal even if
+	// some plan file has since been removed. The removed-file check searches the
+	// error's whole text for a plan path, and a refusal's detail carries text read
+	// from the file (a column name): a crafted name spelling another plan file's path,
+	// with that file removed mid-query, would otherwise turn the refusal into a DuckDB
+	// fallback.
 	if refusal, ok := arcxengine.AsCorrupt(err); ok {
 		h.logServeRefusal(d, plan, path, refusal)
 		outcome := metrics.ServeCorrupt
@@ -2068,12 +2073,16 @@ func (h Deps) serveQuery(d Decision, plan enginePlan, path string) (array.Record
 			outcome = metrics.ServeLimit
 		}
 		h.Metrics.ArcxServeOutcome(d.Shape, outcome)
-		return nil, refusal
+		return refusal
+	}
+	if h.logRemovedBeforeRead(d, plan, err) {
+		h.Metrics.ArcxServeOutcome(d.Shape, metrics.ServeFileRemoved)
+		return nil
 	}
 	h.Logger.Error().Err(err).Str("shape", d.Shape).Str("sql", sqlutil.ForLog(plan.sql)).
 		Msg(path + ": engine ERROR; falling back to DuckDB")
 	h.Metrics.ArcxServeOutcome(d.Shape, metrics.ServeError)
-	return nil, nil
+	return nil
 }
 
 // logServeRefusal is the operator's record of a refused file: Error level, because

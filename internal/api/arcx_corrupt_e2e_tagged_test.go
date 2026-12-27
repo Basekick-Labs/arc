@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -25,9 +26,10 @@ import (
 // path records query_engine_executions{duckdb}, so a fallback would move it.
 //
 // The fixtures are the engine's crafted files. Only the footer, page and schema
-// files are used here: a fallback bug would hand them to DuckDB (256 MB limit),
-// which errors on them; the 2^45 delta file would abort the test process, so it is
-// covered at the router (corrupt_tagged_test.go), where a fallback only returns.
+// fixtures are used here: a fallback bug would hand them to DuckDB (256 MB limit),
+// which errors on them. Crafted files can exhaust memory or crash the process, so the
+// delta-cap fixture is covered at the router only (corrupt_tagged_test.go), where a
+// fallback only returns.
 
 func cf1Counters() (duckdb, arcxFail int64, serve map[string]int64) {
 	snap := metrics.Get().Snapshot()
@@ -36,53 +38,96 @@ func cf1Counters() (duckdb, arcxFail int64, serve map[string]int64) {
 	return duckdb, ex[metrics.QueryEngineArcx]["error"], snap["arcx_serve"].(map[string]int64)
 }
 
+// cf1FixtureFiles maps each fixture's role, the only name tests and their output
+// use, to its file in arcX's tests/fixtures/cf1-arc (described in its README).
+var cf1FixtureFiles = map[string]string{
+	"footer":       "footer_overlap.parquet",
+	"page":         "page_snappy_1g.parquet",
+	"delta-cap":    "limit_delta_2e45.parquet",
+	"schema-depth": "schema_depth_129.parquet",
+}
+
 // cf1FixtureDir is where the cf-1 crafted files live: the PRIVATE arcX repo's
-// tests/fixtures/cf1-arc. Arc is public and must not carry Parquet bombs (the 2^45
-// delta file aborts DuckDB). ARCX_FIXTURES names the directory; otherwise the sibling
-// arcX checkout the cgo build already assumes (arcxengine.go: <arc>/../arcx). Absent,
-// the test SKIPS, loudly, on stderr as well: only the arcx_engine-tagged build runs
-// these tests, and that build already needs the arcX checkout.
-func cf1FixtureDir(t *testing.T) string {
+// tests/fixtures/cf1-arc. Arc is public and must not carry them (crafted files can
+// exhaust memory or crash the process). ARCX_FIXTURES names the directory; otherwise
+// the sibling arcX checkout the cgo build already assumes (arcxengine.go:
+// <arc>/../arcx). Only the arcx_engine-tagged build runs these tests, and it already
+// needs that checkout, so absent fixtures FAIL the test, with the path and the fix: a
+// skip would leave a plain `go test` reading `ok` with the cf-1 coverage gone.
+// ARCX_CF1_FIXTURES_OPTIONAL=1 turns that into a skip, with the same message.
+func cf1FixtureDir(t testing.TB) string {
 	t.Helper()
 	dir, missing := cf1FixtureLookup()
-	if missing != "" {
-		msg := "SKIPPED " + t.Name() + ": " + missing
+	if missing == "" {
+		return dir
+	}
+	if os.Getenv("ARCX_CF1_FIXTURES_OPTIONAL") == "1" {
+		msg := "SKIPPED " + t.Name() + " (ARCX_CF1_FIXTURES_OPTIONAL=1): " + missing
 		fmt.Fprintln(os.Stderr, msg)
 		t.Skip(msg)
+		return ""
 	}
-	return dir
+	t.Fatalf("%s: %s; or set ARCX_CF1_FIXTURES_OPTIONAL=1 to skip these tests", t.Name(), missing)
+	return ""
 }
 
 // cf1FixtureLookup returns the fixture directory, or why it is unusable (naming
-// the path looked at).
+// the path looked at and how to fix it).
 func cf1FixtureLookup() (dir, missing string) {
 	dir = os.Getenv("ARCX_FIXTURES")
 	if dir == "" {
 		dir = filepath.Join("..", "..", "..", "arcx", "tests", "fixtures", "cf1-arc")
 	}
-	if _, err := os.Stat(filepath.Join(dir, "limit_delta_2e45.parquet")); err != nil {
-		return dir, fmt.Sprintf("the cf-1 fixtures are not at %s (set ARCX_FIXTURES to arcX's tests/fixtures/cf1-arc): %v", dir, err)
+	if _, err := os.Stat(filepath.Join(dir, "README.md")); err != nil {
+		return dir, fmt.Sprintf("the cf-1 fixtures are not at %s (%v): check out arcX beside Arc, or set ARCX_FIXTURES to arcX's tests/fixtures/cf1-arc", dir, err)
 	}
 	return dir, ""
 }
 
-// The skip is loud: with the fixtures absent, a test that needs them is SKIPPED (not
-// passed, not failed) with a message naming the missing path, which `go test -v`
-// prints on its --- SKIP line (and cf1FixtureDir also writes it to stderr).
-func TestArcxCF1FixturesAbsentSkipLoudly(t *testing.T) {
+// fixtureProbe is a testing.TB that records cf1FixtureDir's verdict. Fatalf and Skip
+// end the goroutine, as the real ones do.
+type fixtureProbe struct {
+	testing.TB
+	fatal, skip string
+}
+
+func (p *fixtureProbe) Helper()      {}
+func (p *fixtureProbe) Name() string { return "probe" }
+func (p *fixtureProbe) Fatalf(format string, args ...any) {
+	p.fatal = fmt.Sprintf(format, args...)
+	runtime.Goexit()
+}
+func (p *fixtureProbe) Skip(args ...any) {
+	p.skip = fmt.Sprint(args...)
+	runtime.Goexit()
+}
+
+func probeFixtureDir() *fixtureProbe {
+	p := &fixtureProbe{}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		cf1FixtureDir(p)
+	}()
+	<-done
+	return p
+}
+
+// Absent fixtures FAIL a tagged run, naming the missing path and the fix; only the
+// explicit opt-out turns that into a skip, with the same message.
+func TestArcxCF1FixturesAbsentFailLoudly(t *testing.T) {
 	absent := filepath.Join(t.TempDir(), "no-arcx-checkout")
 	t.Setenv("ARCX_FIXTURES", absent)
-	if _, missing := cf1FixtureLookup(); !strings.Contains(missing, absent) {
-		t.Fatalf("the skip reason does not name the missing path: %q", missing)
+	t.Setenv("ARCX_CF1_FIXTURES_OPTIONAL", "")
+	p := probeFixtureDir()
+	if p.skip != "" || !strings.Contains(p.fatal, absent) || !strings.Contains(p.fatal, "ARCX_FIXTURES") ||
+		!strings.Contains(p.fatal, "ARCX_CF1_FIXTURES_OPTIONAL=1") {
+		t.Fatalf("absent fixtures must fail with the path and the fix: fatal %q skip %q", p.fatal, p.skip)
 	}
-	var skipped, reached bool
-	t.Run("needs fixtures", func(st *testing.T) {
-		defer func() { skipped = st.Skipped() }()
-		cf1FixtureDir(st)
-		reached = true
-	})
-	if !skipped || reached {
-		t.Fatalf("absent fixtures: skipped %v, ran on %v; want a skip", skipped, reached)
+	t.Setenv("ARCX_CF1_FIXTURES_OPTIONAL", "1")
+	p = probeFixtureDir()
+	if p.fatal != "" || !strings.Contains(p.skip, absent) {
+		t.Fatalf("with the opt-out, absent fixtures must skip with the path: fatal %q skip %q", p.fatal, p.skip)
 	}
 }
 
@@ -94,7 +139,7 @@ func (e *fieldSchemaEnv) placeCF1(t *testing.T, hour, name string) string {
 	}
 	p := filepath.Join(dir, name+".parquet")
 	if name == "good" {
-		// 64 row groups, so the bomb in a later partition is decoded only after
+		// 64 row groups, so the refused file in a later partition is decoded only after
 		// dozens of good items: rows reach the client before the refusal (see the
 		// router's goodCF1SQL).
 		if _, err := e.duck.DB().Exec(`COPY (SELECT r::BIGINT AS a, (r % 7)::BIGINT AS b, (r % 11)::BIGINT AS c,
@@ -103,7 +148,7 @@ func (e *fieldSchemaEnv) placeCF1(t *testing.T, hour, name string) string {
 		}
 		return p
 	}
-	b, err := os.ReadFile(filepath.Join(cf1FixtureDir(t), name+".parquet"))
+	b, err := os.ReadFile(filepath.Join(cf1FixtureDir(t), cf1FixtureFiles[name]))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,18 +188,18 @@ func TestArcxCF1EagerRefusalOnEveryWireFormat(t *testing.T) {
 	for _, c := range []struct {
 		fixture, q, outcome, want string
 	}{
-		{"footer_overlap", "SELECT sum(a) FROM cpu", metrics.ServeCorrupt,
+		{"footer", "SELECT sum(a) FROM cpu", metrics.ServeCorrupt,
 			"arcx: corrupt or over-limit Parquet file (footer): column chunks overlap"},
-		{"footer_overlap", "SELECT count(*) FROM cpu", metrics.ServeCorrupt,
+		{"footer", "SELECT count(*) FROM cpu", metrics.ServeCorrupt,
 			"arcx: corrupt or over-limit Parquet file (footer): column chunks overlap"},
-		{"page_snappy_1g", "SELECT sum(c) FROM cpu", metrics.ServeCorrupt,
+		{"page", "SELECT sum(c) FROM cpu", metrics.ServeCorrupt,
 			"arcx: corrupt or over-limit Parquet file (page): a page contradicts its header or the Parquet format"},
-		{"page_snappy_1g", "SELECT id, c FROM cpu ORDER BY id DESC LIMIT 3", metrics.ServeCorrupt,
+		{"page", "SELECT id, c FROM cpu ORDER BY id DESC LIMIT 3", metrics.ServeCorrupt,
 			"arcx: corrupt or over-limit Parquet file (page): a page contradicts its header or the Parquet format"},
 		// The first batch of an unordered scan: refused before any byte is written.
-		{"page_snappy_1g", "SELECT c FROM cpu", metrics.ServeCorrupt,
+		{"page", "SELECT c FROM cpu", metrics.ServeCorrupt,
 			"arcx: corrupt or over-limit Parquet file (page): a page contradicts its header or the Parquet format"},
-		{"schema_depth_129", "SELECT count(*) FROM cpu", metrics.ServeLimit,
+		{"schema-depth", "SELECT count(*) FROM cpu", metrics.ServeLimit,
 			"arcx: corrupt or over-limit Parquet file (limit): the file's schema is nested or sized beyond arcx's limits"},
 	} {
 		t.Run(c.fixture+"/"+c.q, func(t *testing.T) {
@@ -206,7 +251,7 @@ func TestArcxCF1MidStreamRefusalKeepsTheStreamShapes(t *testing.T) {
 	const want = "arcx: corrupt or over-limit Parquet file (page): a page contradicts its header or the Parquet format"
 	e := newFieldSchemaEnv(t, fieldschema.Options{}, true)
 	e.placeCF1(t, "10", "good")
-	bomb := e.placeCF1(t, "11", "page_snappy_1g")
+	refused := e.placeCF1(t, "11", "page")
 	setArcxModeForTest(t, arcxrouter.ModeServe)
 	duck0, _, serve0 := cf1Counters()
 	const q = "SELECT c FROM cpu"
@@ -248,7 +293,7 @@ func TestArcxCF1MidStreamRefusalKeepsTheStreamShapes(t *testing.T) {
 			t.Fatal("the arrow body names the storage path")
 		}
 	}
-	if strings.Contains(j.TruncationReason, filepath.Base(bomb)) {
+	if strings.Contains(j.TruncationReason, filepath.Base(refused)) {
 		t.Fatalf("the base name reached the client: %q", j.TruncationReason)
 	}
 

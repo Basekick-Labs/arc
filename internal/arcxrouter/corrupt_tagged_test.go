@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -109,7 +110,7 @@ func newCF1Env(t *testing.T, mode Mode, files ...cf1Hour) *cf1Env {
 				t.Fatal(err)
 			}
 		default:
-			b, err := os.ReadFile(filepath.Join(cf1FixtureDir(t), f.file+".parquet"))
+			b, err := os.ReadFile(filepath.Join(cf1FixtureDir(t), cf1FixtureFiles[f.file]))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -133,53 +134,96 @@ func newCF1Env(t *testing.T, mode Mode, files ...cf1Hour) *cf1Env {
 	return e
 }
 
+// cf1FixtureFiles maps each fixture's role, the only name tests and their output
+// use, to its file in arcX's tests/fixtures/cf1-arc (described in its README).
+var cf1FixtureFiles = map[string]string{
+	"footer":       "footer_overlap.parquet",
+	"page":         "page_snappy_1g.parquet",
+	"delta-cap":    "limit_delta_2e45.parquet",
+	"schema-depth": "schema_depth_129.parquet",
+}
+
 // cf1FixtureDir is where the cf-1 crafted files live: the PRIVATE arcX repo's
-// tests/fixtures/cf1-arc. Arc is public and must not carry Parquet bombs (the 2^45
-// delta file aborts DuckDB). ARCX_FIXTURES names the directory; otherwise the sibling
-// arcX checkout the cgo build already assumes (arcxengine.go: <arc>/../arcx). Absent,
-// the test SKIPS, loudly, on stderr as well: only the arcx_engine-tagged build runs
-// these tests, and that build already needs the arcX checkout.
-func cf1FixtureDir(t *testing.T) string {
+// tests/fixtures/cf1-arc. Arc is public and must not carry them (crafted files can
+// exhaust memory or crash the process). ARCX_FIXTURES names the directory; otherwise
+// the sibling arcX checkout the cgo build already assumes (arcxengine.go:
+// <arc>/../arcx). Only the arcx_engine-tagged build runs these tests, and it already
+// needs that checkout, so absent fixtures FAIL the test, with the path and the fix: a
+// skip would leave a plain `go test` reading `ok` with the cf-1 coverage gone.
+// ARCX_CF1_FIXTURES_OPTIONAL=1 turns that into a skip, with the same message.
+func cf1FixtureDir(t testing.TB) string {
 	t.Helper()
 	dir, missing := cf1FixtureLookup()
-	if missing != "" {
-		msg := "SKIPPED " + t.Name() + ": " + missing
+	if missing == "" {
+		return dir
+	}
+	if os.Getenv("ARCX_CF1_FIXTURES_OPTIONAL") == "1" {
+		msg := "SKIPPED " + t.Name() + " (ARCX_CF1_FIXTURES_OPTIONAL=1): " + missing
 		fmt.Fprintln(os.Stderr, msg)
 		t.Skip(msg)
+		return ""
 	}
-	return dir
+	t.Fatalf("%s: %s; or set ARCX_CF1_FIXTURES_OPTIONAL=1 to skip these tests", t.Name(), missing)
+	return ""
 }
 
 // cf1FixtureLookup returns the fixture directory, or why it is unusable (naming
-// the path looked at).
+// the path looked at and how to fix it).
 func cf1FixtureLookup() (dir, missing string) {
 	dir = os.Getenv("ARCX_FIXTURES")
 	if dir == "" {
 		dir = filepath.Join("..", "..", "..", "arcx", "tests", "fixtures", "cf1-arc")
 	}
-	if _, err := os.Stat(filepath.Join(dir, "limit_delta_2e45.parquet")); err != nil {
-		return dir, fmt.Sprintf("the cf-1 fixtures are not at %s (set ARCX_FIXTURES to arcX's tests/fixtures/cf1-arc): %v", dir, err)
+	if _, err := os.Stat(filepath.Join(dir, "README.md")); err != nil {
+		return dir, fmt.Sprintf("the cf-1 fixtures are not at %s (%v): check out arcX beside Arc, or set ARCX_FIXTURES to arcX's tests/fixtures/cf1-arc", dir, err)
 	}
 	return dir, ""
 }
 
-// The skip is loud: with the fixtures absent, a test that needs them is SKIPPED (not
-// passed, not failed) with a message naming the missing path, which `go test -v`
-// prints on its --- SKIP line (and cf1FixtureDir also writes it to stderr).
-func TestCF1FixturesAbsentSkipLoudly(t *testing.T) {
+// fixtureProbe is a testing.TB that records cf1FixtureDir's verdict. Fatalf and Skip
+// end the goroutine, as the real ones do.
+type fixtureProbe struct {
+	testing.TB
+	fatal, skip string
+}
+
+func (p *fixtureProbe) Helper()      {}
+func (p *fixtureProbe) Name() string { return "probe" }
+func (p *fixtureProbe) Fatalf(format string, args ...any) {
+	p.fatal = fmt.Sprintf(format, args...)
+	runtime.Goexit()
+}
+func (p *fixtureProbe) Skip(args ...any) {
+	p.skip = fmt.Sprint(args...)
+	runtime.Goexit()
+}
+
+func probeFixtureDir() *fixtureProbe {
+	p := &fixtureProbe{}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		cf1FixtureDir(p)
+	}()
+	<-done
+	return p
+}
+
+// Absent fixtures FAIL a tagged run, naming the missing path and the fix; only the
+// explicit opt-out turns that into a skip, with the same message.
+func TestCF1FixturesAbsentFailLoudly(t *testing.T) {
 	absent := filepath.Join(t.TempDir(), "no-arcx-checkout")
 	t.Setenv("ARCX_FIXTURES", absent)
-	if _, missing := cf1FixtureLookup(); !strings.Contains(missing, absent) {
-		t.Fatalf("the skip reason does not name the missing path: %q", missing)
+	t.Setenv("ARCX_CF1_FIXTURES_OPTIONAL", "")
+	p := probeFixtureDir()
+	if p.skip != "" || !strings.Contains(p.fatal, absent) || !strings.Contains(p.fatal, "ARCX_FIXTURES") ||
+		!strings.Contains(p.fatal, "ARCX_CF1_FIXTURES_OPTIONAL=1") {
+		t.Fatalf("absent fixtures must fail with the path and the fix: fatal %q skip %q", p.fatal, p.skip)
 	}
-	var skipped, reached bool
-	t.Run("needs fixtures", func(st *testing.T) {
-		defer func() { skipped = st.Skipped() }()
-		cf1FixtureDir(st)
-		reached = true
-	})
-	if !skipped || reached {
-		t.Fatalf("absent fixtures: skipped %v, ran on %v; want a skip", skipped, reached)
+	t.Setenv("ARCX_CF1_FIXTURES_OPTIONAL", "1")
+	p = probeFixtureDir()
+	if p.fatal != "" || !strings.Contains(p.skip, absent) {
+		t.Fatalf("with the opt-out, absent fixtures must skip with the path: fatal %q skip %q", p.fatal, p.skip)
 	}
 }
 
@@ -188,10 +232,10 @@ func twoDigits(n int) string { return string([]byte{byte('0' + n/10), byte('0' +
 // goodCF1SQL writes a clean file holding every fixture's columns (a, b, c, id, g, s),
 // so a union with any fixture is name-compatible, in 64 row groups. The row groups
 // are what makes "rows, then the refusal" deterministic: the engine's unordered scan
-// hands row-group items, in plan order, to at most 16 workers, so with the bomb in a
+// hands row-group items, in plan order, to at most 16 workers, so with the refused file in a
 // later partition its item is claimed only after dozens of good ones, and the first
 // batch the reader sees is always good. (With one good row group the two items race,
-// and the bomb's header check usually wins: the first-batch case.)
+// and the refused file's header check usually wins: the first-batch case.)
 const goodCF1SQL = `COPY (SELECT r::BIGINT AS a, (r %% 7)::BIGINT AS b, (r %% 11)::BIGINT AS c, r::BIGINT AS id,
 	'g' || (r %% 3) AS g, 'v' || (r %% 5) AS s FROM range(131072) t(r)) TO '%s' (FORMAT parquet, ROW_GROUP_SIZE 2048)`
 
@@ -244,24 +288,24 @@ func TestCF1ServeRefusalIsTerminal(t *testing.T) {
 		fixture, kind, msg, outcome string
 		queries                     []string
 	}{
-		{"footer_overlap", arcxengine.KindFooter, footerMsg, metrics.ServeCorrupt, []string{
+		{"footer", arcxengine.KindFooter, footerMsg, metrics.ServeCorrupt, []string{
 			"SELECT count(*) FROM m",
 			"SELECT sum(a) FROM m",
 			"SELECT b, count(*) FROM m GROUP BY b",
 			"SELECT a, b FROM m ORDER BY a DESC LIMIT 3",
 			"SELECT a FROM m", // lazy, but the footer is read before the stream exists
 		}},
-		{"page_snappy_1g", arcxengine.KindPage, pageMsg, metrics.ServeCorrupt, []string{
+		{"page", arcxengine.KindPage, pageMsg, metrics.ServeCorrupt, []string{
 			"SELECT sum(c) FROM m",
 			"SELECT id, c FROM m ORDER BY id DESC LIMIT 3",
 			"SELECT c FROM m", // the first batch: refused before any byte
 		}},
-		{"limit_delta_2e45", arcxengine.KindLimit, limitMsg, metrics.ServeLimit, []string{
+		{"delta-cap", arcxengine.KindLimit, limitMsg, metrics.ServeLimit, []string{
 			"SELECT s, count(*) FROM m GROUP BY s",
 			"SELECT count(*) FROM m WHERE s = 'v1'",
 			"SELECT s FROM m", // the first batch
 		}},
-		{"schema_depth_129", arcxengine.KindLimit, depthMsg, metrics.ServeLimit, []string{
+		{"schema-depth", arcxengine.KindLimit, depthMsg, metrics.ServeLimit, []string{
 			"SELECT count(*) FROM m",
 		}},
 	} {
@@ -313,8 +357,8 @@ func TestCF1ServeRefusalIsTerminal(t *testing.T) {
 // Err is read, logged with the full path resolved from the base name; no DuckDB.
 func TestCF1ServeMidStreamRefusal(t *testing.T) {
 	for _, c := range []struct{ fixture, kind, col string }{
-		{"page_snappy_1g", arcxengine.KindPage, "c"},
-		{"limit_delta_2e45", arcxengine.KindLimit, "s"},
+		{"page", arcxengine.KindPage, "c"},
+		{"delta-cap", arcxengine.KindLimit, "s"},
 	} {
 		t.Run(c.fixture, func(t *testing.T) {
 			e := newCF1Env(t, ModeServe, cf1Hour{10, "good"}, cf1Hour{11, c.fixture})
@@ -359,10 +403,10 @@ func TestCF1ShadowSkipsTheDuckDBRerun(t *testing.T) {
 		files []cf1Hour
 		q     string
 	}{
-		{"eager footer", []cf1Hour{{10, "footer_overlap"}}, "SELECT sum(a) FROM m"},
-		{"eager limit", []cf1Hour{{10, "limit_delta_2e45"}}, "SELECT s, count(*) FROM m GROUP BY s"},
-		{"first batch", []cf1Hour{{10, "page_snappy_1g"}}, "SELECT c FROM m"},
-		{"mid-stream", []cf1Hour{{10, "good"}, {11, "page_snappy_1g"}}, "SELECT c FROM m"},
+		{"eager footer", []cf1Hour{{10, "footer"}}, "SELECT sum(a) FROM m"},
+		{"eager limit", []cf1Hour{{10, "delta-cap"}}, "SELECT s, count(*) FROM m GROUP BY s"},
+		{"first batch", []cf1Hour{{10, "page"}}, "SELECT c FROM m"},
+		{"mid-stream", []cf1Hour{{10, "good"}, {11, "page"}}, "SELECT c FROM m"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			e := newCF1Env(t, ModeShadow, c.files...)
@@ -409,36 +453,61 @@ func TestCF1PlainErrorStillFallsBack(t *testing.T) {
 	}
 }
 
-// A refused file that is gone by the time the error is classified falls back as a
-// removed file: the removed-file check runs first, on the path in the refusal's text.
-func TestCF1RemovedFileIsCheckedBeforeTheRefusal(t *testing.T) {
-	e := newCF1Env(t, ModeServe, cf1Hour{10, "page_snappy_1g"})
+// A refusal is terminal even when a plan file has been removed, and its detail is
+// never searched for removed paths. The detail carries text read from the file (a
+// column name): a crafted name that spells another plan file's path, with that file
+// removed mid-query, must not turn the refusal into a DuckDB fallback. The refusal
+// here is the engine's own shape, with the crafted column in its detail.
+func TestCF1RefusalIsCheckedBeforeTheRemovedFile(t *testing.T) {
+	e := newCF1Env(t, ModeServe, cf1Hour{10, "page"}, cf1Hour{11, "good"})
 	d := e.decide(t, "SELECT sum(c) FROM m")
 	plan, ok := e.deps.planEngine(context.Background(), d)
-	if !ok {
-		t.Fatal("not planned")
+	if !ok || len(plan.entries) != 2 {
+		t.Fatalf("not planned over both files: %v %v", ok, plan.entries)
 	}
-	refusal := &arcxengine.ErrCorrupt{Kind: arcxengine.KindPage, Msg: pageMsg,
-		Detail: "decode " + e.paths["page_snappy_1g"] + ": row group 0 column c page 0: …; corrupt file"}
-	if e.deps.logRemovedBeforeRead(d, plan, refusal) {
-		t.Fatal("a present file read as removed")
-	}
-	if err := os.Remove(e.paths["page_snappy_1g"]); err != nil {
+	other := e.paths["good"]
+	crafted := &arcxengine.ErrCorrupt{Kind: arcxengine.KindPage, Msg: pageMsg,
+		Detail: "decode " + e.paths["page"] + ": row group 0 column " + other + " page 0: SNAPPY preamble says 8007 bytes, the header 1073741824; corrupt file"}
+	if err := os.Remove(other); err != nil {
 		t.Fatal(err)
 	}
-	if !e.deps.logRemovedBeforeRead(d, plan, refusal) {
-		t.Fatal("a refusal's path must be visible to the removed-file check")
+	// The removed-file check alone WOULD match the crafted detail: the probe is real.
+	if !e.deps.logRemovedBeforeRead(d, plan, crafted) {
+		t.Fatal("probe is vacuous: the removed-file check does not see the crafted path")
 	}
-	src, err := os.ReadFile("router.go")
-	if err != nil {
-		t.Fatal(err)
+	e.log.Reset()
+	got := e.deps.serveFailure(d, plan, "arcx serve", crafted)
+	if got != crafted {
+		t.Fatalf("serveFailure = %v, want the refusal (never a removed-file fallback)", got)
 	}
-	body := string(src)
-	i := strings.Index(body, "func (h Deps) serveQuery(")
-	body = body[i:]
-	body = body[:strings.Index(body[1:], "\nfunc ")+1]
-	removed, corrupt := strings.Index(body, "h.logRemovedBeforeRead("), strings.Index(body, "arcxengine.AsCorrupt(err)")
-	if removed < 0 || corrupt < 0 || removed > corrupt {
-		t.Fatalf("serveQuery must check a removed file (%d) before a refusal (%d)", removed, corrupt)
+	e.wantOutcomes(t, metrics.ServeCorrupt)
+	if strings.Contains(e.log.String(), "was removed") {
+		t.Fatalf("the refusal was filed as a removed file:\n%s", e.log.String())
 	}
+	if n := e.spy.count(); n != 0 {
+		t.Fatalf("DuckDB was called %d times", n)
+	}
+
+	// Mid-stream, the same: the stream's refusal stays the refusal, counted
+	// stream_refused, never a *FileVanishedError (a msgpack 503 retry).
+	e.rec.outcomes = nil
+	r := e.deps.vanishChecked(&erroringRecordReader{err: crafted}, d, plan)
+	err := r.Err()
+	if c, ok := arcxengine.AsCorrupt(err); !ok || c != crafted {
+		t.Fatalf("stream Err = %T %v, want the refusal", err, err)
+	}
+	var vanished *FileVanishedError
+	if errors.As(err, &vanished) {
+		t.Fatal("a stream refusal was reported as a removed file")
+	}
+	e.wantOutcomes(t, metrics.ServeStreamRefused)
 }
+
+// erroringRecordReader is an engine stream that ends at once with err.
+type erroringRecordReader struct {
+	array.RecordReader
+	err error
+}
+
+func (r *erroringRecordReader) Next() bool { return false }
+func (r *erroringRecordReader) Err() error { return r.err }

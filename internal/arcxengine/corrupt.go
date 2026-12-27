@@ -47,13 +47,13 @@ func corruptKind(token string) string {
 // and numbers, and belongs in the operator's log only. Mid-stream the engine sends
 // no detail, only the file's base name, which is what Detail then holds.
 //
-// Error() is the client message on its FIRST line and the detail after a newline.
-// Both halves matter: every sanitiser Arc writes a response or a registry entry
-// through (SanitizeErrText) keeps the first line only, so the detail cannot reach a
-// client by that road; and the full path in the text is what lets the router's
-// removed-file check (vanishedPlanFile) recognise a refusal of a file that is gone.
-// A sink that builds client text itself must use ClientMessage, never Error: the
-// response helper (ClientErrText) keeps five lines.
+// Error() is the client message on its FIRST line and the detail after a newline,
+// so a log line carries the detail, while every sanitiser Arc writes a response or a
+// registry entry through (SanitizeErrText) keeps the first line only. A sink that
+// builds client text itself must use ClientMessage, never Error: the response helper
+// (ClientErrText) keeps five lines. The detail holds text read from the file (a
+// column name): never search it for anything that changes control flow (the router
+// checks a refusal before its removed-file check for that reason).
 type ErrCorrupt struct {
 	Kind   string
 	Msg    string
@@ -163,7 +163,9 @@ func streamRefusal(err error) (*ErrCorrupt, bool) {
 		return nil, false
 	}
 	var base string
-	if i := strings.LastIndex(msg, " (file "); i >= 0 && strings.HasSuffix(msg, ")") {
+	// The FIRST " (file ": the engine's message is fixed text without one, and the
+	// base name can itself contain " (file " (a file named "a (file b).parquet").
+	if i := strings.Index(msg, " (file "); i >= 0 && strings.HasSuffix(msg, ")") {
 		base = msg[i+len(" (file ") : len(msg)-1]
 		msg = msg[:i]
 	}

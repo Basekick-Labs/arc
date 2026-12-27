@@ -95,8 +95,8 @@ type vanishCheckReader struct {
 
 // wrapVanishCheck wraps an engine reader for the plan it was built from.
 // onVanished, if set, is called once when the evidence is found. onRefused, if
-// set, is called once when the stream's error is instead an engine refusal
-// (cf-1); the error is returned unchanged.
+// set, is called once when the stream's error is an engine refusal (cf-1), which
+// is never classified as a removed file; the error is returned unchanged.
 func wrapVanishCheck(r array.RecordReader, basePath string, entries []string, onVanished func(path string, cause error), onRefused func(*arcxengine.ErrCorrupt)) array.RecordReader {
 	return &vanishCheckReader{RecordReader: r, basePath: basePath, entries: entries, onVanished: onVanished, onRefused: onRefused}
 }
@@ -111,13 +111,17 @@ func (r *vanishCheckReader) Err() error {
 	}
 	r.once.Do(func() {
 		r.err = inner
-		if p, ok := vanishedPlanFile(inner, r.basePath, r.entries); ok {
+		// A refusal first, never searched for removed paths (its text holds content
+		// read from the file; serveQuery has the same order and the reason).
+		if refusal, ok := arcxengine.AsCorrupt(inner); ok {
+			if r.onRefused != nil {
+				r.onRefused(refusal)
+			}
+		} else if p, ok := vanishedPlanFile(inner, r.basePath, r.entries); ok {
 			if r.onVanished != nil {
 				r.onVanished(p, inner)
 			}
 			r.err = &FileVanishedError{Path: p, Cause: inner}
-		} else if refusal, ok := arcxengine.AsCorrupt(inner); ok && r.onRefused != nil {
-			r.onRefused(refusal)
 		}
 	})
 	return r.err
