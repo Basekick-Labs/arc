@@ -2079,32 +2079,37 @@ func (h Deps) serveQuery(d Decision, plan enginePlan, path string) (array.Record
 // logServeRefusal is the operator's record of a refused file: Error level, because
 // every serve-mode query that reads the file now fails until it is removed or
 // rewritten, and the detail in its own field, because the global error marshaller
-// keeps only Err()'s first line. At the entry the detail names the full path; a
-// mid-stream refusal carries only the base name, which is resolved against the
-// query's own file list (refusedPlanFiles).
+// keeps only Err()'s first line. An entry refusal's detail names the full path; a
+// stream refusal (here, one on the first batch; later ones in vanishChecked)
+// carries only the base name, resolved against the query's own file list.
 func (h Deps) logServeRefusal(d Decision, plan enginePlan, path string, refusal *arcxengine.ErrCorrupt) {
-	ev := h.Logger.Error().Str("shape", d.Shape).Str("kind", refusal.Kind).Str("refusal", refusal.Msg).
-		Str("detail", refusal.Detail)
-	if files := refusedPlanFiles(refusal, plan); len(files) > 0 {
+	logRefusal(h.Logger.Error().Str("sql", sqlutil.ForLog(plan.sql)), d.Shape, path,
+		refusedPlanFiles(refusal, plan.basePath, plan.entries), refusal)
+}
+
+// logRefusal writes the refusal line. files, when set, are the plan files a
+// mid-stream refusal's base name resolves to (refusedPlanFiles).
+func logRefusal(ev *zerolog.Event, shape, path string, files []string, refusal *arcxengine.ErrCorrupt) {
+	ev = ev.Str("shape", shape).Str("kind", refusal.Kind).Str("refusal", refusal.Msg).Str("detail", refusal.Detail)
+	if len(files) > 0 {
 		ev = ev.Strs("files", files)
 	}
-	ev.Str("sql", sqlutil.ForLog(plan.sql)).
-		Msg(path + ": engine REFUSED a file (corrupt or over a decode limit); the query fails, NOT handed to DuckDB. Remove or rewrite the file named in detail/files")
+	ev.Msg(path + ": engine REFUSED a file (corrupt or over a decode limit); the query fails, NOT handed to DuckDB. Remove or rewrite the file named in detail/files")
 }
 
 // refusedPlanFiles is the plan's file(s) whose base name is a mid-stream refusal's
 // detail (the stream carrier names no directory). Usually one; several only if two
 // partitions hold files of the same name. Empty for an entry refusal, whose detail
 // already holds the path.
-func refusedPlanFiles(refusal *arcxengine.ErrCorrupt, plan enginePlan) []string {
+func refusedPlanFiles(refusal *arcxengine.ErrCorrupt, basePath string, entries []string) []string {
 	base := refusal.Detail
 	if base == "" || strings.ContainsAny(base, "/\\\n") {
 		return nil
 	}
 	var out []string
-	for _, e := range plan.entries {
+	for _, e := range entries {
 		if filepath.Base(e) == base {
-			out = append(out, plan.basePath+"/"+e)
+			out = append(out, basePath+"/"+e)
 		}
 	}
 	return out
@@ -2157,12 +2162,16 @@ func (h Deps) logServeDecline(d Decision, elapsed time.Duration, path, class str
 // mid-stream shape (a truncated JSON body, a msgpack 500, the Arrow IPC
 // truncation trailer), with the refusal's client line as its reason.
 func (h Deps) vanishChecked(r array.RecordReader, d Decision, plan enginePlan) array.RecordReader {
-	shape, logger, m := d.Shape, h.Logger, h.Metrics // the closures live as long as the stream
-	return wrapVanishCheck(r, plan.basePath, plan.entries, func(path string, cause error) {
+	// The closures live as long as the stream: they capture what they use, not the
+	// Deps, the Decision or the plan's SQL (a path-array-sized string). The mid-stream
+	// refusal line names the files instead of the SQL.
+	shape, logger, m := d.Shape, h.Logger, h.Metrics
+	basePath, entries := plan.basePath, plan.entries
+	return wrapVanishCheck(r, basePath, entries, func(path string, cause error) {
 		logger.Warn().Err(cause).Str("shape", shape).Str("path", path).
 			Msg("arcx serve: a file the query was reading was removed while it ran (compaction, retention or a delete); the client is told to retry")
 	}, func(refusal *arcxengine.ErrCorrupt) {
-		h.logServeRefusal(d, plan, "arcx serve (mid-stream)", refusal)
+		logRefusal(logger.Error(), shape, "arcx serve (mid-stream)", refusedPlanFiles(refusal, basePath, entries), refusal)
 		m.ArcxServeOutcome(shape, metrics.ServeStreamRefused)
 	})
 }
