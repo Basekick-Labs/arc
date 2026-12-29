@@ -187,6 +187,9 @@ func (s *Subscriber) Start() error {
 	if s.topicMappingErr != nil {
 		return fmt.Errorf("invalid topic mapping: %w", s.topicMappingErr)
 	}
+	if err := checkRoutable(s.config.Topics); err != nil {
+		return err
+	}
 
 	s.mu.Lock()
 	if s.running {

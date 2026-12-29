@@ -212,19 +212,28 @@ func validateTopicFilter(filter string) error {
 	if len(filter) > MaxTopicLength {
 		return fmt.Errorf("topic mapping filter exceeds %d characters", MaxTopicLength)
 	}
+	if problem := topicFilterProblem(filter); problem != "" {
+		return fmt.Errorf("topic mapping filter %q %s", filter, problem)
+	}
+	return nil
+}
+
+// topicFilterProblem says what makes filter not a valid MQTT topic filter, or
+// "" if nothing does.
+func topicFilterProblem(filter string) string {
 	if strings.IndexByte(filter, 0) >= 0 {
-		return errors.New("topic mapping filter cannot contain a null character")
+		return "cannot contain a null character"
 	}
 	levels := strings.Split(filter, "/")
 	for i, level := range levels {
 		if strings.Contains(level, "#") && (level != "#" || i != len(levels)-1) {
-			return fmt.Errorf("topic mapping filter %q has an invalid # wildcard", filter)
+			return "has an invalid # wildcard"
 		}
 		if strings.Contains(level, "+") && level != "+" {
-			return fmt.Errorf("topic mapping filter %q has an invalid + wildcard", filter)
+			return "has an invalid + wildcard"
 		}
 	}
-	return nil
+	return ""
 }
 
 func validateTopicRule(filter string, rule TopicMappingRule) error {
