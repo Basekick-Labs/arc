@@ -88,7 +88,7 @@ func TestQueuedMessagesAreIngestedBeforeResubscribe(t *testing.T) {
 			defer buf.Close()
 			s := NewSubscriber(&Subscription{
 				ID: "s", Name: "s", Broker: "tcp://" + ln.Addr().String(), ClientID: "c", Database: "iot",
-				Topics: []string{"other/#", topic}, QoS: 1, KeepAliveSeconds: 60, ConnectTimeoutSeconds: 5,
+				Topics: []string{"other/#", topic, "plant/#/refused"}, QoS: 1, KeepAliveSeconds: 60, ConnectTimeoutSeconds: 5,
 			}, buf, nil, nil, zerolog.Nop())
 			if err := s.Start(); err != nil {
 				t.Fatal(err)

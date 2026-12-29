@@ -213,6 +213,11 @@ func (s *Subscriber) Start() error {
 	// A message without a handler is not acknowledged, and enough of those fill
 	// the broker's in-flight window, which stops the delivery.
 	for _, topic := range s.config.Topics {
+		// Subscribe refuses a filter with levels after a "#"; AddRoute would
+		// match it as if they were not there.
+		if strings.Contains(topic, "#/") {
+			continue
+		}
 		s.client.AddRoute(routeFilter(topic), s.onMessage)
 	}
 

@@ -8836,10 +8836,10 @@ an unbounded operation.
 
 ## Bug fixes
 
-### Fix: MQTT messages queued at the broker are ingested after a restart ([#2144](https://github.com/Basekick-Labs/arc/issues/2144))
+### Fix: MQTT messages queued at the broker are ingested after a crash or a lost connection ([#2144](https://github.com/Basekick-Labs/arc/issues/2144))
 
-With `clean_session = false`, a broker sends the messages it queued while Arc
-was away as soon as Arc reconnects. Those that arrived before Arc had
+With `clean_session = false`, a broker sends the messages it queued after a
+crash or a lost connection as soon as Arc reconnects. Those that arrived before Arc had
 subscribed to their topic again were neither ingested nor acknowledged. With
 enough of them the broker stopped delivering, while the subscription still
 showed as running. Arc now handles them from the start of the connection.
