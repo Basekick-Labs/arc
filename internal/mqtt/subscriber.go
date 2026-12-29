@@ -208,6 +208,14 @@ func (s *Subscriber) Start() error {
 	}
 	s.client = newClient(opts)
 
+	// The handlers go in before the connection: a broker that kept the session
+	// sends its queued messages at once, before onConnect has subscribed again.
+	// A message without a handler is not acknowledged, and enough of those fill
+	// the broker's in-flight window, which stops the delivery.
+	for _, topic := range s.config.Topics {
+		s.client.AddRoute(routeFilter(topic), s.onMessage)
+	}
+
 	// Connect. The broker URL is logged without its password or query
 	// values: validateBrokerURL accepts userinfo (#1619).
 	s.logger.Info().Str("broker", redactBrokerURL(s.config.Broker)).Bool("clean_session", s.config.CleanSession).Msg("Connecting to MQTT broker")
@@ -240,6 +248,18 @@ func (s *Subscriber) Start() error {
 	s.updateStatus(StatusRunning, "")
 
 	return nil
+}
+
+// routeFilter is the filter messages of a subscription to topic are matched
+// with: without the prefix of a shared subscription, as paho's Subscribe
+// routes them. The two must agree, or a message gets two handlers.
+func routeFilter(topic string) string {
+	if strings.HasPrefix(topic, "$share/") {
+		if parts := strings.SplitN(topic, "/", 3); len(parts) == 3 {
+			topic = parts[2]
+		}
+	}
+	return strings.TrimPrefix(topic, "$queue/")
 }
 
 // Stop disconnects from the MQTT broker
