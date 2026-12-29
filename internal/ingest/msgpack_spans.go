@@ -25,6 +25,27 @@ const msgpackMaxDepth = 64
 // if the value is truncated, uses the reserved code 0xc1, declares more bytes
 // or elements than are left, or nests deeper than msgpackMaxDepth.
 func msgpackValueEnd(data []byte, pos int) (int, bool) {
+	return msgpackWalk(data, pos, nil)
+}
+
+// PayloadShape counts what a decoded payload is made of, for estimating the
+// memory it takes before it is decoded.
+type PayloadShape struct {
+	Containers int64 // maps and arrays
+	Values     int64 // map keys, map values and array elements
+}
+
+// MsgpackShape is the shape of the value at the start of data, or false where
+// msgpackValueEnd refuses it. It allocates nothing.
+func MsgpackShape(data []byte) (PayloadShape, bool) {
+	var shape PayloadShape
+	_, ok := msgpackWalk(data, 0, &shape)
+	return shape, ok
+}
+
+// msgpackWalk is msgpackValueEnd, adding what it walks to shape when that is
+// not nil.
+func msgpackWalk(data []byte, pos int, shape *PayloadShape) (int, bool) {
 	// open[i] is how many values are still to walk at nesting level i.
 	var openBuf [msgpackMaxDepth + 1]int
 	open := openBuf[:1]
@@ -42,6 +63,9 @@ func msgpackValueEnd(data []byte, pos int) (int, bool) {
 		pos++
 		var n uint64     // payload bytes after the header
 		var elems uint64 // child values (arrays: n, maps: 2n)
+		if shape != nil && (c >= 0x80 && c <= 0x9f || c >= 0xdc && c <= 0xdf) {
+			shape.Containers++
+		}
 		switch {
 		case c <= 0x7f, c >= 0xe0, c == 0xc0, c == 0xc2, c == 0xc3:
 		case c >= 0x80 && c <= 0x8f:
@@ -113,6 +137,9 @@ func msgpackValueEnd(data []byte, pos int) (int, bool) {
 			return 0, false
 		}
 		pos += int(n)
+		if shape != nil {
+			shape.Values += int64(elems)
+		}
 		if elems > 0 {
 			if len(open) > msgpackMaxDepth {
 				return 0, false

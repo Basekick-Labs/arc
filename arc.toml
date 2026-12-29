@@ -455,6 +455,24 @@ enabled = true
 # -----------------------------------------------------------------------------
 [mqtt]
 enabled = false
+#
+# Memory limits. The largest message payload accepted (1KB-256MB). A larger
+# message is acknowledged, dropped and logged, and counted in the
+# subscription's messages_failed.
+# max_message_bytes = "1MB"
+#
+# Payloads read from brokers and not yet handled, over all subscriptions. When
+# it is full, further messages wait at the broker. Room is taken when a message
+# starts to arrive, so keep it many times max_message_bytes: then one slow
+# connection does not hold up the others. At least max_message_bytes.
+# max_queued_bytes = "16MB"
+#
+# Estimated memory of the messages being decoded and written at once, over all
+# subscriptions (at least 1MB). Decoded, a message takes many times its payload:
+# many small records take the most. A message waits for room; one estimated over
+# the whole limit by itself is dropped, logged and counted the same way. Raise
+# it together with max_message_bytes. The defaults suit a node with 1 GB.
+# max_decode_bytes = "128MB"
 
 # -----------------------------------------------------------------------------
 # Query

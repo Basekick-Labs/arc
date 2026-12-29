@@ -44,6 +44,11 @@ type Subscriber struct {
 	// otherwise.
 	newClient   func(*pahomqtt.ClientOptions) pahomqtt.Client
 	arrowBuffer *ingest.ArrowBuffer
+	// limiter bounds the memory messages take; shared by every subscription
+	// of a manager.
+	limiter *limiter
+	// conn is the current connection, whose queued bytes onMessage gives back.
+	conn atomic.Pointer[limitedConn]
 	// nameWarned rate-limits the warning for a dropped field name (#1342).
 	nameWarnMu     sync.Mutex
 	nameWarned     map[string]time.Time
@@ -90,6 +95,7 @@ func NewSubscriber(
 		topicMappingRules: topicMappingRules,
 		topicMappingErr:   topicMappingErr,
 		arrowBuffer:       arrowBuffer,
+		limiter:           newLimiter(DefaultLimits()),
 		encryptor:         encryptor,
 		onStatusChange:    onStatusChange,
 		logger:            logger.With().Str("subscription_id", config.ID).Str("subscription_name", config.Name).Logger(),
@@ -340,6 +346,9 @@ func (s *Subscriber) buildClientOptions() (*pahomqtt.ClientOptions, error) {
 
 	// Keep alive
 	opts.SetKeepAlive(time.Duration(s.config.KeepAliveSeconds) * time.Second)
+	// The answer to a ping is read after the messages ahead of it, which may be
+	// waiting for room (limiter): paho's 10 s would drop a healthy connection.
+	opts.SetPingTimeout(pingTimeout)
 	opts.SetConnectTimeout(time.Duration(s.config.ConnectTimeoutSeconds) * time.Second)
 
 	// Auto reconnect
@@ -371,6 +380,15 @@ func (s *Subscriber) buildClientOptions() (*pahomqtt.ClientOptions, error) {
 	opts.SetOnConnectHandler(s.onConnect)
 	opts.SetConnectionLostHandler(s.onConnectionLost)
 	opts.SetReconnectingHandler(s.onReconnecting)
+
+	// Message sizes are checked on the connection (limitedConn).
+	opts.SetCustomOpenConnectionFn(s.openConnection)
+	opts.SetStore(newInboundlessStore())
+	// onMessage acknowledges. A message no filter matches, such as one the
+	// broker sends before its topic is subscribed again, is left for the broker
+	// to send again after a reconnect, and gives back its queued bytes.
+	opts.SetAutoAckDisabled(true)
+	opts.SetDefaultPublishHandler(func(_ pahomqtt.Client, msg pahomqtt.Message) { s.messageHandled(msg) })
 
 	// Clean session — default false preserves QoS=1 at-least-once delivery across reconnects
 	opts.SetCleanSession(s.config.CleanSession)
@@ -468,6 +486,16 @@ func (s *Subscriber) onReconnecting(client pahomqtt.Client, opts *pahomqtt.Clien
 
 // onMessage handles incoming MQTT messages
 func (s *Subscriber) onMessage(client pahomqtt.Client, msg pahomqtt.Message) {
+	defer s.messageHandled(msg)
+	if s.ingestMessage(msg) {
+		msg.Ack()
+	}
+}
+
+// ingestMessage decodes and writes msg, and reports whether to acknowledge it:
+// it was written, or refused in a way the broker sending it again would not
+// change.
+func (s *Subscriber) ingestMessage(msg pahomqtt.Message) bool {
 	s.messagesReceived.Add(1)
 	s.bytesReceived.Add(int64(len(msg.Payload())))
 	// Atomic store — no mutex on the message hot path (#328).
@@ -500,7 +528,7 @@ func (s *Subscriber) onMessage(client pahomqtt.Client, msg pahomqtt.Message) {
 				Str("database", database).
 				Msg("Dropping MQTT messages: the mapped database is not a valid storage segment (letters, digits, underscore, hyphen; letter first); fix the subscription's database or topic_mapping")
 		}
-		return
+		return true
 	}
 	// A database named after the Iceberg warehouse directory would write
 	// inside the warehouse (#1626): dropped and counted the same way.
@@ -513,7 +541,7 @@ func (s *Subscriber) onMessage(client pahomqtt.Client, msg pahomqtt.Message) {
 				Str("database", database).
 				Msg("Dropping MQTT messages: the mapped database is the Iceberg warehouse directory (iceberg.warehouse); fix the subscription's database or topic_mapping")
 		}
-		return
+		return true
 	}
 
 	// Decode and write message. While writes are fenced (#1207) or the WAL
@@ -521,14 +549,18 @@ func (s *Subscriber) onMessage(client pahomqtt.Client, msg pahomqtt.Message) {
 	// subscription, so the broker holds new messages. One that was already in
 	// flight when the refusal started waits briefly for it to lift; never
 	// long, since blocking this handler stalls the client and its keepalive.
-	err := s.processMessageWithTopicMapping(s.ctx, msg.Topic(), msg.Payload(), database, rule, topicLevels)
+	//
+	// Stopping the subscription does not cut a write short: part of the
+	// message may be written already.
+	ctx := context.WithoutCancel(s.ctx)
+	err := s.processMessageWithTopicMapping(ctx, msg.Topic(), msg.Payload(), database, rule, topicLevels)
 	// A retry is the same message: a disk pressure refusal of it is counted
 	// once in arc_wal_disk_pressure_rejections_total (#676).
-	retryCtx := ingest.WithRefusalCounted(s.ctx)
+	retryCtx := ingest.WithRefusalCounted(ctx)
 	for deadline := time.Now().Add(mqttFencedWait); err != nil && ingest.IsWriteRefusal(err) && time.Now().Before(deadline); {
 		select {
 		case <-s.ctx.Done():
-			return
+			return false
 		case <-time.After(mqttFencedRetry):
 		}
 		err = s.processMessageWithTopicMapping(retryCtx, msg.Topic(), msg.Payload(), database, rule, topicLevels)
@@ -542,7 +574,7 @@ func (s *Subscriber) onMessage(client pahomqtt.Client, msg pahomqtt.Message) {
 			// suspend the subscription, so this repeats per message for as long
 			// as one is refusing.
 			ingest.LogRefusal("mqtt "+msg.Topic(), err)
-			return
+			return true
 		}
 		// A device's payload changing a column between string and binary
 		// (#440), carrying a column name that cannot be stored (#1342), a
@@ -555,7 +587,13 @@ func (s *Subscriber) onMessage(client pahomqtt.Client, msg pahomqtt.Message) {
 			if s.nameWarnDue("type " + msg.Topic()) {
 				s.logger.Warn().Err(err).Str("topic", msg.Topic()).Msg("MQTT message refused for its content: a column changed between string and binary, a column name or measurement name that cannot be stored, or a value its column's type cannot hold")
 			}
-			return
+			return true
+		}
+		if errors.Is(err, errDecodeLimit) {
+			if s.nameWarnDue("limit " + msg.Topic()) {
+				s.logger.Warn().Err(err).Str("topic", shortTopic(msg.Topic())).Int("payload_size", len(msg.Payload())).Msg("MQTT message dropped: over mqtt.max_decode_bytes")
+			}
+			return true
 		}
 		// A message whose points each bring a new key is refused before
 		// anything is built; logged per topic at the same rate.
@@ -563,16 +601,19 @@ func (s *Subscriber) onMessage(client pahomqtt.Client, msg pahomqtt.Message) {
 			if s.nameWarnDue("cells " + msg.Topic()) {
 				s.logger.Warn().Err(err).Str("topic", msg.Topic()).Int("payload_size", len(msg.Payload())).Msg("MQTT message refused")
 			}
-			return
+			return true
 		}
 		s.logger.Error().
 			Err(err).
 			Str("topic", msg.Topic()).
 			Int("payload_size", len(msg.Payload())).
 			Msg("Failed to process MQTT message")
-	} else {
+	} else if len(msg.Payload()) > 0 {
+		// An empty payload decodes nothing: a cleared retained message, or one
+		// dropped for its size, already counted failed (messageOverLimit).
 		metrics.Get().IncMQTTDecodeSuccess()
 	}
+	return true
 }
 
 // mqttFencedRetry and mqttFencedWait bound how long a message refused by ingest
@@ -625,8 +666,18 @@ const nameWarnEvery = 10 * time.Minute
 // maxNameWarnsPerMessage bounds the dropped-name warnings one message logs.
 const maxNameWarnsPerMessage = 10
 
+// pingTimeout is how long a ping may go unanswered before the connection is
+// taken for lost.
+const pingTimeout = 60 * time.Second
+
+// maxWarnKeyBytes bounds a remembered key: a topic can be 64 KiB long.
+const maxWarnKeyBytes = 256
+
 // nameWarnDue reports whether key's warning may be logged now.
 func (s *Subscriber) nameWarnDue(key string) bool {
+	if len(key) > maxWarnKeyBytes {
+		key = strings.Clone(key[:maxWarnKeyBytes])
+	}
 	s.nameWarnMu.Lock()
 	defer s.nameWarnMu.Unlock()
 	now := time.Now()
@@ -648,10 +699,11 @@ func (s *Subscriber) processMessage(ctx context.Context, topic string, payload [
 func (s *Subscriber) processMessageWithTopicMapping(ctx context.Context, topic string, payload []byte, database string, rule TopicMappingRule, topicLevels []string) error {
 	// Try to decode as MessagePack first (check magic bytes)
 	if len(payload) > 0 {
-		records, err := s.decodePayload(topic, payload, rule, topicLevels)
+		records, releaseDecode, err := s.decodeWithinLimit(topic, payload, rule, topicLevels)
 		if err != nil {
 			return fmt.Errorf("failed to decode payload: %w", err)
 		}
+		defer releaseDecode()
 
 		// A tag or field whose name Arc could not read back is removed and
 		// the rest of the reading kept (#1342): there is no client to answer,
@@ -732,6 +784,10 @@ func (s *Subscriber) decodePayload(topic string, payload []byte, rule TopicMappi
 
 // tryDecodeMsgPack attempts to decode payload as MessagePack.
 func (s *Subscriber) tryDecodeMsgPack(payload []byte, rule TopicMappingRule, topicLevels []string) ([]interface{}, error) {
+	// The framing is checked before decoding.
+	if _, ok := ingest.MsgpackShape(payload); !ok {
+		return nil, errMsgpackFraming
+	}
 	var data interface{}
 	if err := msgpack.Unmarshal(payload, &data); err != nil {
 		return nil, err

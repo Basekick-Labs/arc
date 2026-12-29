@@ -43,6 +43,8 @@ type SubscriptionManager struct {
 	encryptor   PasswordEncryptor
 	arrowBuffer *ingest.ArrowBuffer
 	logger      zerolog.Logger
+	// limiter bounds the memory messages take, across all subscriptions.
+	limiter *limiter
 
 	// Running subscribers
 	mu          sync.RWMutex
@@ -282,8 +284,13 @@ func NewSubscriptionManager(
 		arrowBuffer: arrowBuffer,
 		logger:      logger.With().Str("component", "mqtt-manager").Logger(),
 		subscribers: make(map[string]*Subscriber),
+		limiter:     newLimiter(DefaultLimits()),
 	}
 }
+
+// SetLimits replaces the default message limits. Call it before Start: a
+// subscriber keeps the limits it was started with.
+func (m *SubscriptionManager) SetLimits(l Limits) { m.limiter = newLimiter(l) }
 
 // Start initializes the manager and starts auto-start subscriptions
 func (m *SubscriptionManager) Start(ctx context.Context) error {
@@ -896,6 +903,8 @@ func (m *SubscriptionManager) startRegistered(sub *Subscription) (*Subscriber, e
 		m.onStatusChange,
 		m.logger,
 	)
+
+	subscriber.limiter = m.limiter
 
 	if err := subscriber.Start(); err != nil {
 		return nil, err

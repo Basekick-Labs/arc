@@ -2,6 +2,28 @@
 
 > **Status:** Planned — January 2027 release.
 
+## Upgrade note: MQTT messages have a size limit, and subscriptions share a memory limit
+
+**Who is affected:** nodes with `mqtt.enabled = true` that receive messages larger than 1 MB, or messages holding many thousands of small records or fields.
+
+MQTT ingestion now works within three limits, set in the `[mqtt]` section:
+
+| Setting | Default | What it bounds |
+|---|---|---|
+| `max_message_bytes` | `1MB` | The payload of one message (1KB to 256MB). |
+| `max_queued_bytes` | `16MB` | Payloads read from brokers and not yet handled, over all subscriptions. |
+| `max_decode_bytes` | `128MB` | The estimated memory of the messages being decoded and written at once, over all subscriptions. |
+
+- **A message over `max_message_bytes` is dropped**, as is one estimated to need more than `max_decode_bytes` by itself. It is acknowledged, so the broker does not send it again. It counts in the subscription's `messages_failed`, and a warning names the topic, the size and the limit (at most once every 10 minutes per topic).
+- **When a shared limit is full, messages wait.** Arc reads them from the broker later. The broker's own queue limits apply meanwhile.
+- **Decoded, a message takes many times its payload.** The estimate grows with its records, values and columns. With the default limit, a 1 MB JSON message of records with ten fields and two tags each is accepted, one of records holding a single number is not, and a single message can hold about 5,000 different columns. MessagePack is more compact, so a message of small records reaches the limit at a smaller size.
+
+**If you publish larger messages**, raise all three limits by the same factor, on a node with the memory for it (Arc refuses to start with `max_queued_bytes` below `max_message_bytes`). The defaults suit a node with 1 GB. The environment variables are `ARC_MQTT_MAX_MESSAGE_BYTES`, `ARC_MQTT_MAX_QUEUED_BYTES` and `ARC_MQTT_MAX_DECODE_BYTES`. Splitting a batch into several messages works with any limit.
+
+Stopping a subscription no longer cuts short the message being written. A message Arc is refusing at that moment (writes fenced, or the WAL volume short of space) is no longer acknowledged, so a broker that keeps the session can send it again.
+
+A broker connection is now taken for lost after 60 seconds without an answer to a ping instead of 10, because the answer is read after the messages ahead of it.
+
 ## Upgrade note (every build): tag and field names containing a NUL byte are refused
 
 **Who is affected:** clients that send a tag key, field key, Prometheus label name, CSV or Parquet column name, or MQTT payload key containing a NUL byte (U+0000). Every build, standalone and cluster. Database and measurement names were already restricted and are unchanged.
