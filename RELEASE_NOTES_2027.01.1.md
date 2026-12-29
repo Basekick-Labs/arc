@@ -2,7 +2,7 @@
 
 > **Status:** Planned — January 2027 release.
 
-## Upgrade note: MQTT messages have a size limit, and subscriptions share a memory limit
+## Upgrade note: MQTT messages have a size limit, and subscriptions share a memory limit ([#2142](https://github.com/Basekick-Labs/arc/pull/2142))
 
 **Who is affected:** nodes with `mqtt.enabled = true` that receive messages larger than 1 MB, or messages holding many thousands of small records or fields.
 
