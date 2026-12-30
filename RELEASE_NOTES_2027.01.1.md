@@ -8902,6 +8902,16 @@ anything that keys on the old `500`:
   [Basekick-Labs/arc-mcp#50](https://github.com/Basekick-Labs/arc-mcp/issues/50).
 
 Contributed by [@efegokdemir](https://github.com/efegokdemir) in [#1974](https://github.com/Basekick-Labs/arc/pull/1974).
+### Fix: MQTT subscription topics are validated ([#2146](https://github.com/Basekick-Labs/arc/issues/2146))
+
+Creating a subscription, or updating its `topics`, now answers `400` for a topic
+that is not a valid MQTT topic filter: `#` anywhere but as the last level, `+`
+as part of a level, or a shared subscription not written as
+`$share/<group>/<topic>`. An update that leaves `topics` alone is not checked.
+Topics beginning with `$share` are reserved for shared subscriptions. A stored
+subscription with one that has no `/` in it no longer starts, and shows the
+reason as its error.
+
 ### Fix: a null UNION value no longer arrives as the string "(null)" ([#1973](https://github.com/Basekick-Labs/arc/issues/1973))
 
 A query returning a DuckDB `UNION` column sent a null value as the string

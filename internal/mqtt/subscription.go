@@ -154,7 +154,53 @@ type SubscriptionStats struct {
 
 // Validate validates the subscription configuration
 func (s *Subscription) Validate() error {
-	return s.validate(true)
+	if err := s.validate(true); err != nil {
+		return err
+	}
+	return validateTopics(s.Topics)
+}
+
+// validateTopics checks that every topic to subscribe to is a valid MQTT topic
+// filter, plain or shared ("$share/<group>/<filter>"). An update that leaves
+// topics alone skips it, so a stored subscription can still be edited.
+func validateTopics(topics []string) error {
+	for _, topic := range topics {
+		filter := strings.TrimPrefix(topic, "$queue/")
+		if strings.HasPrefix(topic, "$share") {
+			parts := strings.SplitN(topic, "/", 3)
+			if len(parts) < 3 || parts[0] != "$share" || parts[1] == "" || strings.ContainsAny(parts[1], "+#") {
+				return fmt.Errorf("topic %q is not a valid shared subscription: topics beginning with $share must be $share/<group>/<topic>", topic)
+			}
+			filter = parts[2]
+		}
+		if filter == "" {
+			return fmt.Errorf("topic %q has no topic after its prefix", topic)
+		}
+		if strings.HasPrefix(filter, "$share") {
+			return fmt.Errorf("topic %q has more than one $share prefix or an incomplete one", topic)
+		}
+		if problem := topicFilterProblem(filter); problem != "" {
+			return fmt.Errorf("topic %q %s", topic, problem)
+		}
+	}
+	return nil
+}
+
+// checkRoutable refuses a topic whose messages the MQTT library cannot route:
+// "$share" without a group and a topic. Stored subscriptions can predate
+// validateTopics, whose other rules the library or the broker applies by itself.
+func checkRoutable(topics []string) error {
+	for _, topic := range topics {
+		route := topic
+		if strings.HasPrefix(route, "$share/") { // as the library strips it
+			route = strings.Join(strings.Split(route, "/")[2:], "/")
+		}
+		route = strings.TrimPrefix(route, "$queue/")
+		if strings.HasPrefix(route, "$share") && !strings.Contains(route, "/") {
+			return fmt.Errorf("topic %q is not a valid shared subscription: topics beginning with $share must be $share/<group>/<topic>", topic)
+		}
+	}
+	return nil
 }
 
 // validate is Validate with a choice for the topic mapping's filters. An

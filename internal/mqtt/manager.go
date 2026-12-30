@@ -570,6 +570,11 @@ func (m *SubscriptionManager) Update(ctx context.Context, id string, req *Update
 	if err := sub.validate(req.TopicMapping != nil); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrValidation, err)
 	}
+	if req.Topics != nil {
+		if err := validateTopics(sub.Topics); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrValidation, err)
+		}
+	}
 
 	if err := m.repo.Update(ctx, sub); err != nil {
 		// Deleted between the read above and this write.
