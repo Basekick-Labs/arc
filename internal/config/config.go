@@ -933,11 +933,62 @@ type MetricsConfig struct {
 	TimeseriesIntervalSeconds  int // Collection interval in seconds (default: 5)
 }
 
-// MQTTConfig contains MQTT feature toggle only.
+// MQTTConfig contains the MQTT feature toggle and its memory limits.
 // All subscription configuration is managed via the REST API and persisted in SQLite.
 // See POST /api/v1/mqtt/subscriptions for creating subscriptions.
 type MQTTConfig struct {
 	Enabled bool // Enable MQTT subscription manager feature
+	// MaxMessageBytes is mqtt.max_message_bytes in bytes: the largest payload
+	// accepted. A larger message is acknowledged and dropped. 1KB-256MB.
+	MaxMessageBytes int64
+	// MaxQueuedBytes is mqtt.max_queued_bytes in bytes: the payloads read from
+	// brokers and not yet handled, over all subscriptions. At least
+	// MaxMessageBytes.
+	MaxQueuedBytes int64
+	// MaxDecodeBytes is mqtt.max_decode_bytes in bytes: the estimated memory of
+	// the messages being decoded and written at once, over all subscriptions.
+	// At least 1MB.
+	MaxDecodeBytes int64
+}
+
+// Defaults and the bound of MQTT's memory limits. The defaults keep a node
+// with 1 GiB of memory running; 256MB is the protocol's own packet limit.
+const (
+	DefaultMQTTMaxMessageBytes       = "1MB"
+	DefaultMQTTMaxQueuedBytes        = "16MB"
+	DefaultMQTTMaxDecodeBytes        = "128MB"
+	maxMQTTMessageBytes        int64 = 256 << 20
+)
+
+// loadMQTTLimits reads MQTT's memory limits. They have no off: a message is
+// held in memory whole.
+func loadMQTTLimits(v *viper.Viper, c *MQTTConfig) error {
+	for _, l := range []struct {
+		key string
+		dst *int64
+		min int64
+		max int64
+	}{
+		{"mqtt.max_message_bytes", &c.MaxMessageBytes, 1 << 10, maxMQTTMessageBytes},
+		{"mqtt.max_queued_bytes", &c.MaxQueuedBytes, 1 << 10, math.MaxInt64},
+		{"mqtt.max_decode_bytes", &c.MaxDecodeBytes, 1 << 20, math.MaxInt64},
+	} {
+		n, err := ParseSize(v.GetString(l.key))
+		if err != nil {
+			return fmt.Errorf("invalid %s: %w (use a size such as \"4MB\")", l.key, err)
+		}
+		if n < l.min {
+			return fmt.Errorf("invalid %s value %q: must be at least %d bytes", l.key, v.GetString(l.key), l.min)
+		}
+		if n > l.max {
+			return fmt.Errorf("invalid %s value %q: must be at most %d bytes", l.key, v.GetString(l.key), l.max)
+		}
+		*l.dst = n
+	}
+	if c.MaxQueuedBytes < c.MaxMessageBytes {
+		return fmt.Errorf("invalid mqtt.max_queued_bytes value %q: must be at least mqtt.max_message_bytes (%d bytes)", v.GetString("mqtt.max_queued_bytes"), c.MaxMessageBytes)
+	}
+	return nil
 }
 
 // QueryConfig holds configuration for query execution optimizations
@@ -2062,6 +2113,9 @@ func Load() (*Config, error) {
 	if cfg.Ingest.ImportQueueTimeoutMS < 0 {
 		return nil, fmt.Errorf("invalid ingest.import_queue_timeout_ms value: %d (must be >= 0; 0 = until a slot frees)", cfg.Ingest.ImportQueueTimeoutMS)
 	}
+	if err = loadMQTTLimits(v, &cfg.MQTT); err != nil {
+		return nil, err
+	}
 	if cfg.Ingest.MaxBufferedBytes, cfg.Ingest.MaxBufferedBytesAuto, err = parseMaxBufferedBytes(v.GetString("ingest.max_buffered_bytes")); err != nil {
 		return nil, err
 	}
@@ -3102,7 +3156,10 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("metrics.timeseries_interval_seconds", 5)   // Collect every 5 seconds
 
 	// MQTT defaults (subscriptions are configured via REST API, stored in SQLite)
-	v.SetDefault("mqtt.enabled", false) // Feature toggle only - disabled by default
+	v.SetDefault("mqtt.enabled", false) // disabled by default
+	v.SetDefault("mqtt.max_message_bytes", DefaultMQTTMaxMessageBytes)
+	v.SetDefault("mqtt.max_queued_bytes", DefaultMQTTMaxQueuedBytes)
+	v.SetDefault("mqtt.max_decode_bytes", DefaultMQTTMaxDecodeBytes)
 
 	// Query defaults
 	v.SetDefault("query.timeout", 300)                           // 5 minute query timeout (0 = no timeout)

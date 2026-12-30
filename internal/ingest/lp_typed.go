@@ -430,6 +430,23 @@ var ErrLPCellBudget = errors.New("write refused: its points carry so many differ
 // lpMinPaddingCells), counted across all of them. It reads what
 // BatchToColumnar and rowsToColumnar will build, before they allocate.
 func CheckDenseCells(records []*models.Record) error {
+	if d := CountDense(records); overPadded(d.Cells-d.Filled, d.Filled) {
+		return ErrLPCellBudget
+	}
+	return nil
+}
+
+// DenseCount is the size of the dense batches records will build.
+type DenseCount struct {
+	Columns int64 // tag and field columns, over all measurements
+	Widest  int64 // those of the measurement with the most
+	Cells   int64 // rows x columns, over all measurements
+	Filled  int64 // cells the records give a value
+}
+
+// CountDense counts the dense batches records will build, without building
+// them.
+func CountDense(records []*models.Record) (d DenseCount) {
 	rows := map[string]int64{}
 	tags := map[string]map[string]struct{}{}
 	for _, r := range records {
@@ -446,7 +463,6 @@ func CheckDenseCells(records []*models.Record) error {
 	// A field named like a tag of any record of its measurement is written to
 	// "<name>_value", as the converters do.
 	cols := map[string]map[string]struct{}{}
-	var filled int64
 	for _, r := range records {
 		set := cols[r.Measurement]
 		if set == nil {
@@ -456,25 +472,24 @@ func CheckDenseCells(records []*models.Record) error {
 			}
 			cols[r.Measurement] = set
 		}
-		filled += int64(len(r.Tags))
+		d.Filled += int64(len(r.Tags))
 		for k, v := range r.Fields {
 			if _, isTag := tags[r.Measurement][k]; isTag {
 				k += "_value"
 			}
 			set[k] = struct{}{}
 			if v != nil {
-				filled++
+				d.Filled++
 			}
 		}
 	}
-	var cells int64
 	for m, n := range rows {
-		cells += n * int64(len(cols[m]))
+		c := int64(len(cols[m]))
+		d.Columns += c
+		d.Widest = max(d.Widest, c)
+		d.Cells += n * c
 	}
-	if overPadded(cells-filled, filled) {
-		return ErrLPCellBudget
-	}
-	return nil
+	return d
 }
 
 type lpDropKey struct{ measurement, column, reason string }

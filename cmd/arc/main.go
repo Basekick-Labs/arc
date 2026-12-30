@@ -2021,6 +2021,11 @@ func main() {
 
 		// Create subscription manager
 		subscriptionManager := mqtt.NewSubscriptionManager(mqttRepo, encryptor, arrowBuffer, logger.Get("mqtt"))
+		subscriptionManager.SetLimits(mqtt.Limits{
+			MaxMessageBytes: cfg.MQTT.MaxMessageBytes,
+			MaxQueuedBytes:  cfg.MQTT.MaxQueuedBytes,
+			MaxDecodeBytes:  cfg.MQTT.MaxDecodeBytes,
+		})
 		mqttManager = subscriptionManager
 		// Subscriptions wait at the broker while the WAL volume is under disk
 		// pressure (#676), as while writes are fenced.
@@ -2060,6 +2065,9 @@ func main() {
 		log.Info().
 			Bool("encryption_enabled", encryptionKey != nil).
 			Bool("shared_db", authManager != nil).
+			Int64("max_message_bytes", cfg.MQTT.MaxMessageBytes).
+			Int64("max_queued_bytes", cfg.MQTT.MaxQueuedBytes).
+			Int64("max_decode_bytes", cfg.MQTT.MaxDecodeBytes).
 			Msg("MQTT subscription manager enabled")
 	} else {
 		log.Debug().Msg("MQTT subscription manager is disabled")
