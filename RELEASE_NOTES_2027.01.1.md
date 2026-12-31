@@ -8912,6 +8912,14 @@ Topics beginning with `$share` are reserved for shared subscriptions. A stored
 subscription with one that has no `/` in it no longer starts, and shows the
 reason as its error.
 
+### Fix: malformed MessagePack payloads are handled the same way on every path
+
+MQTT messages and WAL entries holding MessagePack that cannot be decoded are
+now handled as the HTTP write endpoints handle it: an MQTT message is
+acknowledged, logged and counted in `arc_mqtt_decode_errors_total`, and a WAL
+entry is reported as one that cannot be decoded. Valid payloads are decoded
+as before.
+
 ### Fix: a null UNION value no longer arrives as the string "(null)" ([#1973](https://github.com/Basekick-Labs/arc/issues/1973))
 
 A query returning a DuckDB `UNION` column sent a null value as the string
