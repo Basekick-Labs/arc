@@ -297,11 +297,14 @@ func (s *Subscriber) Stop() error { return s.stop(s.config.Topics) }
 // itself is unsubscribed: the broker would queue for it without end. So are
 // shared subscriptions: the broker would go on giving this client its share of
 // the messages, which the group's other members can take.
-func (s *Subscriber) stopForShutdown() error {
-	if s.config.CleanSession || !s.config.AutoStart {
+//
+// leaveToBroker comes first. Until deadline, the message being written is waited
+// for, so that it is acknowledged.
+func (s *Subscriber) stopForShutdown(deadline time.Time) error {
+	if !s.keepsSession() {
 		return s.stop(s.config.Topics)
 	}
-	s.finishMessage()
+	s.finishMessage(deadline)
 	var shared []string
 	for _, topic := range s.config.Topics {
 		if isSharedTopic(topic) {
@@ -311,24 +314,32 @@ func (s *Subscriber) stopForShutdown() error {
 	return s.stop(shared)
 }
 
-// finishMessage lets the message being written be acknowledged and leaves the
-// ones after it for the broker to send again after the start. Without it, those
-// read before the disconnect would be stored, not acknowledged, and stored
-// again.
-func (s *Subscriber) finishMessage() {
-	s.leaveMessages.Store(true)
-	for deadline := time.Now().Add(finishMessageTimeout); ; time.Sleep(5 * time.Millisecond) {
-		if s.handling.TryLock() {
-			s.handling.Unlock()
-			return
-		}
-		if time.Now().After(deadline) {
-			return
-		}
+// keepsSession reports whether the broker's session is used again after a
+// restart.
+func (s *Subscriber) keepsSession() bool { return !s.config.CleanSession && s.config.AutoStart }
+
+// leaveToBroker leaves the messages not started yet for the broker to send again
+// after a restart, if it keeps the session. Without it, those read before the
+// disconnect would be stored, not acknowledged, and stored again.
+func (s *Subscriber) leaveToBroker() {
+	if s.keepsSession() {
+		s.leaveMessages.Store(true)
 	}
 }
 
-// finishMessageTimeout bounds how long a shutdown waits for one message.
+// finishMessage waits until no message is being written, or until deadline.
+func (s *Subscriber) finishMessage(deadline time.Time) {
+	for !s.handling.TryLock() {
+		if time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	s.handling.Unlock()
+}
+
+// finishMessageTimeout bounds how long a shutdown waits for the messages being
+// written, for all subscriptions together.
 const finishMessageTimeout = time.Second
 
 // stop unsubscribes from topics and disconnects.
@@ -590,7 +601,7 @@ func (s *Subscriber) onUnmatched(_ pahomqtt.Client, msg pahomqtt.Message) {
 	s.messagesFailed.Add(1)
 	metrics.Get().IncMQTTMessagesFailed()
 	if s.nameWarnDue("unmatched " + msg.Topic()) {
-		s.logger.Warn().Str("topic", msg.Topic()).
+		s.logger.Warn().Str("topic", shortTopic(msg.Topic())).
 			Msg("Dropped an MQTT message for a topic this subscription does not have: the broker still holds it from an earlier session")
 	}
 	msg.Ack()
@@ -666,6 +677,9 @@ func (s *Subscriber) ingestMessage(msg pahomqtt.Message) bool {
 		case <-s.ctx.Done():
 			return false
 		case <-time.After(mqttFencedRetry):
+		}
+		if s.leaveMessages.Load() {
+			return false
 		}
 		err = s.processMessageWithTopicMapping(retryCtx, msg.Topic(), msg.Payload(), database, rule, topicLevels)
 	}

@@ -347,12 +347,22 @@ func (m *SubscriptionManager) Shutdown(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	// All of them stop taking messages before the first is waited for, and one
+	// deadline covers all: a wait for each could use up the shutdown's time,
+	// which the buffer's flush needs.
+	for _, subscriber := range m.subscribers {
+		if subscriber != nil {
+			subscriber.leaveToBroker()
+		}
+	}
+	deadline := time.Now().Add(finishMessageTimeout)
+
 	// Stop all subscribers (nil check for in-progress placeholders)
 	for id, subscriber := range m.subscribers {
 		if subscriber == nil {
 			continue
 		}
-		if err := subscriber.stopForShutdown(); err != nil {
+		if err := subscriber.stopForShutdown(deadline); err != nil {
 			m.logger.Error().Err(err).Str("id", id).Msg("Error stopping subscriber during shutdown")
 		}
 	}

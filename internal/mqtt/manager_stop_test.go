@@ -3,6 +3,7 @@ package mqtt
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -10,6 +11,8 @@ import (
 
 	paho "github.com/eclipse/paho.mqtt.golang"
 	"github.com/rs/zerolog"
+
+	"github.com/basekick-labs/arc/internal/ingest"
 )
 
 type stoppingClient struct {
@@ -158,10 +161,11 @@ func TestUnmatchedMessagesAreAcknowledged(t *testing.T) {
 // again is neither written nor acknowledged; one with QoS 0 still is written.
 func TestShutdownLeavesMessagesToTheBroker(t *testing.T) {
 	s, _ := limitedSubscriber(t, DefaultLimits())
+	s.config.AutoStart = true
 	acked := 0
 	payload := []byte(`{"m":"cpu","v":1}`)
 	s.onMessage(nil, ackedMessage{fakeMessage{topic: "t", payload: payload}, 1, &acked})
-	s.finishMessage()
+	s.leaveToBroker()
 	s.onMessage(nil, ackedMessage{fakeMessage{topic: "t", payload: payload}, 1, &acked})
 	if got := s.messagesReceived.Load(); acked != 1 || got != 1 {
 		t.Errorf("acknowledged %d, handled %d, want only the first", acked, got)
@@ -172,22 +176,53 @@ func TestShutdownLeavesMessagesToTheBroker(t *testing.T) {
 	}
 }
 
-// finishMessage waits for the message being written, but not for ever.
-func TestFinishMessageWaits(t *testing.T) {
+// A message whose write is refused when the shutdown begins stays with the
+// broker, at once: it is not counted as failed and acknowledged.
+func TestShutdownLeavesARefusedMessage(t *testing.T) {
 	s, _ := limitedSubscriber(t, DefaultLimits())
-	s.handling.RLock()
-	go func() { time.Sleep(50 * time.Millisecond); s.handling.RUnlock() }()
-	if start := time.Now(); true {
-		s.finishMessage()
-		if d := time.Since(start); d < 40*time.Millisecond || d > finishMessageTimeout {
-			t.Errorf("waited %v", d)
-		}
-	}
-	s.handling.RLock()
-	defer s.handling.RUnlock()
+	s.config.AutoStart = true
+	refused := make(chan struct{}, 100)
+	s.arrowBuffer.SetIngestGate(func() error { refused <- struct{}{}; return fmt.Errorf("%w: test", ingest.ErrIngestFenced) })
+	acked := 0
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.onMessage(nil, ackedMessage{fakeMessage{topic: "t", payload: []byte(`{"m":"cpu","v":1}`)}, 1, &acked})
+	}()
+	<-refused
 	start := time.Now()
-	s.finishMessage()
-	if d := time.Since(start); d < finishMessageTimeout || d > 3*finishMessageTimeout {
-		t.Errorf("waited %v for a message that does not end", d)
+	s.leaveToBroker()
+	<-done
+	if d := time.Since(start); acked != 0 || s.messagesFailed.Load() != 0 || d > mqttFencedWait/2 {
+		t.Errorf("acknowledged %d, failed %d, after %v", acked, s.messagesFailed.Load(), d)
+	}
+}
+
+// A shutdown waits for the messages being written before it disconnects, for
+// all subscriptions together no longer than the limit.
+func TestShutdownWaitsForMessages(t *testing.T) {
+	mgr := newTestManager(t)
+	clients := map[string]*stoppingClient{}
+	for _, id := range []string{"a", "b", "c", "d"} {
+		client := &stoppingClient{token: &unsubscribeToken{finished: true, done: make(chan struct{})}}
+		clients[id] = client
+		_, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		sub := &Subscription{ID: id, Name: id, Topics: []string{"t"}, AutoStart: true}
+		mgr.subscribers[id] = &Subscriber{id: id, config: sub, running: true, client: client, cancel: cancel, logger: zerolog.Nop()}
+		s := mgr.subscribers[id]
+		s.handling.RLock() // never released: a message that does not end
+	}
+	start := time.Now()
+	if err := mgr.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d < finishMessageTimeout || d > 2*finishMessageTimeout {
+		t.Errorf("took %v for four busy subscriptions, want about %v", d, finishMessageTimeout)
+	}
+	for id, c := range clients {
+		if !c.disconnected {
+			t.Errorf("%s is still connected", id)
+		}
 	}
 }

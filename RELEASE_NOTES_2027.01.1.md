@@ -8933,8 +8933,9 @@ delivers them after the start, as it already did after a crash.
 - A message can be delivered, and stored, twice around a restart, as after any
   lost connection.
 - **Shared subscriptions** (`$share/...`, `$queue/...`) are still unsubscribed
-  at a stop, so that the other members of the group receive all messages. A
-  group with a single member receives nothing while it is down.
+  at a stop when connected, so new messages go to the other members of the
+  group. Messages the broker had already assigned to this client wait until it
+  is back. A group with a single member loses what is published while it is down.
 - Restarting, stopping, pausing or deleting a subscription through the API still
   unsubscribes when it is connected, and so does a shutdown for subscriptions
   without `auto_start`.
