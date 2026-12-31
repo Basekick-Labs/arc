@@ -17,8 +17,11 @@ import (
 // Rationale:
 // - Empty string check (col <> '') is O(1) per row
 // - LIKE '%pattern%' is O(n*m) where n=string length, m=pattern length
-// - DuckDB evaluates predicates left-to-right and can short-circuit
 // - By filtering out empty strings first, we reduce the number of expensive LIKE operations
+//
+// DuckDB also orders filters by itself while it runs them, so a statement left
+// as written loses nothing measurable (#2148). A reorder is done only where it
+// plainly keeps the meaning.
 
 var (
 	// Pattern for: WHERE col LIKE/NOT LIKE 'pattern' AND col2 <> ''

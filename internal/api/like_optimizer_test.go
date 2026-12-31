@@ -147,7 +147,7 @@ func TestLikeReorderReturnsTheSameRows(t *testing.T) {
 		}
 		return out.String
 	}
-	preds := []string{"a LIKE '%mat%'", "a NOT LIKE '%oth%'", "b = 1", "c <> ''", "a <> ''", "(b = 0 OR c = 'x')", "NOT b = 1"}
+	preds := []string{"a LIKE '%mat%'", "a NOT LIKE '%oth%'", "b = 1", "c <> ''", "a <> ''", "(b = 0 OR c = 'x')", "NOT b = 1", "c <> '' || 'x'"}
 	ops := []string{" AND ", " OR "}
 	changed := 0
 	for _, p1 := range preds {

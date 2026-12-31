@@ -8871,7 +8871,8 @@ showed as running. Arc now handles them from the start of the connection.
 Arc moves an `AND col <> ''` at the end of a condition to its front, ahead of
 slower `LIKE` checks. It did so past an `OR` too, which changes what the
 condition means: `a LIKE '%x%' OR b = 1 AND c <> ''` could return other rows
-than it should. Releases from v26.02.2 are affected.
+than it should. The same could happen with a condition that contains `BETWEEN`,
+a subquery or a `UNION`. Releases from v26.02.2 are affected.
 
 The check is now moved only past plain comparisons that it is joined to by
 `AND`. Every other condition runs as written, and DuckDB orders its checks
