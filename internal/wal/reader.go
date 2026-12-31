@@ -490,8 +490,15 @@ func (r *Reader) readEntry(f *os.File) (*Entry, error) {
 // DecodeLogical decodes a logical WAL payload ([0x01][dbLen][db][msgpack] or
 // bare msgpack): row form into Records, columnar form into ColumnarData, and
 // anything else into an entry carrying DecodeErr. The standby store keeps
-// these payloads as the origin wrote them (#1207).
-func DecodeLogical(logicalPayload []byte) *Entry {
+// these payloads as the origin wrote them (#1207). A panic in the
+// msgpack decoder makes such an entry too.
+func DecodeLogical(logicalPayload []byte) (entry *Entry) {
+	defer func() {
+		if r := recover(); r != nil {
+			entry = &Entry{DecodeErr: fmt.Errorf("malformed WAL entry payload: %v", r)}
+		}
+	}()
+
 	// Parse envelope to extract database name and inner msgpack payload
 	database, msgpackData := ParseEnvelope(logicalPayload, "")
 

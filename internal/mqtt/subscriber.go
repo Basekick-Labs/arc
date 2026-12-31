@@ -14,7 +14,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Basekick-Labs/msgpack/v6"
 	pahomqtt "github.com/eclipse/paho.mqtt.golang"
 	"github.com/eclipse/paho.mqtt.golang/packets"
 	"github.com/rs/zerolog"
@@ -817,7 +816,7 @@ func (s *Subscriber) tryDecodeMsgPack(payload []byte, rule TopicMappingRule, top
 		return nil, errMsgpackFraming
 	}
 	var data interface{}
-	if err := msgpack.Unmarshal(payload, &data); err != nil {
+	if err := ingest.UnmarshalGeneric(payload, &data); err != nil {
 		return nil, err
 	}
 

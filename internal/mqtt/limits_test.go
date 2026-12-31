@@ -9,6 +9,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Basekick-Labs/msgpack/v6"
+	"github.com/basekick-labs/arc/internal/metrics"
 )
 
 func msgpackArray(n int, elem []byte) []byte {
@@ -196,6 +199,36 @@ func TestDeeplyNestedMsgpackIsADecodeError(t *testing.T) {
 	payload := append(bytes.Repeat([]byte{0x91}, 100), 0x01)
 	if _, err := s.decodePayload("t", payload, TopicMappingRule{}, nil); err == nil {
 		t.Error("no error")
+	}
+}
+
+// Payloads with valid framing that hold no records Arc can read are ordinary
+// decode failures, and the next message is decoded.
+func TestMalformedMsgpackIsADecodeError(t *testing.T) {
+	s, _ := limitedSubscriber(t, DefaultLimits())
+	for name, payload := range map[string][]byte{
+		"scalar":           {0x01},
+		"unknown ext type": {0xd4, 0x63, 0x00},
+		"nil key":          {0x91, 0x81, 0xc0, 0x30},
+	} {
+		if _, err := s.decodePayload("t", payload, TopicMappingRule{}, nil); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+		// The message is acknowledged, and counted once.
+		before := metrics.Get().Snapshot()["mqtt_decode_errors"].(int64)
+		if !s.ingestMessage(fakeMessage{topic: "t", payload: payload}) {
+			t.Errorf("%s: not acknowledged", name)
+		}
+		if n := metrics.Get().Snapshot()["mqtt_decode_errors"].(int64) - before; n != 1 {
+			t.Errorf("%s: counted %d times, want once", name, n)
+		}
+	}
+	good, err := msgpack.Marshal(map[string]any{"m": "cpu", "fields": map[string]any{"v": 1.5}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recs, err := s.decodePayload("t", good, TopicMappingRule{}, nil); err != nil || len(recs) != 1 {
+		t.Errorf("a valid payload afterwards: %d records, err %v", len(recs), err)
 	}
 }
 

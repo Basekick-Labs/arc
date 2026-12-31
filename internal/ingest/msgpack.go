@@ -183,7 +183,7 @@ func (d *MessagePackDecoder) decodeGeneric(data []byte, skipped *itemDrops) (int
 		return nil, fmt.Errorf("failed to unmarshal msgpack: truncated payload or a declared length past its end")
 	}
 	var rawPayload interface{}
-	if err := unmarshalGeneric(data, &rawPayload); err != nil {
+	if err := UnmarshalGeneric(data, &rawPayload); err != nil {
 		d.totalErrors.Add(1)
 		return nil, fmt.Errorf("failed to unmarshal msgpack: %w", err)
 	}
@@ -230,11 +230,14 @@ func (d *MessagePackDecoder) decodeGeneric(data []byte, skipped *itemDrops) (int
 	return results, nil
 }
 
-// unmarshalGeneric is msgpack.Unmarshal into an interface{}, with a panic in
+// UnmarshalGeneric is msgpack.Unmarshal into an interface{}, with a panic in
 // the decoder turned into an error: a map with a nil key (four bytes:
 // 0x91 0x81 0xc0 0x30) panics inside the library's generic map decoding, and
 // a malformed payload is the client's error, not a 500 with a stack trace.
-func unmarshalGeneric(data []byte, v *interface{}) (err error) {
+// The HTTP and MQTT paths decode generic MessagePack through it. Callers check
+// the framing first (MsgpackShape): it bounds the nesting, which a recover
+// cannot.
+func UnmarshalGeneric(data []byte, v *interface{}) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("malformed payload: %v", r)
