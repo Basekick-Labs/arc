@@ -352,7 +352,7 @@ func (m *SubscriptionManager) Shutdown(ctx context.Context) error {
 		if subscriber == nil {
 			continue
 		}
-		if err := subscriber.Stop(); err != nil {
+		if err := subscriber.stopForShutdown(); err != nil {
 			m.logger.Error().Err(err).Str("id", id).Msg("Error stopping subscriber during shutdown")
 		}
 	}

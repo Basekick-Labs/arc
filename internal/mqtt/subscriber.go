@@ -275,8 +275,18 @@ func routeFilter(topic string) string {
 	return strings.TrimPrefix(topic, "$queue/")
 }
 
-// Stop disconnects from the MQTT broker
-func (s *Subscriber) Stop() error {
+// Stop unsubscribes and disconnects from the MQTT broker.
+func (s *Subscriber) Stop() error { return s.stop(true) }
+
+// stopForShutdown disconnects because the process ends. A subscription that
+// starts again with it, on a session the broker keeps, stays subscribed, so the
+// broker holds what is published meanwhile (#2149). One that does not start by
+// itself is unsubscribed: the broker would queue for it without end.
+func (s *Subscriber) stopForShutdown() error {
+	return s.stop(s.config.CleanSession || !s.config.AutoStart)
+}
+
+func (s *Subscriber) stop(unsubscribe bool) error {
 	s.mu.Lock()
 	if !s.running {
 		s.mu.Unlock()
@@ -289,10 +299,11 @@ func (s *Subscriber) Stop() error {
 	var unsubscribeErr error
 
 	if s.client != nil && s.client.IsConnected() {
-		// Unsubscribe from topics
-		for _, topic := range s.config.Topics {
-			if err := waitForUnsubscribe(topic, s.client.Unsubscribe(topic)); err != nil && unsubscribeErr == nil {
-				unsubscribeErr = err
+		if unsubscribe {
+			for _, topic := range s.config.Topics {
+				if err := waitForUnsubscribe(topic, s.client.Unsubscribe(topic)); err != nil && unsubscribeErr == nil {
+					unsubscribeErr = err
+				}
 			}
 		}
 

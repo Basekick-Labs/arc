@@ -13,11 +13,12 @@ import (
 type stoppingClient struct {
 	paho.Client
 	token        *unsubscribeToken
+	unsubscribed int
 	disconnected bool
 }
 
 func (c *stoppingClient) IsConnected() bool                { return !c.disconnected }
-func (c *stoppingClient) Unsubscribe(...string) paho.Token { return c.token }
+func (c *stoppingClient) Unsubscribe(...string) paho.Token { c.unsubscribed++; return c.token }
 func (c *stoppingClient) Disconnect(uint)                  { c.disconnected = true }
 
 func TestManagerShutdownPersistsStatusOnUnsubscribeFailure(t *testing.T) {
@@ -77,5 +78,43 @@ func TestManagerShutdownPersistsStatusOnUnsubscribeFailure(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A shutdown keeps the broker's session only for a subscription that will use
+// it again; every other way to stop one unsubscribes (#2149).
+func TestOnlyAShutdownKeepsTheSession(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name                    string
+		autoStart, cleanSession bool
+		stop                    func(*SubscriptionManager, string) error
+		unsubscribed            int
+	}{
+		{"shutdown", true, false, func(m *SubscriptionManager, _ string) error { return m.Shutdown(ctx) }, 0},
+		{"shutdown, clean session", true, true, func(m *SubscriptionManager, _ string) error { return m.Shutdown(ctx) }, 2},
+		{"shutdown, no auto start", false, false, func(m *SubscriptionManager, _ string) error { return m.Shutdown(ctx) }, 2},
+		{"stop", true, false, func(m *SubscriptionManager, id string) error { return m.StopSubscription(ctx, id) }, 2},
+		{"pause", true, false, func(m *SubscriptionManager, id string) error { return m.PauseSubscription(ctx, id) }, 2},
+		{"delete", true, false, func(m *SubscriptionManager, id string) error { return m.Delete(ctx, id) }, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr := newTestManager(t)
+			sub := &Subscription{Name: "s", Broker: "tcp://localhost:1883", ClientID: "c", Topics: []string{"a/#", "b"}, Database: "iot", AutoStart: tc.autoStart, CleanSession: tc.cleanSession}
+			sub.SetDefaults()
+			if err := mgr.repo.Create(ctx, sub); err != nil {
+				t.Fatal(err)
+			}
+			client := &stoppingClient{token: &unsubscribeToken{finished: true, done: make(chan struct{})}}
+			_, cancel := context.WithCancel(ctx)
+			defer cancel()
+			mgr.subscribers[sub.ID] = &Subscriber{id: sub.ID, config: sub, running: true, client: client, cancel: cancel, logger: zerolog.Nop()}
+			if err := tc.stop(mgr, sub.ID); err != nil {
+				t.Fatal(err)
+			}
+			if client.unsubscribed != tc.unsubscribed || !client.disconnected {
+				t.Errorf("unsubscribed %d topics (want %d), disconnected %v", client.unsubscribed, tc.unsubscribed, client.disconnected)
+			}
+		})
 	}
 }
