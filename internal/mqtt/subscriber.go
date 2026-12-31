@@ -74,7 +74,8 @@ type Subscriber struct {
 
 	// leaveMessages is set by a shutdown that keeps the session: messages not
 	// started yet stay with the broker. handling is held for reading while a
-	// message is written and acknowledged.
+	// message is written and acknowledged; only a shutdown tries to lock it, so
+	// the handler never waits for it.
 	leaveMessages atomic.Bool
 	handling      sync.RWMutex
 
@@ -224,8 +225,8 @@ func (s *Subscriber) Start() error {
 
 	// The handlers go in before the connection: a broker that kept the session
 	// sends its queued messages at once, before onConnect has subscribed again.
-	// A message without a handler is not acknowledged, and enough of those fill
-	// the broker's in-flight window, which stops the delivery.
+	// A message without a handler is dropped (onUnmatched), so without these
+	// routes the queued messages would be lost.
 	for _, topic := range s.config.Topics {
 		// Subscribe refuses a filter with levels after a "#"; AddRoute would
 		// match it as if they were not there.
