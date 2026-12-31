@@ -8928,14 +8928,26 @@ lost. Arc now only disconnects, for subscriptions with `clean_session = false`
 and `auto_start = true`. With QoS 1 or 2 the broker keeps their messages and
 delivers them after the start, as it already did after a crash.
 
-- How many messages a broker keeps is its own setting. Mosquitto keeps 1,000
+- How many messages a broker keeps is its own setting. Mosquitto queues 1,000
   for each client by default (`max_queued_messages`).
-- Stopping, pausing or deleting a subscription through the API still
-  unsubscribes, and so does a shutdown for subscriptions without `auto_start`.
-- **Before you retire a node for good**, stop its subscriptions through the API.
-  Otherwise the broker goes on queueing for a client that does not return.
+- A message can be delivered, and stored, twice around a restart, as after any
+  lost connection.
+- **Shared subscriptions** (`$share/...`, `$queue/...`) are still unsubscribed
+  at a stop, so that the other members of the group receive all messages. A
+  group with a single member receives nothing while it is down.
+- Restarting, stopping, pausing or deleting a subscription through the API still
+  unsubscribes when it is connected, and so does a shutdown for subscriptions
+  without `auto_start`.
+- **Before you retire a node for good**, stop its subscriptions through the API
+  while they are connected. Otherwise the broker goes on queueing for a client
+  that does not return.
 - The first restart into this release still stops the old version, which
   unsubscribes.
+
+A broker can also hold a session with a topic that was since removed from the
+subscription. Its messages were never acknowledged, and enough of them stopped
+the delivery for all topics. They are now acknowledged, dropped with a warning
+and counted in `arc_mqtt_messages_failed_total`.
 
 ### Fix: a null UNION value no longer arrives as the string "(null)" ([#1973](https://github.com/Basekick-Labs/arc/issues/1973))
 

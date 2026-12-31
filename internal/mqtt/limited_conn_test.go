@@ -317,9 +317,11 @@ func TestLimitedConnRoomPerPayload(t *testing.T) {
 	}
 }
 
-// A message is acknowledged once it is ingested, and one that no filter
-// matches yet is not, so the broker keeps it. Neither keeps queued room.
-func TestUnmatchedMessageIsNotAcknowledged(t *testing.T) {
+// A message no configured topic matches is acknowledged and counted as failed,
+// so that it cannot fill the broker's in-flight window (#2149). The routes are
+// there before the connection (#2144), so it is not one of a topic that is
+// still being subscribed. Neither message keeps queued room.
+func TestUnmatchedMessageDoesNotBlockDelivery(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -362,19 +364,21 @@ func TestUnmatchedMessageIsNotAcknowledged(t *testing.T) {
 	if err := s.Start(); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case got := <-acked:
-		if got != 101 {
-			t.Errorf("acknowledged %d, want 101", got)
+	for _, want := range []uint16{100, 101} {
+		select {
+		case got := <-acked:
+			if got != want {
+				t.Errorf("acknowledged %d, want %d", got, want)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("message %d was not acknowledged", want)
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the matched message was not acknowledged")
+	}
+	if got := s.messagesFailed.Load(); got != 1 {
+		t.Errorf("counted %d failed messages, want 1", got)
 	}
 	if err := s.Stop(); err != nil {
 		t.Error(err)
-	}
-	if len(acked) != 0 {
-		t.Errorf("acknowledged %d too", <-acked)
 	}
 	if !s.limiter.queued.TryAcquire(DefaultMaxQueuedBytes) {
 		t.Error("queued room was not given back")

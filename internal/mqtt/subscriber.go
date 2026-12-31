@@ -72,6 +72,12 @@ type Subscriber struct {
 	reconnects         atomic.Int64
 	lastMessageAtNanos atomic.Int64
 
+	// leaveMessages is set by a shutdown that keeps the session: messages not
+	// started yet stay with the broker. handling is held for reading while a
+	// message is written and acknowledged.
+	leaveMessages atomic.Bool
+	handling      sync.RWMutex
+
 	// Shutdown
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -263,6 +269,12 @@ func (s *Subscriber) Start() error {
 	return nil
 }
 
+// isSharedTopic reports whether topic is a shared subscription, whose messages
+// the broker spreads over a group of clients.
+func isSharedTopic(topic string) bool {
+	return strings.HasPrefix(topic, "$share/") || strings.HasPrefix(topic, "$queue/")
+}
+
 // routeFilter is the filter messages of a subscription to topic are matched
 // with: without the prefix of a shared subscription, as paho's Subscribe
 // routes them. The two must agree, or a message gets two handlers.
@@ -276,17 +288,50 @@ func routeFilter(topic string) string {
 }
 
 // Stop unsubscribes and disconnects from the MQTT broker.
-func (s *Subscriber) Stop() error { return s.stop(true) }
+func (s *Subscriber) Stop() error { return s.stop(s.config.Topics) }
 
 // stopForShutdown disconnects because the process ends. A subscription that
 // starts again with it, on a session the broker keeps, stays subscribed, so the
 // broker holds what is published meanwhile (#2149). One that does not start by
-// itself is unsubscribed: the broker would queue for it without end.
+// itself is unsubscribed: the broker would queue for it without end. So are
+// shared subscriptions: the broker would go on giving this client its share of
+// the messages, which the group's other members can take.
 func (s *Subscriber) stopForShutdown() error {
-	return s.stop(s.config.CleanSession || !s.config.AutoStart)
+	if s.config.CleanSession || !s.config.AutoStart {
+		return s.stop(s.config.Topics)
+	}
+	s.finishMessage()
+	var shared []string
+	for _, topic := range s.config.Topics {
+		if isSharedTopic(topic) {
+			shared = append(shared, topic)
+		}
+	}
+	return s.stop(shared)
 }
 
-func (s *Subscriber) stop(unsubscribe bool) error {
+// finishMessage lets the message being written be acknowledged and leaves the
+// ones after it for the broker to send again after the start. Without it, those
+// read before the disconnect would be stored, not acknowledged, and stored
+// again.
+func (s *Subscriber) finishMessage() {
+	s.leaveMessages.Store(true)
+	for deadline := time.Now().Add(finishMessageTimeout); ; time.Sleep(5 * time.Millisecond) {
+		if s.handling.TryLock() {
+			s.handling.Unlock()
+			return
+		}
+		if time.Now().After(deadline) {
+			return
+		}
+	}
+}
+
+// finishMessageTimeout bounds how long a shutdown waits for one message.
+const finishMessageTimeout = time.Second
+
+// stop unsubscribes from topics and disconnects.
+func (s *Subscriber) stop(topics []string) error {
 	s.mu.Lock()
 	if !s.running {
 		s.mu.Unlock()
@@ -299,11 +344,9 @@ func (s *Subscriber) stop(unsubscribe bool) error {
 	var unsubscribeErr error
 
 	if s.client != nil && s.client.IsConnected() {
-		if unsubscribe {
-			for _, topic := range s.config.Topics {
-				if err := waitForUnsubscribe(topic, s.client.Unsubscribe(topic)); err != nil && unsubscribeErr == nil {
-					unsubscribeErr = err
-				}
+		for _, topic := range topics {
+			if err := waitForUnsubscribe(topic, s.client.Unsubscribe(topic)); err != nil && unsubscribeErr == nil {
+				unsubscribeErr = err
 			}
 		}
 
@@ -422,11 +465,9 @@ func (s *Subscriber) buildClientOptions() (*pahomqtt.ClientOptions, error) {
 	// Message sizes are checked on the connection (limitedConn).
 	opts.SetCustomOpenConnectionFn(s.openConnection)
 	opts.SetStore(newInboundlessStore())
-	// onMessage acknowledges. A message no filter matches, such as one the
-	// broker sends before its topic is subscribed again, is left for the broker
-	// to send again after a reconnect, and gives back its queued bytes.
+	// onMessage and onUnmatched acknowledge.
 	opts.SetAutoAckDisabled(true)
-	opts.SetDefaultPublishHandler(func(_ pahomqtt.Client, msg pahomqtt.Message) { s.messageHandled(msg) })
+	opts.SetDefaultPublishHandler(s.onUnmatched)
 
 	// Clean session — default false preserves QoS=1 at-least-once delivery across reconnects
 	opts.SetCleanSession(s.config.CleanSession)
@@ -525,9 +566,33 @@ func (s *Subscriber) onReconnecting(client pahomqtt.Client, opts *pahomqtt.Clien
 // onMessage handles incoming MQTT messages
 func (s *Subscriber) onMessage(client pahomqtt.Client, msg pahomqtt.Message) {
 	defer s.messageHandled(msg)
+	s.handling.RLock()
+	defer s.handling.RUnlock()
+	// With QoS 0 the broker does not send it again.
+	if msg.Qos() > 0 && s.leaveMessages.Load() {
+		return
+	}
 	if s.ingestMessage(msg) {
 		msg.Ack()
 	}
+}
+
+// onUnmatched handles a message no configured topic matches. The broker sends
+// one when it kept a session with a topic the subscription no longer has. It is
+// acknowledged: enough unacknowledged ones fill the broker's in-flight window,
+// which stops the delivery for every topic.
+func (s *Subscriber) onUnmatched(_ pahomqtt.Client, msg pahomqtt.Message) {
+	defer s.messageHandled(msg)
+	if s.ctx.Err() != nil {
+		return
+	}
+	s.messagesFailed.Add(1)
+	metrics.Get().IncMQTTMessagesFailed()
+	if s.nameWarnDue("unmatched " + msg.Topic()) {
+		s.logger.Warn().Str("topic", msg.Topic()).
+			Msg("Dropped an MQTT message for a topic this subscription does not have: the broker still holds it from an earlier session")
+	}
+	msg.Ack()
 }
 
 // ingestMessage decodes and writes msg, and reports whether to acknowledge it:

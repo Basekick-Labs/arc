@@ -3,8 +3,10 @@ package mqtt
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	paho "github.com/eclipse/paho.mqtt.golang"
 	"github.com/rs/zerolog"
@@ -13,13 +15,16 @@ import (
 type stoppingClient struct {
 	paho.Client
 	token        *unsubscribeToken
-	unsubscribed int
+	unsubscribed []string
 	disconnected bool
 }
 
-func (c *stoppingClient) IsConnected() bool                { return !c.disconnected }
-func (c *stoppingClient) Unsubscribe(...string) paho.Token { c.unsubscribed++; return c.token }
-func (c *stoppingClient) Disconnect(uint)                  { c.disconnected = true }
+func (c *stoppingClient) IsConnected() bool { return !c.disconnected }
+func (c *stoppingClient) Unsubscribe(topics ...string) paho.Token {
+	c.unsubscribed = append(c.unsubscribed, topics...)
+	return c.token
+}
+func (c *stoppingClient) Disconnect(uint) { c.disconnected = true }
 
 func TestManagerShutdownPersistsStatusOnUnsubscribeFailure(t *testing.T) {
 	brokerErr := errors.New("broker rejected unsubscribe")
@@ -82,25 +87,28 @@ func TestManagerShutdownPersistsStatusOnUnsubscribeFailure(t *testing.T) {
 }
 
 // A shutdown keeps the broker's session only for a subscription that will use
-// it again; every other way to stop one unsubscribes (#2149).
+// it again, and not for shared topics; every other way to stop one unsubscribes
+// (#2149).
 func TestOnlyAShutdownKeepsTheSession(t *testing.T) {
 	ctx := context.Background()
+	shutdown := func(m *SubscriptionManager, _ string) error { return m.Shutdown(ctx) }
+	all := []string{"a/#", "$share/g/b", "$queue/c"}
 	for _, tc := range []struct {
 		name                    string
 		autoStart, cleanSession bool
 		stop                    func(*SubscriptionManager, string) error
-		unsubscribed            int
+		unsubscribed            []string
 	}{
-		{"shutdown", true, false, func(m *SubscriptionManager, _ string) error { return m.Shutdown(ctx) }, 0},
-		{"shutdown, clean session", true, true, func(m *SubscriptionManager, _ string) error { return m.Shutdown(ctx) }, 2},
-		{"shutdown, no auto start", false, false, func(m *SubscriptionManager, _ string) error { return m.Shutdown(ctx) }, 2},
-		{"stop", true, false, func(m *SubscriptionManager, id string) error { return m.StopSubscription(ctx, id) }, 2},
-		{"pause", true, false, func(m *SubscriptionManager, id string) error { return m.PauseSubscription(ctx, id) }, 2},
-		{"delete", true, false, func(m *SubscriptionManager, id string) error { return m.Delete(ctx, id) }, 2},
+		{"shutdown", true, false, shutdown, all[1:]},
+		{"shutdown, clean session", true, true, shutdown, all},
+		{"shutdown, no auto start", false, false, shutdown, all},
+		{"stop", true, false, func(m *SubscriptionManager, id string) error { return m.StopSubscription(ctx, id) }, all},
+		{"pause", true, false, func(m *SubscriptionManager, id string) error { return m.PauseSubscription(ctx, id) }, all},
+		{"delete", true, false, func(m *SubscriptionManager, id string) error { return m.Delete(ctx, id) }, all},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mgr := newTestManager(t)
-			sub := &Subscription{Name: "s", Broker: "tcp://localhost:1883", ClientID: "c", Topics: []string{"a/#", "b"}, Database: "iot", AutoStart: tc.autoStart, CleanSession: tc.cleanSession}
+			sub := &Subscription{Name: "s", Broker: "tcp://localhost:1883", ClientID: "c", Topics: all, Database: "iot", AutoStart: tc.autoStart, CleanSession: tc.cleanSession}
 			sub.SetDefaults()
 			if err := mgr.repo.Create(ctx, sub); err != nil {
 				t.Fatal(err)
@@ -112,9 +120,74 @@ func TestOnlyAShutdownKeepsTheSession(t *testing.T) {
 			if err := tc.stop(mgr, sub.ID); err != nil {
 				t.Fatal(err)
 			}
-			if client.unsubscribed != tc.unsubscribed || !client.disconnected {
-				t.Errorf("unsubscribed %d topics (want %d), disconnected %v", client.unsubscribed, tc.unsubscribed, client.disconnected)
+			if !slices.Equal(client.unsubscribed, tc.unsubscribed) || !client.disconnected {
+				t.Errorf("unsubscribed %q (want %q), disconnected %v", client.unsubscribed, tc.unsubscribed, client.disconnected)
 			}
 		})
+	}
+}
+
+// ackedMessage counts its acknowledgements.
+type ackedMessage struct {
+	fakeMessage
+	qos   byte
+	acked *int
+}
+
+func (m ackedMessage) Qos() byte { return m.qos }
+func (m ackedMessage) Ack()      { *m.acked++ }
+
+// A message of a topic the subscription no longer has is acknowledged, so that
+// it cannot block the delivery, except while stopping.
+func TestUnmatchedMessagesAreAcknowledged(t *testing.T) {
+	s, _ := limitedSubscriber(t, DefaultLimits())
+	acked := 0
+	msg := ackedMessage{fakeMessage{topic: "old/a", payload: []byte("{}")}, 1, &acked}
+	s.onUnmatched(nil, msg)
+	if acked != 1 || s.messagesFailed.Load() != 1 {
+		t.Errorf("acknowledged %d, counted %d, want 1 and 1", acked, s.messagesFailed.Load())
+	}
+	s.cancel()
+	s.onUnmatched(nil, msg)
+	if acked != 1 {
+		t.Error("acknowledged while stopping")
+	}
+}
+
+// Once a shutdown leaves the messages to the broker, one that would be sent
+// again is neither written nor acknowledged; one with QoS 0 still is written.
+func TestShutdownLeavesMessagesToTheBroker(t *testing.T) {
+	s, _ := limitedSubscriber(t, DefaultLimits())
+	acked := 0
+	payload := []byte(`{"m":"cpu","v":1}`)
+	s.onMessage(nil, ackedMessage{fakeMessage{topic: "t", payload: payload}, 1, &acked})
+	s.finishMessage()
+	s.onMessage(nil, ackedMessage{fakeMessage{topic: "t", payload: payload}, 1, &acked})
+	if got := s.messagesReceived.Load(); acked != 1 || got != 1 {
+		t.Errorf("acknowledged %d, handled %d, want only the first", acked, got)
+	}
+	s.onMessage(nil, ackedMessage{fakeMessage{topic: "t", payload: payload}, 0, &acked})
+	if got := s.messagesReceived.Load(); got != 2 {
+		t.Errorf("handled %d messages, want the QoS 0 one too", got)
+	}
+}
+
+// finishMessage waits for the message being written, but not for ever.
+func TestFinishMessageWaits(t *testing.T) {
+	s, _ := limitedSubscriber(t, DefaultLimits())
+	s.handling.RLock()
+	go func() { time.Sleep(50 * time.Millisecond); s.handling.RUnlock() }()
+	if start := time.Now(); true {
+		s.finishMessage()
+		if d := time.Since(start); d < 40*time.Millisecond || d > finishMessageTimeout {
+			t.Errorf("waited %v", d)
+		}
+	}
+	s.handling.RLock()
+	defer s.handling.RUnlock()
+	start := time.Now()
+	s.finishMessage()
+	if d := time.Since(start); d < finishMessageTimeout || d > 3*finishMessageTimeout {
+		t.Errorf("waited %v for a message that does not end", d)
 	}
 }
