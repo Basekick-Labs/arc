@@ -11,6 +11,11 @@
 #
 # Bot-authored PRs (dependabot, claude) are allow-listed: they are not legal
 # persons and cannot sign.
+#
+# GitHub blocks pull_request_target in public repositories by default. The
+# repository's Actions policy "CLA check: allow pull_request_target" allows it
+# for this file only (Settings > Actions > Policies); without it, every run
+# fails at startup. Never check out or run a pull request's code here.
 name: CLA
 
 on:
@@ -39,7 +44,9 @@ jobs:
         # another PR, which is otherwise only possible by re-running the
         # workflow by hand.
         if: (github.event.issue.pull_request && (contains(github.event.comment.body, 'sign the CLA') || contains(github.event.comment.body, 'recheck'))) || github.event_name == 'pull_request_target'
-        uses: contributor-assistant/github-action@v2.6.1
+        # Pinned to the commit of v2.6.1: the project is archived, and this job
+        # holds a write token and the signatures token.
+        uses: contributor-assistant/github-action@ca4a40a7d1004f18d9960b404b97e5f30a505a08 # v2.6.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PERSONAL_ACCESS_TOKEN: ${{ secrets.CLA_SIGNATURES_TOKEN }}
