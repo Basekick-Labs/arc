@@ -8866,6 +8866,17 @@ subscribed to their topic again were neither ingested nor acknowledged. With
 enough of them the broker stopped delivering, while the subscription still
 showed as running. Arc now handles them from the start of the connection.
 
+### Fix: a `WHERE` with `LIKE` and `OR` no longer returns wrong rows ([#2148](https://github.com/Basekick-Labs/arc/issues/2148))
+
+Arc moves an `AND col <> ''` at the end of a condition to its front, ahead of
+slower `LIKE` checks. It did so past an `OR` too, which changes what the
+condition means: `a LIKE '%x%' OR b = 1 AND c <> ''` could return other rows
+than it should. Releases from v26.02.2 are affected.
+
+The check is now moved only past plain comparisons that it is joined to by
+`AND`. Every other condition runs as written, and DuckDB orders its checks
+itself.
+
 ### Fix: a query rejected by DuckDB no longer answers as a server failure ([#1969](https://github.com/Basekick-Labs/arc/issues/1969))
 
 The JSON, Arrow IPC, MessagePack and measurement query routes now answer `400`
