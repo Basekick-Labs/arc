@@ -17,8 +17,11 @@ import (
 // Rationale:
 // - Empty string check (col <> '') is O(1) per row
 // - LIKE '%pattern%' is O(n*m) where n=string length, m=pattern length
-// - DuckDB evaluates predicates left-to-right and can short-circuit
 // - By filtering out empty strings first, we reduce the number of expensive LIKE operations
+//
+// DuckDB also orders filters by itself while it runs them, so a statement left
+// as written loses nothing measurable (#2148). A reorder is done only where it
+// plainly keeps the meaning.
 
 var (
 	// Pattern for: WHERE col LIKE/NOT LIKE 'pattern' AND col2 <> ''
@@ -30,7 +33,24 @@ var (
 	// Matches empty check before GROUP BY, ORDER BY, LIMIT, or end of query
 	patternEndEmptyCheck = regexp.MustCompile(
 		`(?i)(WHERE\s+)(.*?)(\s+AND\s+)(\w+\s*<>\s*'')(\s*(?:GROUP|ORDER|LIMIT|$))`)
+
+	// plainConjunction matches predicates an empty check can be moved ahead of
+	// without changing what the condition means (#2148): comparisons of a
+	// column with a literal, joined by AND and nothing else. OR binds less
+	// tightly than AND, BETWEEN has an AND of its own, and a parenthesis or
+	// another clause means the text spans more than one condition.
+	plainConjunction = regexp.MustCompile(
+		`(?i)^` + plainPredicate + `(?:\s+AND\s+` + plainPredicate + `)*$`)
+
+	// conditionEnds matches what may follow a whole predicate. Anything else,
+	// such as || after the literal, still belongs to it.
+	conditionEnds = regexp.MustCompile(
+		`(?i)^\s*(?:$|[);]|(?:AND|OR|GROUP|ORDER|LIMIT|OFFSET|HAVING|QUALIFY|WINDOW|UNION|EXCEPT|INTERSECT)\b)`)
 )
+
+// plainPredicate is one comparison of a bare column name with a string or
+// number literal.
+const plainPredicate = `\w+(?:\s+(?:NOT\s+)?LIKE\s+'[^']*'|\s*(?:<>|!=|<=|>=|=|<|>)\s*(?:'[^']*'|-?\d+(?:\.\d+)?))`
 
 // OptimizeLikePatterns rewrites SQL to reorder WHERE clause predicates
 // for better query performance. Returns the optimized SQL and whether
@@ -105,7 +125,7 @@ func reorderEmptyCheckBeforeLike(sql string) string {
 		// swapped. Each may hold a whole string literal (the LIKE pattern,
 		// ''), but moving them is safe only if no literal or comment is cut at
 		// a group boundary and neither moved piece hides a comment (#1488).
-		if !reorderIsStructureSafe(parts, m, spans) {
+		if !reorderIsStructureSafe(parts, m, spans) || !conditionEnds.MatchString(sql[m[1]:]) {
 			return parts[0]
 		}
 		return parts[1] + parts[4] + parts[3] + parts[2]
@@ -139,6 +159,11 @@ func optimizeMultiplePredicates(sql string) string {
 
 		// Check if the middle predicates contain LIKE - only then is reordering beneficial
 		if !strings.Contains(strings.ToUpper(parts[2]), "LIKE") {
+			return match
+		}
+
+		// The empty check may only pass predicates it is ANDed with (#2148).
+		if !plainConjunction.MatchString(parts[2]) {
 			return match
 		}
 
