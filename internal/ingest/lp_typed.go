@@ -954,7 +954,9 @@ func (p *LineProtocolParser) parseLPTypedVia(data []byte, precision, filter stri
 		if err := b.add(&pt); err != nil {
 			return err
 		}
-		if b.rows(pt.measurement) > rows && repeat != nil { // not dropped
+		// Not from a first row: a write of many measurements with one row
+		// each would learn layouts for nothing.
+		if repeat != nil && rows > 0 && b.rows(pt.measurement) > rows { // not dropped
 			repeat.learn(&pt)
 		}
 		return nil

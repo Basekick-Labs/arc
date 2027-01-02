@@ -48,3 +48,23 @@ func BenchmarkParseLPWriteNeverRepeats(b *testing.B) {
 		})
 	}
 }
+
+// Every line is of another measurement, so there is nothing to repeat.
+func BenchmarkParseLPWriteManyMeasurements(b *testing.B) {
+	var s strings.Builder
+	for i := 0; i < 1000; i++ {
+		fmt.Fprintf(&s, "m%d,host=a usage=%d.5,idle=3 17672256%08d000\n", i, i, i)
+	}
+	body := []byte(s.String())
+	p := &LineProtocolParser{}
+	for _, repeats := range []bool{false, true} {
+		b.Run(fmt.Sprintf("repeat=%v", repeats), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, _, _, err := p.parseLPTypedVia(body, "ns", "", nil, nil, repeats); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

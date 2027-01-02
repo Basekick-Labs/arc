@@ -5,6 +5,7 @@ import (
 	"maps"
 	"math"
 	"math/rand"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -111,8 +112,8 @@ func TestLPRepeatMatchesGeneralPath(t *testing.T) {
 		"",
 	} {
 		for _, precision := range []string{"ns", "us", "ms", "s", ""} {
-			sameLPParse(t, []byte(first+next+"\n"+first+next), precision)
-			sameLPParse(t, []byte(next+"\n"+first+"mem used=1i 5000\n"+next+"\n"+first), precision)
+			sameLPParse(t, []byte(first+first+next+"\n"+first+next), precision)
+			sameLPParse(t, []byte(next+"\n"+next+"\n"+first+first+"mem used=1i 5000\n"+next+"\n"+first), precision)
 		}
 	}
 }
@@ -126,14 +127,14 @@ func TestLPRepeatTextFields(t *testing.T) {
 		`cpu,host=b s=a,v=2 2000`, `cpu,host=b s=",v=2 2000`, `cpu,host=b s=5,v=2 2000`, `cpu,host=b s=,v=2 2000`,
 		"cpu,host=b s=\"\xff\",v=2 2000", `cpu,host=b s="é",v=2 2000`, `cpu,host=b s="a"`, `cpu,host=b s="a" 2000`,
 	} {
-		sameLPParse(t, []byte(first+next+"\n"+first+next), "ns")
+		sameLPParse(t, []byte(first+first+next+"\n"+first+next), "ns")
 	}
 }
 
 // A row that the general path writes between two repeated lines can leave
 // their columns behind: its keys are not plain, so it teaches no layout.
 func TestLPRepeatPadsAfterAnotherRow(t *testing.T) {
-	sameLPParse(t, []byte("m,a=1 x=1,y=2 1\nm,a=2 x=1,y=2 2\nm,b\\ c=1 z=1 3\nm,a=3 x=1,y=2 4\nm,a=4 x=1,y=2 5"), "ns")
+	sameLPParse(t, []byte("m,a=1 x=1,y=2 1\nm,a=1 x=1,y=2 1\nm,a=2 x=1,y=2 2\nm,b\\ c=1 z=1 3\nm,a=3 x=1,y=2 4\nm,a=4 x=1,y=2 5"), "ns")
 }
 
 // Both paths must count the cells they fill alike: this write's empty cells
@@ -153,6 +154,58 @@ func TestLPRepeatCountsFilledCells(t *testing.T) {
 	}
 }
 
+// Lines whose keys are right but whose values need the general path do not
+// turn the fast one off for the lines after them.
+func TestLPRepeatSurvivesOddValues(t *testing.T) {
+	var b strings.Builder
+	for i := range 1000 {
+		if i < 50 {
+			fmt.Fprintf(&b, "m,host=a\\ b%d v=%du %d\n", i, i, i)
+		} else {
+			fmt.Fprintf(&b, "m,host=h%d v=%d %d\n", i, i, i)
+		}
+	}
+	p, body := NewLineProtocolParser(), []byte(strings.ReplaceAll(b.String(), "u ", " "))
+	sameLPParse(t, body, "ns")
+	allocs := testing.AllocsPerRun(5, func() { _, _, _, _ = p.ParseLPWrite(body, "ns") })
+	require.Less(t, allocs, 900.0)
+}
+
+// The rows of a measurement hold no memory of the others' values: they are
+// flushed at different times.
+func TestLPRepeatKeepsMeasurementsApart(t *testing.T) {
+	var b strings.Builder
+	for i := range 1000 {
+		fmt.Fprintf(&b, "fast,host=fast%d v=1 1\n", i)
+		if i%300 == 0 {
+			fmt.Fprintf(&b, "slow,host=slow%d v=1 1\n", i)
+		}
+	}
+	body := []byte(b.String())
+	heap := func() int64 {
+		runtime.GC()
+		runtime.GC()
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		return int64(m.HeapAlloc)
+	}
+	held := func(repeats bool) int64 {
+		const n = 2000
+		kept := make([]*TypedColumnBatch, 0, n)
+		before := heap()
+		for range n {
+			batches, _, _, err := NewLineProtocolParser().parseLPTypedVia(body, "ns", "", nil, nil, repeats)
+			require.NoError(t, err)
+			kept = append(kept, batches["slow"])
+		}
+		after := heap()
+		runtime.KeepAlive(kept)
+		return (after - before) / n
+	}
+	general, repeat := held(false), held(true)
+	require.Less(t, repeat, general+300, "bytes held by a batch of 4 rows")
+}
+
 // Names that are written escaped or quoted are never compared raw.
 func TestLPRepeatOddNames(t *testing.T) {
 	for _, body := range []string{
@@ -164,8 +217,10 @@ func TestLPRepeatOddNames(t *testing.T) {
 		"m,a=1,a=2 x=1,x=2 1\nm,a=3 x=3 2\nm,a=4,a=5 x=4,x=5 3",
 		"m,a x=1 1\nm x=2 2\nm,a x=3 3",
 		"m,a=\xff x=1 1\nm,a=\xfe x=2 2",
+		",#m v=1 1\n,#m v=2 2\n#m v=3 3\n,#m v=4 4",
+		"m v=1\nm v=2\nm v=3\nm v=4 \nm v=5 9\nm s=\"a\"\nm s=\"b\"\nm s=\"c\"",
 	} {
-		sameLPParse(t, []byte(body), "ns")
+		sameLPParse(t, []byte(body+"\n"+body+"\n"+body), "ns")
 	}
 }
 

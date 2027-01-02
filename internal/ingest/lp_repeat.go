@@ -23,11 +23,7 @@ type lpRepeat struct {
 	b       *lpBuilder
 	layouts map[string]*lpLayout
 	last    *lpLayout
-	// chunk is where tag values are copied to, so that a value costs no
-	// allocation of its own. left is the body still to read: a chunk is
-	// never larger, so a small write holds no large chunk.
-	chunk []byte
-	left  int
+	left    int // bytes of the body still to read, this line included
 	// validUTF8: the whole body is, so text values need no check.
 	validUTF8 bool
 }
@@ -42,6 +38,11 @@ type lpLayout struct {
 	// misses counts the layouts learned since one matched a line. At
 	// lpMaxLayoutMisses the measurement's lines are no longer tried.
 	misses int
+	// chunk is where tag and text values are copied to, so that a value
+	// costs no allocation of its own. Each measurement has its own, as
+	// measurements are flushed, and so let go, separately. Chunks start
+	// small and double: a write of many measurements holds little.
+	chunk []byte
 }
 
 type lpLayoutKey struct {
@@ -54,6 +55,7 @@ type lpLayoutKey struct {
 
 const (
 	lpMaxLayoutMisses = 8
+	lpFirstValueChunk = 64
 	lpValueChunk      = 4096
 )
 
@@ -71,13 +73,14 @@ func (r *lpRepeat) learn(p *lpPoint) {
 	}
 	old := r.layouts[p.measurement]
 	misses := 0
+	var chunk []byte
 	if old != nil {
-		if old.misses >= lpMaxLayoutMisses {
-			return
+		if old.misses >= lpMaxLayoutMisses || old.sameKeys(p) {
+			return // a value, not the keys, sent the line to the general path
 		}
-		misses = old.misses + 1
+		misses, chunk = old.misses+1, old.chunk
 	}
-	l := &lpLayout{m: m, measurement: p.measurement, misses: misses,
+	l := &lpLayout{m: m, measurement: p.measurement, misses: misses, chunk: chunk,
 		tags: make([]lpLayoutKey, 0, len(p.tags)), fields: make([]lpLayoutKey, 0, len(p.fields))}
 	plain := plainLPName(p.measurement)
 	for _, t := range p.tags {
@@ -96,6 +99,28 @@ func (r *lpRepeat) learn(p *lpPoint) {
 	}
 	r.layouts[p.measurement] = l
 	r.last = l
+}
+
+// sameKeys reports whether p has the layout's keys in its order.
+func (l *lpLayout) sameKeys(p *lpPoint) bool {
+	if len(p.tags) != len(l.tags) || len(p.fields) != len(l.fields) {
+		return false
+	}
+	for i := range p.tags {
+		if !l.tags[i].is(p.tags[i].Key) {
+			return false
+		}
+	}
+	for i := range p.fields {
+		if !l.fields[i].is(p.fields[i].Key) {
+			return false
+		}
+	}
+	return true
+}
+
+func (k *lpLayoutKey) is(key string) bool {
+	return len(k.prefix) == len(key)+1 && k.prefix[:len(key)] == key
 }
 
 // lpPlainValue returns the bytes of line up to a ',' or ' '. ok is false if
@@ -162,7 +187,7 @@ func (k *lpLayoutKey) parse(v []byte) bool {
 // no white space at its ends.
 func (r *lpRepeat) add(line []byte, precision string) (bool, error) {
 	l := r.last
-	if l == nil {
+	if l == nil || len(line) == 0 || line[0] == '#' { // a comment
 		return false, nil
 	}
 	if !startsLPMeasurement(line, l.measurement) {
@@ -215,16 +240,21 @@ func (r *lpRepeat) add(line []byte, precision string) (bool, error) {
 		rest = rest[len(v):]
 		sep = ','
 	}
-	if len(rest) < 2 || rest[0] != ' ' {
-		return false, nil
-	}
-	ts, err := strconv.ParseInt(bytesAsString(rest[1:]), 10, 64)
-	if err != nil {
-		return false, nil
-	}
-	ts, ok := lpMicros(ts, precision)
-	if !ok {
-		return false, nil
+	var ts int64
+	if len(rest) == 0 {
+		ts = lpNow()
+	} else {
+		if rest[0] != ' ' {
+			return false, nil
+		}
+		raw, err := strconv.ParseInt(bytesAsString(rest[1:]), 10, 64)
+		if err != nil {
+			return false, nil
+		}
+		var ok bool
+		if ts, ok = lpMicros(raw, precision); !ok {
+			return false, nil
+		}
 	}
 
 	// All of it fits: from here on the row is written.
@@ -235,13 +265,13 @@ func (r *lpRepeat) add(line []byte, precision string) (bool, error) {
 		return true, err
 	}
 	for i := range l.tags {
-		r.setText(&l.tags[i], row)
+		l.setText(&l.tags[i], row, r.left)
 	}
 	for i := range l.fields {
 		k := &l.fields[i]
 		c := k.col
 		if c.kind == LPKindString {
-			r.setText(k, row)
+			l.setText(k, row, r.left)
 			continue
 		}
 		c.pad(row)
@@ -261,15 +291,15 @@ func (r *lpRepeat) add(line []byte, precision string) (bool, error) {
 	return true, nil
 }
 
-// setText writes the key's text at row.
-func (r *lpRepeat) setText(k *lpLayoutKey, row int) {
+// setText writes the key's text at row. left is as in lpRepeat.
+func (l *lpLayout) setText(k *lpLayoutKey, row, left int) {
 	c := k.col
 	c.pad(row)
 	// Tags and states repeat: the value of the row before needs no copy.
 	if c.n > 0 && c.strs[c.n-1] == string(k.raw) {
 		c.strs = append(c.strs, c.strs[c.n-1])
 	} else {
-		c.strs = append(c.strs, r.copyValue(k.raw))
+		c.strs = append(c.strs, l.copyValue(k.raw, left))
 	}
 	c.filled()
 }
@@ -286,18 +316,20 @@ func startsLPMeasurement(line []byte, name string) bool {
 	return len(line) > len(name) && string(line[:len(name)]) == name && (line[len(name)] == ',' || line[len(name)] == ' ')
 }
 
-// copyValue is v as a string that does not alias the request's body.
-func (r *lpRepeat) copyValue(v []byte) string {
+// copyValue is v as a string that does not alias the request's body. A chunk
+// is never larger than what is left of the body.
+func (l *lpLayout) copyValue(v []byte, left int) string {
 	if len(v) == 0 {
 		return ""
 	}
-	if len(v) > cap(r.chunk)-len(r.chunk) {
+	if len(v) > cap(l.chunk)-len(l.chunk) {
 		if len(v) > lpValueChunk/8 {
 			return string(v)
 		}
-		r.chunk = make([]byte, 0, max(len(v), min(lpValueChunk, r.left)))
+		size := min(max(2*cap(l.chunk), lpFirstValueChunk), lpValueChunk, left)
+		l.chunk = make([]byte, 0, max(len(v), size))
 	}
-	n := len(r.chunk)
-	r.chunk = append(r.chunk, v...)
-	return bytesAsString(r.chunk[n:])
+	n := len(l.chunk)
+	l.chunk = append(l.chunk, v...)
+	return bytesAsString(l.chunk[n:])
 }
