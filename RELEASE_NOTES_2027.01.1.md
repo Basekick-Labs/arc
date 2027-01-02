@@ -8,7 +8,13 @@ Most line protocol writes repeat one shape: the same measurement with the same t
 
 On an Apple M-series laptop with 14 cores, the settings in `arc.toml`, 12 clients and 1,000 lines per write, sustained throughput went from 8.6 to 24 million rows/s, and the median write from 1.1 to 0.4 ms. Parsing alone takes about a fifth of the time it took. The server holds more memory in such a test, because more rows arrive between two flushes. MessagePack writes are unchanged.
 
-What is accepted, stored and refused is the same as before. Lines that are written differently (escaped characters, keys that change from line to line, a value of another type) take the path they took before; a write of only such lines takes about 5% longer to parse. Line protocol file imports gain from it too. Databases with decimal columns do not.
+What is accepted, stored and refused is the same as before. Lines that are written differently (escaped characters, keys that change from line to line, a value of another type) take the path they took before; a write of only such lines takes about 5% longer to parse. Line protocol file imports gain from it too. Nodes with decimal columns configured do not.
+
+## Improved (every build): columnar MessagePack writes over HTTP are decoded about three times faster
+
+Arc now reads the values of a column in one loop instead of one by one, and the short strings of a column share one allocation. On an Apple M3 Max with 14 cores, the settings in `arc.toml`, 12 clients and 1,000 rows per write, sustained throughput went from 33 to 44 million rows/s, and the median write from 0.30 to 0.20 ms.
+
+What is accepted, stored and refused is the same as before. The server holds more memory in such a test, because more rows arrive between two flushes. The row format, MQTT, and nodes with decimal columns configured are decoded as before.
 
 ## Upgrade note: MQTT messages have a size limit, and subscriptions share a memory limit ([#2142](https://github.com/Basekick-Labs/arc/pull/2142))
 

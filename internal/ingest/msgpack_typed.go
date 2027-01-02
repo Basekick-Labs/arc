@@ -29,6 +29,10 @@ type TypedColumnarRecord struct {
 // which carries its own alloc-bomb guard.
 const maxTypedPreallocElems = 1 << 20
 
+// maxBulkMisses is how often a column may fail to start a run (see
+// msgpack_bulk.go) before it is decoded value by value.
+const maxBulkMisses = 8
+
 // column type classes for the per-element dispatch
 type colClass uint8
 
@@ -522,8 +526,7 @@ func (d *MessagePackDecoder) decodeTypedColumns(dec *msgpack.Decoder, size int) 
 // All rejects are expressed as ok=false → generic path produces the error.
 func decodeTimeColumnTyped(dec *msgpack.Decoder, n int) ([]int64, bool) {
 	arr := make([]int64, n)
-	var multiplier int64
-	for i := 0; i < n; i++ {
+	for i := bulkInts(dec, arr); i < n; i++ {
 		c, err := dec.PeekCode()
 		if err != nil {
 			return nil, false
@@ -555,24 +558,26 @@ func decodeTimeColumnTyped(dec *msgpack.Decoder, n int) ([]int64, bool) {
 			// of these for time.
 			return nil, false
 		}
-		if i == 0 {
-			// Unit detection from element 0, mirroring normalizeTimestamps.
-			switch {
-			case ts < 1e10:
-				multiplier = 1_000_000 // seconds
-			case ts < 1e13:
-				multiplier = 1000 // milliseconds
-			case ts < 1e16:
-				multiplier = 1 // microseconds
-			default:
-				multiplier = -1000 // nanoseconds (divide)
-			}
+		arr[i] = ts
+	}
+
+	// Unit detection from element 0, mirroring normalizeTimestamps.
+	var multiplier int64
+	switch ts := arr[0]; {
+	case ts < 1e10:
+		multiplier = 1_000_000 // seconds
+	case ts < 1e13:
+		multiplier = 1000 // milliseconds
+	case ts < 1e16:
+		return arr, true // microseconds
+	default: // nanoseconds
+		for i := range arr {
+			arr[i] /= 1000
 		}
-		if multiplier < 0 {
-			arr[i] = ts / -multiplier
-		} else {
-			arr[i] = ts * multiplier
-		}
+		return arr, true
+	}
+	for i := range arr {
+		arr[i] *= multiplier
 	}
 	return arr, true
 }
@@ -612,11 +617,17 @@ func (d *MessagePackDecoder) decodeValueColumnTyped(dec *msgpack.Decoder, n int)
 			}
 		}
 	}
-	markValid := func(i int) {
+	// markValid marks the k values from i.
+	markValid := func(i, k int) {
 		if valid != nil {
-			valid[i] = true
+			for j := i; j < i+k; j++ {
+				valid[j] = true
+			}
 		}
 	}
+	// misses counts the values that no run could start with. A column with
+	// many of them is decoded one by one from there on.
+	misses := 0
 
 	for i := 0; i < n; i++ {
 		c, err := dec.PeekCode()
@@ -650,6 +661,31 @@ func (d *MessagePackDecoder) decodeValueColumnTyped(dec *msgpack.Decoder, n int)
 				// array/map, ext (generic path rejects) — fall back.
 				return nil, nil, 0, false
 			}
+		}
+
+		// A run of values of the class at once; what follows decodes the
+		// next value by itself.
+		if misses < maxBulkMisses {
+			run := 0
+			switch class {
+			case clsInt:
+				run = bulkInts(dec, i64s[i:])
+			case clsFloat:
+				run = bulkFloats(dec, f64s[i:])
+			case clsStr:
+				var valid bool
+				if run, valid = bulkStrings(dec, strs[i:]); !valid {
+					misses = maxBulkMisses
+				}
+			case clsBool:
+				run = bulkBools(dec, bools[i:])
+			}
+			if run > 0 {
+				markValid(i, run)
+				i += run - 1
+				continue
+			}
+			misses++
 		}
 
 		switch class {
@@ -688,7 +724,7 @@ func (d *MessagePackDecoder) decodeValueColumnTyped(dec *msgpack.Decoder, n int)
 			}
 			bools[i] = b
 		}
-		markValid(i)
+		markValid(i, 1)
 	}
 
 	if class == clsUnknown {

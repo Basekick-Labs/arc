@@ -8,6 +8,7 @@ package ingest
 import (
 	"bytes"
 	"context"
+	"math/rand"
 	"reflect"
 	"runtime"
 	"testing"
@@ -145,30 +146,37 @@ func FuzzTypedDecodeArrays(f *testing.F) {
 	f.Add(mustMarshal(f, map[string]interface{}{"x": 1, "batch": items}))
 	f.Add(append(append([]byte{0x82, 0xa1, 'x', 0xd4, 0x30, 0x00}, 0xa5), append([]byte("batch"), mustMarshal(f, items)...)...))
 	f.Add(append([]byte{0x81, 0xd9, 5}, append([]byte("batch"), mustMarshal(f, items)...)...))
-	f.Fuzz(func(t *testing.T, payload []byte) {
-		typed, boxed, terr, berr, hit := decodeItems(t, payload)
-		if (terr == nil) != (berr == nil) {
-			t.Fatalf("accept/reject divergence: typed %v, boxed %v", terr, berr)
+	r := rand.New(rand.NewSource(3))
+	for range 30 {
+		f.Add(rawColumnsPayload(r))
+	}
+	f.Fuzz(sameAsGenericDecode)
+}
+
+// sameAsGenericDecode is the check of FuzzTypedDecodeArrays.
+func sameAsGenericDecode(t *testing.T, payload []byte) {
+	typed, boxed, terr, berr, hit := decodeItems(t, payload)
+	if (terr == nil) != (berr == nil) {
+		t.Fatalf("accept/reject divergence: typed %v, boxed %v", terr, berr)
+	}
+	if !hit || terr != nil {
+		return
+	}
+	require.Len(t, typed, len(boxed))
+	for i := range typed {
+		tr := typed[i].(*TypedColumnarRecord)
+		br, ok := boxed[i].(*models.ColumnarRecord)
+		require.True(t, ok)
+		b := &ArrowBuffer{}
+		ref, n, err := b.convertColumnsToTyped(br.Measurement, br.Columns)
+		if err != nil {
+			t.Fatalf("typed took item %d the generic path rejects at write: %v", i, err)
 		}
-		if !hit || terr != nil {
-			return
-		}
-		require.Len(t, typed, len(boxed))
-		for i := range typed {
-			tr := typed[i].(*TypedColumnarRecord)
-			br, ok := boxed[i].(*models.ColumnarRecord)
-			require.True(t, ok)
-			b := &ArrowBuffer{}
-			ref, n, err := b.convertColumnsToTyped(br.Measurement, br.Columns)
-			if err != nil {
-				t.Fatalf("typed took item %d the generic path rejects at write: %v", i, err)
-			}
-			require.Equal(t, n, tr.NumRecords)
-			// normalize: NaN compares equal to NaN.
-			require.Equal(t, normalize(ref, n).cols, normalize(tr.Batch, n).cols, "item %d", i)
-			require.True(t, reflect.DeepEqual(map[string][]bool(ref.Validity), map[string][]bool(tr.Batch.Validity)), "item %d", i)
-		}
-	})
+		require.Equal(t, n, tr.NumRecords)
+		// normalize: NaN compares equal to NaN.
+		require.Equal(t, normalize(ref, n).cols, normalize(tr.Batch, n).cols, "item %d", i)
+		require.True(t, reflect.DeepEqual(map[string][]bool(ref.Validity), map[string][]bool(tr.Batch.Validity)), "item %d", i)
+	}
 }
 
 // A map with a nil key (91 81 c0 30: [{nil: 48}]) panicked inside the msgpack

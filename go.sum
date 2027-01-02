@@ -37,8 +37,8 @@ github.com/AzureAD/microsoft-authentication-extensions-for-go/cache v0.1.1 h1:WJ
 github.com/AzureAD/microsoft-authentication-extensions-for-go/cache v0.1.1/go.mod h1:tCcJZ0uHAmvjsVYzEFivsRTN00oz5BEsRgQHu5JZ9WE=
 github.com/AzureAD/microsoft-authentication-library-for-go v1.8.0 h1:Nljr4q1GRA/5vCrMONS+g4u4LRHNgOXVSh3O43J2CnI=
 github.com/AzureAD/microsoft-authentication-library-for-go v1.8.0/go.mod h1:Y33QHnf0FfdVewFFISOGe20mkZbxX4H839o955/PoeI=
-github.com/Basekick-Labs/msgpack/v6 v6.1.0 h1:IqTHzIy2Kc3VKd11/IwBniIKc9IqF+dgbDEPjBR5Zx0=
-github.com/Basekick-Labs/msgpack/v6 v6.1.0/go.mod h1:djUjYbA59L8NeuDbbeSL5LZuCldVXUPWGyJaqYkhnc4=
+github.com/Basekick-Labs/msgpack/v6 v6.1.1 h1:dygvc6E9kcckoD7cW0s3PKH5nMN3S3UtCObNzAhpKNw=
+github.com/Basekick-Labs/msgpack/v6 v6.1.1/go.mod h1:djUjYbA59L8NeuDbbeSL5LZuCldVXUPWGyJaqYkhnc4=
 github.com/DATA-DOG/go-sqlmock v1.5.2 h1:OcvFkGmslmlZibjAjaHm3L//6LiuBgolP7OputlJIzU=
 github.com/DATA-DOG/go-sqlmock v1.5.2/go.mod h1:88MAG/4G7SMwSE3CeA0ZKzrT5CiOU3OJ+JlNzwDqpNU=
 github.com/DataDog/datadog-go v3.2.0+incompatible/go.mod h1:LButxg5PwREeZtORoXG3tL4fMGNddJ+vMq1mwgfaqoQ=
