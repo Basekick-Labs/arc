@@ -159,34 +159,32 @@ func (p *LineProtocolParser) lexLine(line []byte, precision string, validUTF8 bo
 		if err != nil {
 			l.Timestamp = lpNow()
 		} else {
-			// Guard against multiplication overflow for ms and s precisions.
-			// strconv.ParseInt already returns ErrRange (handled above) for values
-			// outside [MinInt64, MaxInt64], so rawTs is always a valid int64 here.
-			// Negative timestamps are valid Line Protocol (pre-epoch dates).
-			// us and ns need no guard: us is stored as-is, ns is divided (never overflows).
-			switch precision {
-			case "us":
-				l.Timestamp = rawTs
-			case "ms":
-				if rawTs <= math.MaxInt64/1000 && rawTs >= math.MinInt64/1000 {
-					l.Timestamp = rawTs * 1000
-				} else {
-					l.Timestamp = lpNow()
-				}
-			case "s":
-				if rawTs <= math.MaxInt64/1_000_000 && rawTs >= math.MinInt64/1_000_000 {
-					l.Timestamp = rawTs * 1_000_000
-				} else {
-					l.Timestamp = lpNow()
-				}
-			default: // ns → μs
-				l.Timestamp = rawTs / 1000
+			var ok bool
+			if l.Timestamp, ok = lpMicros(rawTs, precision); !ok {
+				l.Timestamp = lpNow()
 			}
 		}
 	} else {
 		l.Timestamp = lpNow()
 	}
 	return true
+}
+
+// lpMicros converts a timestamp of the given precision to microseconds. It
+// reports false when the result overflows an int64, which only ms and s can:
+// us is stored as it is, and ns is divided. Negative timestamps are valid
+// line protocol (dates before 1970).
+func lpMicros(raw int64, precision string) (int64, bool) {
+	switch precision {
+	case "us":
+		return raw, true
+	case "ms":
+		return raw * 1000, raw <= math.MaxInt64/1000 && raw >= math.MinInt64/1000
+	case "s":
+		return raw * 1_000_000, raw <= math.MaxInt64/1_000_000 && raw >= math.MinInt64/1_000_000
+	default: // ns
+		return raw / 1000, true
+	}
 }
 
 // splitOnDelimiter splits data on an unescaped delimiter, respecting escaped chars and quoted strings.
