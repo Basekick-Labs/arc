@@ -99,10 +99,19 @@ func LPFieldColumn(l *LPLine, field string) string {
 // line's last value for it. The line passed to fn is reused: fn must not keep
 // it.
 func (p *LineProtocolParser) LexBatch(data []byte, precision string, fn func(l *LPLine) error) error {
+	return p.lexBatch(data, precision, nil, fn)
+}
+
+// lexBatch is LexBatch that first offers each line to repeat (if not nil); fn
+// gets the lines that it does not take.
+func (p *LineProtocolParser) lexBatch(data []byte, precision string, repeat *lpRepeat, fn func(l *LPLine) error) error {
 	if precision == "" {
 		precision = "ns"
 	}
 	validUTF8 := ValidateUTF8Bytes(data)
+	if repeat != nil {
+		repeat.validUTF8 = validUTF8
+	}
 	var l LPLine
 	seen := map[string]int{}
 	for len(data) > 0 {
@@ -111,6 +120,15 @@ func (p *LineProtocolParser) LexBatch(data []byte, precision string, fn func(l *
 			line, data = data[:i], data[i+1:]
 		} else {
 			line, data = data, nil
+		}
+		if repeat != nil {
+			line = bytes.TrimSpace(line)
+			repeat.left = len(line) + len(data)
+			if taken, err := repeat.add(line, precision); err != nil {
+				return err
+			} else if taken {
+				continue
+			}
 		}
 		if !p.lexLine(line, precision, validUTF8, &l) {
 			continue
@@ -685,6 +703,14 @@ func (b *lpBuilder) add(p *lpPoint) error {
 	return nil
 }
 
+// rows is the number of rows measurement has so far.
+func (b *lpBuilder) rows(measurement string) int {
+	if m := b.ms[measurement]; m != nil {
+		return len(m.time)
+	}
+	return 0
+}
+
 // fits reports whether p can be written as one row of m (nil: the
 // measurement has no rows yet); if not, it records why. It checks the whole
 // point before any of it is written, so a dropped point leaves no partial
@@ -895,6 +921,12 @@ func (b *lpBuilder) finish() (map[string]*TypedColumnBatch, map[string]int, []LP
 }
 
 func (p *LineProtocolParser) parseLPTyped(data []byte, precision, filter string, kinds map[string]map[string]LPKind, known KnownColumns) (map[string]*TypedColumnBatch, map[string]int, []LPDrop, error) {
+	return p.parseLPTypedVia(data, precision, filter, kinds, known, true)
+}
+
+// parseLPTypedVia is parseLPTyped with or without lpRepeat; the tests compare
+// the two.
+func (p *LineProtocolParser) parseLPTypedVia(data []byte, precision, filter string, kinds map[string]map[string]LPKind, known KnownColumns, repeats bool) (map[string]*TypedColumnBatch, map[string]int, []LPDrop, error) {
 	// The first measurement's columns are sized for the whole body: exact for
 	// a body of one measurement (the common write), at most the body's line
 	// count per column otherwise. Later measurements grow by append: sizing
@@ -905,7 +937,11 @@ func (p *LineProtocolParser) parseLPTyped(data []byte, precision, filter string,
 	b.known = known
 	b.budget = true
 	var pt lpPoint
-	err := p.LexBatch(data, precision, func(l *LPLine) error {
+	var repeat *lpRepeat
+	if repeats {
+		repeat = &lpRepeat{b: b}
+	}
+	err := p.lexBatch(data, precision, repeat, func(l *LPLine) error {
 		if filter != "" && l.Measurement != filter {
 			return nil
 		}
@@ -914,7 +950,16 @@ func (p *LineProtocolParser) parseLPTyped(data []byte, precision, filter string,
 		for _, f := range l.Fields {
 			pt.cols = append(pt.cols, LPFieldColumn(l, f.Key))
 		}
-		return b.add(&pt)
+		rows := b.rows(pt.measurement)
+		if err := b.add(&pt); err != nil {
+			return err
+		}
+		// Not from a first row: a write of many measurements with one row
+		// each would learn layouts for nothing.
+		if repeat != nil && rows > 0 && b.rows(pt.measurement) > rows { // not dropped
+			repeat.learn(&pt)
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, nil, nil, err
